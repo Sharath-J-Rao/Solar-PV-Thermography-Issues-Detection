@@ -74,7 +74,8 @@ def write_image_detection_evidence(
             raw_stream.flush()
             os.fsync(raw_stream.fileno())
         _reject_linked_components(home, target)
-        os.replace(temporary, target)
+        from .core.filesystem import atomic_replace_with_retry
+        atomic_replace_with_retry(temporary, target)
         return relative
     except Exception:
         try:

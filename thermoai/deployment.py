@@ -135,11 +135,13 @@ def heliorise_managed_distributions(
         try:
             dist_reqs = importlib_metadata.requires(dist_name) or []
         except importlib_metadata.PackageNotFoundError:
+            logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/deployment.py:138", exc_info=True)
             continue
         for req_text in dist_reqs:
             try:
                 req = Requirement(req_text)
             except Exception:
+                logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/deployment.py:143", exc_info=True)
                 continue
             if req.marker is not None:
                 envs = [{"extra": ""}] + [{"extra": ex} for ex in active_extras]
@@ -178,6 +180,7 @@ def extract_pip_conflict_remediations(
         try:
             req = Requirement(req_str)
         except Exception:
+            logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/deployment.py:181", exc_info=True)
             continue
         if req.url:
             continue
@@ -296,6 +299,7 @@ def check_pip_consistency(
 
 @dataclass(frozen=True)
 class Check:  # One machine-readable deployment acceptance result.
+    """Encapsulates check state and operations."""
     name: str
     status: str
     detail: str
@@ -473,10 +477,10 @@ def run_preflight(app_root: str | Path, app_home: str | Path, *, create_director
         add("sqlite_runtime", False, f"{type(exc).__name__}: {exc}")
 
     try:
-        from .config import load_class_map
+        from .config import load_class_map, load_legacy_v1_class_map
         class_map = load_class_map(root / "config" / "classes.json")
         add("class_taxonomy", len(class_map.model_by_index) == 41, f"Configured model classes: {len(class_map.model_by_index)}")
-        legacy_map = load_class_map(root / "config" / "classes_v1.json")
+        legacy_map = load_legacy_v1_class_map(root / "config" / "classes.json")
         unchanged = all(
             legacy_map.model_by_index.get(index) == entry
             for index, entry in class_map.model_by_index.items() if index != 33
@@ -553,6 +557,7 @@ def run_preflight(app_root: str | Path, app_home: str | Path, *, create_director
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Execute main."""
     parser = argparse.ArgumentParser(description="Solar PV application deployment preflight")
     parser.add_argument("--app-root", default=str(bundle_root()))
     parser.add_argument("--app-home", default=os.environ.get("DRONETHERMO_DATA") or os.environ.get("SOLARPV_HOME") or str(Path.home() / "SolarPV_Thermography_AI"))
@@ -618,15 +623,8 @@ def main(argv: list[str] | None = None) -> int:
         report_path = log_dir / f"deployment_preflight_v{__version__}.json"
         if is_link_or_reparse_point(report_path):
             raise OSError("deployment preflight report path is a link or reparse point")
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=log_dir, prefix=".preflight-", delete=False) as stream:
-            temporary = Path(stream.name)
-            stream.write(output + "\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        try:
-            os.replace(temporary, report_path)
-        finally:
-            temporary.unlink(missing_ok=True)
+        from .core.filesystem import atomic_write_text
+        atomic_write_text(report_path, output + "\n", mode=0o644)
     except OSError as exc:
         print(f"Could not persist preflight report: {exc}", file=sys.stderr)
         return 1

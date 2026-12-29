@@ -26,6 +26,7 @@ DEFAULT_DETECTION_INPUT_RETENTION_DAYS = 14
 
 @dataclass(frozen=True)
 class SweepResult:
+    """Encapsulates sweep result state and operations."""
     removed_attachments: int = 0
     removed_bytes: int = 0
     kept_attachments: int = 0
@@ -46,6 +47,7 @@ def _scan(root: Path) -> dict[str, dict[str, tuple[Path, int, float]]]:
         try:
             info = entry.stat(follow_symlinks=False)
         except OSError:
+            logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/ai_attachments.py:49", exc_info=True)
             continue
         if not stat.S_ISREG(info.st_mode):
             continue

@@ -1,8 +1,18 @@
-import os
 """ONNX checkpoint export endpoints."""
+import os
 from pathlib import Path
 from typing import Any, Callable
 import logging
+
+from ..filesystem import (
+    PathBoundaryError,
+    is_link_or_reparse_point,
+    is_real_directory,
+    is_regular_nonsymlink_file,
+    reject_linked_path_components,
+    resolve_within_root,
+)
+from ..schemas import ExportONNXRequest
 
 try:
     from fastapi import APIRouter, HTTPException
@@ -14,15 +24,63 @@ except ImportError:  # pragma: no cover - headless test fallback
             self.status_code = status_code
             self.detail = detail
 
-from ..filesystem import (
-    PathBoundaryError,
-    is_link_or_reparse_point,
-    is_real_directory,
-    is_regular_nonsymlink_file,
-    reject_linked_path_components,
-    resolve_within_root,
-)
-from ..schemas import ExportONNXRequest
+
+
+def build_qgis_deepness_metadata_props(
+    class_map: Any,
+    *,
+    input_size_hw: list[int] | tuple[int, int] = (1024, 1024),
+    resolution_cm: float | None = None,
+    tile_size: int | None = None,
+    tile_overlap: int | None = None,
+    det_conf: float | None = None,
+    det_iou_thresh: float | None = None,
+) -> dict[str, str]:
+    """Build QGIS Deepness Detector metadata_props for YOLO_Ultralytics_obb static ONNX models."""
+    import json
+    names_by_idx = {
+        str(int(index)): str(entry.get("name") or entry.get("display_name") or f"class_{index}")
+        for index, entry in sorted(getattr(class_map, "model_by_index", {}).items())
+    }
+    eff_tile = int(tile_size) if tile_size is not None else int(max(input_size_hw[0], input_size_hw[1]))
+    return {
+        "model_type": "Detector",
+        "det_type": "YOLO_Ultralytics_obb",
+        "class_names": json.dumps(names_by_idx, ensure_ascii=False),
+        "resolution": str(round(float(resolution_cm if resolution_cm is not None else 3.0), 4)),
+        "tiles_size": str(eff_tile),
+        "tiles_overlap": str(int(tile_overlap if tile_overlap is not None else 20)),
+        "det_conf": str(round(float(det_conf if det_conf is not None else 0.25), 4)),
+        "det_iou_thresh": str(round(float(det_iou_thresh if det_iou_thresh is not None else 0.45), 4)),
+        "batch_size": "1",
+        "nms": "none",
+    }
+
+
+def embed_qgis_deepness_onnx_metadata(onnx_path: Path, metadata_props: dict[str, str]) -> bool:
+    """Embed QGIS Deepness key/value metadata_props directly into the ONNX protobuf graph if `onnx` is installed."""
+    try:
+        import onnx  # type: ignore[import-not-found]
+    except ImportError:
+        logging.getLogger(__name__).info("onnx package unavailable; QGIS Deepness metadata persisted in sidecar JSON only.")
+        return False
+    model = onnx.load(str(onnx_path))
+    existing = {prop.key: prop for prop in model.metadata_props}
+    for key, val in metadata_props.items():
+        if key in existing:
+            existing[key].value = str(val)
+        else:
+            entry = model.metadata_props.add()
+            entry.key = str(key)
+            entry.value = str(val)
+    tmp_out = onnx_path.with_name(f".{onnx_path.name}.{os.getpid()}.deepness.tmp")
+    from ..core.filesystem import atomic_replace_with_retry
+    try:
+        onnx.save(model, str(tmp_out))
+        atomic_replace_with_retry(tmp_out, onnx_path)
+    finally:
+        tmp_out.unlink(missing_ok=True)
+    return True
 
 
 def _validate_onnx_export_paths(
@@ -116,7 +174,7 @@ def build_router(*, state: Any, store: Any, settings: Any, app_home: Path,
                 raise HTTPException(409, detail=(
                     f"Wait for active {active.get('kind')} job {active.get('job_id')} before exporting ONNX."
                 ))
-            from ..config import load_class_map
+            from ..config import load_class_map, load_legacy_v1_class_map
             from ..settings import resolve_device
             from ..yolo26_obb import YOLO26OBBAdapter, YOLO26OBBConfig, resolve_trained_classes_for_checkpoint, sha256_file
 
@@ -142,12 +200,13 @@ def build_router(*, state: Any, store: Any, settings: Any, app_home: Path,
                 )
                 adapter.build_model(weights=staged_weights, strict_variant=False)
                 exported_trained_classes = resolve_trained_classes_for_checkpoint(source, getattr(adapter, "model", None))
-                release = adapter.export_onnx(output_path=target, opset=request.opset, dynamic=request.dynamic)
+                effective_dynamic = False if request.qgis_deepness else bool(request.dynamic)
+                release = adapter.export_onnx(output_path=target, opset=request.opset, dynamic=effective_dynamic)
                 created_target = target.is_file()
             from ..config import DEFAULT_CLASSES_PATH
             class_map = load_class_map()
             if release.class_map_hash != class_map.hash:
-                class_map = load_class_map(DEFAULT_CLASSES_PATH.with_name("classes_v1.json"))
+                class_map = load_legacy_v1_class_map()
                 if release.class_map_hash != class_map.hash:
                     raise ValueError("Exported checkpoint taxonomy is not recognized.")
             try:
@@ -165,6 +224,21 @@ def build_router(*, state: Any, store: Any, settings: Any, app_home: Path,
                 logging.exception("ONNX export succeeded but model registry update failed")
                 onnx_model_id = None
 
+            _onnx_conn_reg = getattr(state, "connector_registry", None)
+            _deepness_allowed = True if _onnx_conn_reg is None else _onnx_conn_reg.is_enabled("qgis_deepness_onnx")
+            deepness_props: dict[str, str] | None = None
+            deepness_embedded = False
+            if request.qgis_deepness and _deepness_allowed:
+                deepness_props = build_qgis_deepness_metadata_props(
+                    class_map,
+                    input_size_hw=list(adapter.predict_imgsz),
+                    resolution_cm=request.deepness_resolution_cm,
+                    tile_size=request.deepness_tile_size,
+                    tile_overlap=request.deepness_tile_overlap,
+                    det_conf=request.deepness_det_conf,
+                    det_iou_thresh=request.deepness_det_iou_thresh,
+                )
+                deepness_embedded = embed_qgis_deepness_onnx_metadata(target, deepness_props)
             payload = asdict(release)
             payload.update({
                 "source_checkpoint": str(source),
@@ -172,7 +246,10 @@ def build_router(*, state: Any, store: Any, settings: Any, app_home: Path,
                 "onnx_path": str(target),
                 "onnx_sha256": sha256_file(target),
                 "opset": request.opset,
-                "dynamic": bool(request.dynamic),
+                "dynamic": bool(effective_dynamic),
+                "qgis_deepness": bool(request.qgis_deepness),
+                "deepness_metadata_props": deepness_props,
+                "deepness_embedded_in_graph": deepness_embedded,
                 "task": "obb",
                 "class_count": len(class_map.model_by_index),
                 "trained_classes": (list(exported_trained_classes) if exported_trained_classes else None),
@@ -198,11 +275,26 @@ def build_router(*, state: Any, store: Any, settings: Any, app_home: Path,
                 with zipfile.ZipFile(tmp_ox_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
                     zf.write(target, target.name)
                     zf.write(metadata_path, metadata_path.name)
-                os.replace(tmp_ox_zip, zip_target)
+                from ..core.filesystem import atomic_replace_with_retry
+                atomic_replace_with_retry(tmp_ox_zip, zip_target)
                 zip_sha = sha256_file(zip_target)
                 exported_onnx_zips.add(zip_target.resolve())
             except Exception:
                 tmp_ox_zip.unlink(missing_ok=True)
+            if _onnx_conn_reg is not None:
+                try:
+                    _onnx_conn_reg.dispatch_event(
+                        "export.completed",
+                        {
+                            "format": "onnx",
+                            "onnx_path": str(target),
+                            "model_id": onnx_model_id,
+                            "qgis_deepness": bool(request.qgis_deepness and _deepness_allowed),
+                            "deepness_embedded_in_graph": bool(deepness_embedded),
+                        },
+                    )
+                except Exception:
+                    logging.getLogger(__name__).debug("Connector export.completed dispatch skipped", exc_info=True)
             return {"status": "completed", "onnx_path": str(target),
                     "metadata_path": str(metadata_path), "onnx_sha256": payload["onnx_sha256"],
                     "zip_path": str(zip_target) if zip_sha else None,
@@ -210,7 +302,10 @@ def build_router(*, state: Any, store: Any, settings: Any, app_home: Path,
                     "download_zip_url": f"/api/v1/model/export-onnx-zip?zip_path={zip_target}" if zip_sha else None,
                     "variant": release.variant,
                     "class_count": len(payload["class_map"]), "input_size_hw": payload["input_size_hw"],
-                    "opset": request.opset, "dynamic": bool(request.dynamic),
+                    "opset": request.opset, "dynamic": bool(effective_dynamic),
+                    "qgis_deepness": bool(request.qgis_deepness),
+                    "deepness_embedded_in_graph": deepness_embedded,
+                    "deepness_metadata_props": deepness_props,
                     "provider_note": "The ONNX Runtime OBB inference backend is available. CUDAExecutionProvider is used when installed and selected; CPUExecutionProvider is the fallback. Validate output parity on representative site imagery before production rollout.",
                     "model_id": onnx_model_id}
         except HTTPException:

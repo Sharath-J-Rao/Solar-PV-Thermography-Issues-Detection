@@ -12,11 +12,11 @@ if not "%LAUNCH_EXIT%"=="0" (
 exit /b %LAUNCH_EXIT%
 :installer_locked
 set "SOLARPV_INSTALL_LOCK_HELD="
-title HelioRise v2.9.68.10
+title HelioRise v2.11.1.1
 for %%I in ("%~dp0.") do set "APP_ROOT=%%~fI"
 cd /d "%APP_ROOT%"
-set "APP_VERSION=2.9.68.10"
-set "APP_CHECKPOINT=cp0128-full-project-maintenance"
+set "APP_VERSION=2.11.1.1"
+set "APP_CHECKPOINT=cp0129-picker-scheduler-guards"
 set "RUNTIME_DEPS_REV=9"
 set "INSTALL_DIR="
 

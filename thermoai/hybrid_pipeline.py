@@ -24,7 +24,6 @@ import os
 import logging
 
 import hashlib
-import io
 import json
 import math
 import re
@@ -194,7 +193,8 @@ class HybridRAGStore:
         try:
             if is_link_or_reparse_point(target):
                 raise ValueError("Target VLM RAG file became a symbolic link or reparse point before commit.")
-            os.replace(str(tmp_path), str(target))
+            from .core.filesystem import atomic_replace_with_retry
+            atomic_replace_with_retry(tmp_path, target)
         except Exception:
             try:
                 os.unlink(tmp_path)
@@ -203,6 +203,7 @@ class HybridRAGStore:
             raise
 
     def list_rules(self, project_id: str = "default", *, strict: bool = False) -> list[dict[str, Any]]:
+        """Execute list rules on ``HybridRAGStore``."""
         p = self._rules_file(project_id)
         custom = self._read_validated_custom_rules(p, strict=strict)
         by_id = {r["rule_id"]: dict(r, builtin=True) for r in DEFAULT_IEC_RAG_RULES}
@@ -220,6 +221,7 @@ class HybridRAGStore:
         standard: str = "Site SOP",
         rule_id: str | None = None,
     ) -> dict[str, Any]:
+        """Execute upsert rule on ``HybridRAGStore``."""
         clean_title = str(title or "").strip()[:180]
         clean_guidance = str(guidance or "").strip()[:2000]
         if not clean_title or not clean_guidance:
@@ -242,6 +244,7 @@ class HybridRAGStore:
         return new_rule
 
     def delete_rule(self, project_id: str, rule_id: str) -> bool:
+        """Execute delete rule on ``HybridRAGStore``."""
         p = self._rules_file(project_id)
         if not p.exists():
             return False
@@ -263,6 +266,7 @@ class HybridRAGStore:
         module_type: str | None = None,
         top_k: int = 5,
     ) -> list[dict[str, Any]]:
+        """Execute retrieve context on ``HybridRAGStore``."""
         rules = self.list_rules(project_id)
         q_tokens = set(re.findall(r"[a-z0-9_]+", str(query or "").casefold()))
         cls_set = {str(c).strip().casefold() for c in class_names if str(c).strip()}
@@ -770,6 +774,7 @@ def export_vlm_sft_and_rag_package(
                         if merged_sft_jpg:
                             jpeg_bytes = merged_sft_jpg
                 except Exception:
+                    logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/hybrid_pipeline.py:773", exc_info=True)
                     continue
                 sample_idx += 1
                 img_rel = f"images/sample_{sample_idx:05d}.jpg"

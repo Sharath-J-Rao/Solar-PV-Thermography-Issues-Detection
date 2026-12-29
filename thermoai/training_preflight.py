@@ -2,18 +2,22 @@
 from __future__ import annotations
 import logging
 from datetime import datetime, timezone
-import hashlib, json, shutil, sys
+import hashlib
+import json
+import shutil
+import sys
 from pathlib import Path
 from typing import Any
 from .config import DEFAULT_CLASSES_PATH, canonical_class_taxonomy, load_class_map
 
-def _sha256_file(path: Path) -> str:
-    from .manifest import file_sha256
-    return file_sha256(path)
+from .core.hashing import sha256_file as _sha256_file
 
 def verify_supervision_and_optimizer_math_oracle(*, requested_device: str = "auto") -> dict[str, Any]:
+    """Execute verify supervision and optimizer math oracle."""
     try:
-        import torch, torch.nn as nn, torch.nn.functional as F
+        import torch
+        import torch.nn as nn
+        import torch.nn.functional as F
     except ImportError:
         return {"status": "NOT_VERIFIED", "detail": "PyTorch is not installed in this Python process."}
     try:
@@ -28,11 +32,17 @@ def _run_supervision_and_optimizer_math_oracle(
     import numpy as np
     torch.manual_seed(2026)
     nc = 41
-    known = torch.zeros((2, nc), dtype=torch.bool); known[0, [1, 5]] = True; known[1, [21]] = True
-    absent = torch.zeros((2, nc), dtype=torch.bool); absent[0, 5] = True
+    known = torch.zeros((2, nc), dtype=torch.bool)
+    known[0, [1, 5]] = True
+    known[1, [21]] = True
+    absent = torch.zeros((2, nc), dtype=torch.bool)
+    absent[0, 5] = True
     neg_w = torch.tensor([1.0, 2.0], dtype=torch.float32)
-    l1 = torch.randn((2, 4, nc), requires_grad=True); l2 = torch.randn((2, 4, nc), requires_grad=True)
-    tgt = torch.zeros((2, 4, nc)); tgt[0, 0, 1] = 1.0; tgt[1, 2, 21] = 1.0
+    l1 = torch.randn((2, 4, nc), requires_grad=True)
+    l2 = torch.randn((2, 4, nc), requires_grad=True)
+    tgt = torch.zeros((2, 4, nc))
+    tgt[0, 0, 1] = 1.0
+    tgt[1, 2, 21] = 1.0
 
     def _bce(p, t, ign=False, wu=False):
         zeros = torch.zeros_like(p)
@@ -59,12 +69,15 @@ def _run_supervision_and_optimizer_math_oracle(
 
     (_bce(l1, tgt).sum() + _bce(l2, tgt).sum()).backward()
     for bn, g in (("one2many", l1.grad), ("one2one", l2.grad)):
-        if g is None or not bool(torch.isfinite(g).all()): return {"status": "FAIL", "detail": f"Non-finite gradients in {bn}"}
+        if g is None or not bool(torch.isfinite(g).all()):
+            return {"status": "FAIL", "detail": f"Non-finite gradients in {bn}"}
         if float(g[0, :, [i for i in range(nc) if i not in (1, 5)]].abs().max()) != 0.0 or float(g[1, :, [i for i in range(nc) if i != 21]].abs().max()) != 0.0:
             return {"status": "FAIL", "detail": f"Unknown gradient leak in {bn}"}
         if float(g[0, 0, 1]) >= 0.0 or float(g[1, 2, 21]) >= 0.0 or float(g[0, 1, 5]) <= 0.0:
             return {"status": "FAIL", "detail": f"Positive/strict-absent gradient sign failure in {bn}"}
-    pert = l1.detach().clone(); pert[0, :, 21] += 50.0; pert[1, :, 1] -= 50.0
+    pert = l1.detach().clone()
+    pert[0, :, 21] += 50.0
+    pert[1, :, 1] -= 50.0
     if abs(float(_bce(l1.detach(), tgt).sum()) - float(_bce(pert, tgt).sum())) > 1e-6:
         return {"status": "FAIL", "detail": "Unknown-logit perturbation changed masked BCE loss"}
     # Verify NaN / +Inf / -Inf on unknown classes cannot leak through pre-BCE masking in forward or backward
@@ -77,18 +90,24 @@ def _run_supervision_and_optimizer_math_oracle(
     nf_loss.backward()
     if not bool(torch.isfinite(nf_loss).item()) or nonfin.grad is None or not bool(torch.isfinite(nonfin.grad).all().item()):
         return {"status": "FAIL", "detail": "Pre-BCE mask failed to isolate NaN/Inf on unknown class logits"}
-    hi = torch.full((2, 4, nc), 2.5, requires_grad=True); _bce(hi, tgt, True, True).sum().backward()
+    hi = torch.full((2, 4, nc), 2.5, requires_grad=True)
+    _bce(hi, tgt, True, True).sum().backward()
     if float(hi.grad[0, 1, 1]) != 0.0 or float(hi.grad[0, 1, 5]) <= 0.0:
         return {"status": "FAIL", "detail": "Warmup boundary check failed"}
     for opt_name in ("AdamW", "SGD"):
         convs = nn.ModuleList([nn.Conv2d(16, nc, 1) for _ in range(6)])
-        ema_c = nn.ModuleList([nn.Conv2d(16, nc, 1) for _ in range(6)]); ema_c.load_state_dict(convs.state_dict())
+        ema_c = nn.ModuleList([nn.Conv2d(16, nc, 1) for _ in range(6)])
+        ema_c.load_state_dict(convs.state_dict())
         opt = torch.optim.AdamW(convs.parameters(), lr=1e-2, weight_decay=0.05) if opt_name == "AdamW" else torch.optim.SGD(convs.parameters(), lr=1e-2, momentum=0.937, weight_decay=0.05)
         x = torch.randn((2, 16, 4, 4))
-        sum(c(x).pow(2).sum() for c in convs).backward(); opt.step(); opt.zero_grad()
+        sum(c(x).pow(2).sum() for c in convs).backward()
+        opt.step()
+        opt.zero_grad()
         act = torch.zeros(nc, dtype=torch.bool)
         for mb in ([1, 5], [21]):
-            mm = torch.zeros(nc, dtype=torch.bool); mm[mb] = True; act |= mm
+            mm = torch.zeros(nc, dtype=torch.bool)
+            mm[mb] = True
+            act |= mm
             sum((c(x) * mm[None, :, None, None].float()).sum() for c in convs).backward()
         inact = ~act
         snaps = [(p, p.detach()[inact].clone(), {k: v.detach()[inact].clone() for k, v in opt.state.get(p, {}).items() if isinstance(v, torch.Tensor) and v.shape == p.shape}) for c in convs for p in (c.weight, c.bias)]
@@ -98,9 +117,12 @@ def _run_supervision_and_optimizer_math_oracle(
             for p, pv, ss in snaps:
                 p.data[inact] = pv
                 for k, v in opt.state.get(p, {}).items():
-                    if k in ss: v[inact] = ss[k]
-            for p, ep in zip(convs.parameters(), ema_c.parameters()): ep.data.mul_(0.99).add_(p.data, alpha=0.01)
-            for ep, ev in esnaps: ep.data[inact] = ev
+                    if k in ss:
+                        v[inact] = ss[k]
+            for p, ep in zip(convs.parameters(), ema_c.parameters()):
+                ep.data.mul_(0.99).add_(p.data, alpha=0.01)
+            for ep, ev in esnaps:
+                ep.data[inact] = ev
         for (p, pv, ss), (ep, ev) in zip(snaps, esnaps):
             if float((p.detach()[inact] - pv).abs().max()) != 0.0 or float((ep.detach()[inact] - ev).abs().max()) != 0.0:
                 return {"status": "FAIL", "detail": f"{opt_name} inactive row drifted"}
@@ -133,8 +155,10 @@ def _run_supervision_and_optimizer_math_oracle(
     # 6. Verify Freeze-BatchNorm running_mean / running_var invariance while affine gamma/beta train
     bn_net = nn.Sequential(nn.Conv2d(8, 8, 3, padding=1), nn.BatchNorm2d(8))
     bn_net.train()
-    bn_net[1].running_mean.fill_(1.25); bn_net[1].running_var.fill_(2.50)
-    rm_before = bn_net[1].running_mean.clone(); rv_before = bn_net[1].running_var.clone()
+    bn_net[1].running_mean.fill_(1.25)
+    bn_net[1].running_var.fill_(2.50)
+    rm_before = bn_net[1].running_mean.clone()
+    rv_before = bn_net[1].running_var.clone()
     bn_net[1].eval()
     bn_net(torch.randn((4, 8, 8, 8))).pow(2).sum().backward()
     if float((bn_net[1].running_mean - rm_before).abs().max()) != 0.0 or float((bn_net[1].running_var - rv_before).abs().max()) != 0.0 or bn_net[1].weight.grad is None:
@@ -179,12 +203,17 @@ def _run_supervision_and_optimizer_math_oracle(
         ),
     }
 
-def run_production_training_preflight(*, app_home: Path, dataset_parent: str | Path | None = None, data_yaml: str | Path | None = None, variant: str = "yolo26m-obb", requested_device: str = "auto", split_strategy: str = "image", validation_fraction: float = 0.2, technology_filter: str = "all", validation_dataset_dir: str | Path | None = None, base_weights: str | Path | None = None, finetune_mode: bool = False, negative_samples: list[dict[str, str]] | None = None, training_only_yamls: list[Path] | None = None, include_grayscale_mirrors: bool = False) -> dict[str, Any]:
-    gates: list[dict[str, Any]] = []; warnings: list[str] = []; hashes: dict[str, Any] = {}
-    tax = canonical_class_taxonomy(); cmap = load_class_map(DEFAULT_CLASSES_PATH)
+def run_production_training_preflight(*, app_home: Path, dataset_parent: str | Path | None = None, data_yaml: str | Path | None = None, variant: str = "yolo26m-obb", requested_device: str = "auto", split_strategy: str = "image", validation_fraction: float = 0.2, technology_filter: str = "all", validation_dataset_dir: str | Path | None = None, base_weights: str | Path | None = None, finetune_mode: bool = False, negative_samples: list[dict[str, str]] | None = None, training_only_yamls: list[Path] | None = None, include_grayscale_mirrors: bool = False, feedback_only_training: bool = False) -> dict[str, Any]:
+    """Execute run production training preflight."""
+    gates: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    hashes: dict[str, Any] = {}
+    tax = canonical_class_taxonomy()
+    cmap = load_class_map(DEFAULT_CLASSES_PATH)
     gates.append({"gate": "canonical_41_taxonomy", "status": "PASS" if len(tax.get("classes") or []) == 41 else "FAIL", "detail": f"41 classes verified (hash={cmap.hash[:12]})."})
     gates.append({"gate": "supervision_and_optimizer_math_oracle", **verify_supervision_and_optimizer_math_oracle(requested_device=requested_device)})
-    home_res = Path(app_home).expanduser().resolve(); home_res.mkdir(parents=True, exist_ok=True)
+    home_res = Path(app_home).expanduser().resolve()
+    home_res.mkdir(parents=True, exist_ok=True)
     free_b = shutil.disk_usage(home_res).free
     gates.append({"gate": "disk_headroom", "status": "PASS" if free_b >= 512 * 1024**2 else "FAIL", "detail": f"{round(free_b / 1024**3, 2)} GiB free."})
     if data_yaml and Path(str(data_yaml)).expanduser().is_file():
@@ -201,7 +230,9 @@ def run_production_training_preflight(*, app_home: Path, dataset_parent: str | P
         if not dp.is_dir():
             gates.append({"gate": "dataset_and_supervision_manifest", "status": "FAIL", "detail": f"Missing folder: {dp}"})
         else:
-            pr = home_res / "cache" / "preflight_probe"; shutil.rmtree(pr, ignore_errors=True); pr.mkdir(parents=True, exist_ok=True)
+            pr = home_res / "cache" / "preflight_probe"
+            shutil.rmtree(pr, ignore_errors=True)
+            pr.mkdir(parents=True, exist_ok=True)
             try:
                 from .training import prepare_virtual_dataset
                 from .supervision import validate_training_artifacts
@@ -213,6 +244,21 @@ def run_production_training_preflight(*, app_home: Path, dataset_parent: str | P
                 gates.append({"gate": "dataset_and_supervision_manifest", "status": "FAIL", "detail": str(exc)})
             finally:
                 shutil.rmtree(pr, ignore_errors=True)
+    elif feedback_only_training:
+        pr = home_res / "cache" / "preflight_probe"
+        shutil.rmtree(pr, ignore_errors=True)
+        pr.mkdir(parents=True, exist_ok=True)
+        try:
+            from .training import prepare_virtual_dataset
+            from .supervision import validate_training_artifacts
+            prep = prepare_virtual_dataset(None, pr, validation_fraction=validation_fraction, split_strategy=split_strategy, technology_filter=technology_filter, validation_dataset_dir=str(validation_dataset_dir) if validation_dataset_dir else None, negative_samples=negative_samples, training_only_yamls=training_only_yamls, include_grayscale_mirrors=bool(include_grayscale_mirrors), feedback_only_training=True)
+            _, sm, sp = validate_training_artifacts(Path(prep["data_yaml"]))
+            hashes.update({"feedback_only_training": True, "supervision_manifest_sha256": _sha256_file(sp)})
+            gates.append({"gate": "dataset_and_supervision_manifest", "status": "PASS", "detail": f"Prepared harvested-feedback-only dataset: {prep.get('train_images')} train / {prep.get('val_images')} val images."})
+        except Exception as exc:
+            gates.append({"gate": "dataset_and_supervision_manifest", "status": "FAIL", "detail": str(exc)})
+        finally:
+            shutil.rmtree(pr, ignore_errors=True)
     else:
         gates.append({"gate": "dataset_and_supervision_manifest", "status": "NOT_VERIFIED", "detail": "No dataset path supplied yet."})
     if finetune_mode and not (base_weights and str(base_weights).strip()):
@@ -363,6 +409,7 @@ def auto_prepare_and_preflight_training(
     negative_samples: list[dict[str, Any]] | None = None,
     training_only_yamls: list[Path] | None = None,
     include_grayscale_mirrors: bool = False,
+    feedback_only_training: bool = False,
     expected_dataset_yamls: list[str] | None = None,
     max_cache_age_seconds: float = 600.0,
     progress_callback: Any | None = None,
@@ -383,7 +430,25 @@ def auto_prepare_and_preflight_training(
     resolved_prepared_dir: str | None = str(prepared_dataset_dir) if prepared_dataset_dir else None
     resolved_data_yaml: str | None = str(data_yaml) if data_yaml else None
 
-    if dataset_parent and str(dataset_parent).strip():
+    if feedback_only_training:
+        prepared_summary = prepare_virtual_dataset(
+            None,
+            home_res / "cache" / "datasets",
+            validation_fraction=float(validation_fraction),
+            seed=int(split_seed),
+            split_strategy=str(split_strategy),
+            technology_filter=norm_tech,
+            validation_dataset_dir=str(validation_dataset_dir) if validation_dataset_dir else None,
+            negative_samples=negative_samples,
+            training_only_yamls=training_only_yamls,
+            include_grayscale_mirrors=bool(include_grayscale_mirrors),
+            feedback_only_training=True,
+            progress_callback=progress_callback,
+        )
+        scan_executed = True
+        resolved_prepared_dir = str(prepared_summary["dataset_dir"])
+        resolved_data_yaml = str(prepared_summary["data_yaml"])
+    elif dataset_parent and str(dataset_parent).strip():
         fresh_hit = None
         if not expected_dataset_yamls:
             fresh_hit = _is_prepared_scan_cache_fresh(
@@ -452,6 +517,7 @@ def auto_prepare_and_preflight_training(
         negative_samples=negative_samples,
         training_only_yamls=training_only_yamls,
         include_grayscale_mirrors=bool(include_grayscale_mirrors),
+        feedback_only_training=bool(feedback_only_training),
     )
     blockers = list(preflight_rec.get("blockers") or [g for g in preflight_rec.get("gates", []) if g.get("status") == "FAIL"])
     warnings_out = list(preflight_rec.get("warnings") or []) + [
@@ -545,7 +611,8 @@ def create_training_run_bundle_zip(
                     "files": files_added,
                 }, indent=2),
             )
-        os.replace(tmp_zip, target_zip)
+        from .core.filesystem import atomic_replace_with_retry
+        atomic_replace_with_retry(tmp_zip, target_zip)
     finally:
         tmp_zip.unlink(missing_ok=True)
 

@@ -51,11 +51,13 @@ def _iter_images(folder: Path):
                             if dot != -1 and name[dot:].lower() in IMAGE_EXTENSIONS:
                                 yield Path(entry.path)
                     except OSError:
+                        logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/negative_samples.py:54", exc_info=True)
                         continue
                 if subdirs:
                     subdirs.sort(reverse=True)
                     stack.extend(subdirs)
         except OSError:
+            logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/negative_samples.py:59", exc_info=True)
             continue
 
 
@@ -106,7 +108,8 @@ def _raster_preview(path: Path, max_side: int = 2400) -> tuple[str, int, int, bo
     import numpy as np
     import rasterio
     from rasterio.enums import Resampling
-    with rasterio.open(path) as dataset:
+    from .inference import _fast_gdal_env, _safe_rasterio_open
+    with _fast_gdal_env(rasterio), _safe_rasterio_open(rasterio, path) as dataset:
         width, height = int(dataset.width), int(dataset.height)
         scale = min(1.0, float(max_side) / max(width, height))
         out_width = max(1, int(round(width * scale)))
@@ -220,7 +223,8 @@ def render_negative_raster_tile(path_value: str, z: int, x: int, y: int, *, allo
     if x < 0 or y < 0 or x >= tile_count or y >= tile_count:
         raise ValueError("Tile coordinates are outside the XYZ matrix.")
 
-    with rasterio.open(source) as dataset:
+    from .inference import _fast_gdal_env, _safe_rasterio_open
+    with _fast_gdal_env(rasterio), _safe_rasterio_open(rasterio, source) as dataset:
         if not dataset.count or dataset.width < 1 or dataset.height < 1:
             raise ValueError("The raster has no readable image bands.")
         max_zoom = max(0, int(math.ceil(math.log2(max(dataset.width, dataset.height) / 256.0))))
@@ -299,15 +303,8 @@ class NegativeSampleStore:
     def _write(self, sources: list[dict[str, Any]]) -> None:
         payload = {"schema_version": 1, "updated_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                    "sources": sources}
-        temporary = self.path.with_name(self.path.name + ".tmp")
-        try:
-            temporary.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-            os.replace(temporary, self.path)
-        finally:
-            try:
-                temporary.unlink(missing_ok=True)
-            except OSError:
-                logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 261")
+        from .core.filesystem import atomic_write_json
+        atomic_write_json(self.path, payload, indent=2, ensure_ascii=False, mode=0o644)
 
     def list_sources(self, *, refresh_counts: bool = False) -> list[dict[str, Any]]:
         """Return registered sources using manifest-cached counts for ordinary settings reads.
@@ -358,6 +355,7 @@ class NegativeSampleStore:
         negative_class_indices: list[int] | None = None,
         asset_path: str | None = None,
     ) -> dict[str, Any]:
+        """Execute add folder on ``NegativeSampleStore``."""
         if category not in NEGATIVE_CATEGORIES:
             raise ValueError(f"Unsupported negative-sample category: {category}")
         folder = Path(folder_value).expanduser().resolve()
@@ -512,9 +510,8 @@ class NegativeSampleStore:
             existing = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.exists() else {"schema_version": 1, "clips": []}
             clips = existing.get("clips", []) if isinstance(existing, dict) else []
             clips.append(record)
-            temporary = manifest_path.with_name(manifest_path.name + ".tmp")
-            temporary.write_text(json.dumps({"schema_version": 1, "clips": clips}, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-            os.replace(temporary, manifest_path)
+            from .core.filesystem import atomic_write_json
+            atomic_write_json(manifest_path, {"schema_version": 1, "clips": clips}, indent=2, ensure_ascii=False, mode=0o644)
         except (OSError, json.JSONDecodeError, TypeError):
             # The images and registry are authoritative; metadata is supplementary.
             logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 437")
@@ -525,6 +522,7 @@ class NegativeSampleStore:
                 "tile_height": tile_height, "overlap": float(overlap)}
 
     def remove(self, source_id: str) -> bool:
+        """Execute remove on ``NegativeSampleStore``."""
         sources = self._read()
         retained = [item for item in sources if str(item.get("id", "")) != source_id]
         if len(retained) == len(sources):
@@ -939,6 +937,7 @@ def import_negative_samples_from_geojson(
                     if sp.area >= 4.0:
                         px_polys.append(sp)
         except Exception:
+            logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/negative_samples.py:944", exc_info=True)
             continue
 
     if not px_polys:
@@ -1099,6 +1098,7 @@ def export_class_only_negative_tiles(
             cx = sum(float(p[0]) for p in pts) / len(pts)
             cy = sum(float(p[1]) for p in pts) / len(pts)
         except (TypeError, ValueError, IndexError):
+            logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/negative_samples.py:1104", exc_info=True)
             continue
         for w_idx, win in enumerate(windows):
             if win.x_off <= cx <= (win.x_off + win.width) and win.y_off <= cy <= (win.y_off + win.height):

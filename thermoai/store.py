@@ -11,6 +11,7 @@ import math
 import json
 import sqlite3
 import uuid
+import weakref
 import os
 import errno
 import logging
@@ -269,7 +270,77 @@ def _load(value: str | None, default: Any = None) -> Any:
         return default
 
 
+class _PooledSQLiteConnection:
+    """Thin proxy over a thread-local SQLite connection; `.close()` returns it to the pool cleanly."""
+
+    __slots__ = ("_conn", "_store", "_closed")
+
+    def __init__(self, conn: sqlite3.Connection, store: "SQLiteStore") -> None:
+        self._conn = conn
+        self._store = store
+        self._closed = False
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._conn, name)
+
+    def __enter__(self) -> "_PooledSQLiteConnection":
+        self._conn.__enter__()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        return self._conn.__exit__(exc_type, exc_val, exc_tb)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._store._release_pooled_connection(self._conn)
+
+
+class _ThreadSQLiteConnHolder:
+    """Thread-local slot whose finalizer closes & evicts its pooled SQLite connection on thread exit."""
+
+    def __init__(self, conn: sqlite3.Connection, gen: int) -> None:
+        self.conn = conn
+        self.gen = gen
+
+
+def _evict_single_pooled_conn(
+    pool_lock: threading.Lock,
+    conns: set[sqlite3.Connection],
+    conn_threads: dict[sqlite3.Connection, threading.Thread],
+    conn: sqlite3.Connection,
+) -> None:
+    with pool_lock:
+        was_present = conn in conns
+        conns.discard(conn)
+        conn_threads.pop(conn, None)
+    if was_present:
+        try:
+            conn.close()
+        except sqlite3.Error:
+            logging.getLogger(__name__).debug("Ignored SQLite close error during thread-exit cleanup")
+
+
+def _close_sqlite_pool_set(
+    pool_lock: threading.Lock,
+    conns: set[sqlite3.Connection],
+    conn_threads: dict[sqlite3.Connection, threading.Thread] | None = None,
+) -> None:
+    with pool_lock:
+        snapshot = list(conns)
+        conns.clear()
+        if conn_threads is not None:
+            conn_threads.clear()
+    for conn in snapshot:
+        try:
+            conn.close()
+        except sqlite3.Error:
+            logging.getLogger(__name__).debug("Ignored SQLite pool close error during finalization")
+
+
 class SQLiteStore:
+    """Encapsulates sqlite store state and operations."""
     def __init__(self, path: str | Path, *, busy_timeout_ms: int = 30000):
         self.path = Path(path)
         self.busy_timeout_ms = int(busy_timeout_ms)
@@ -280,17 +351,107 @@ class SQLiteStore:
         # SQLite still provides cross-process locking through its own transaction layer.
         self.maintenance_lock = threading.RLock()
         self._tx_local = threading.local()
+        self._pool_local = threading.local()
+        self._pool_lock = threading.Lock()
+        self._pooled_conns: set[sqlite3.Connection] = set()
+        self._pooled_conn_threads: dict[sqlite3.Connection, threading.Thread] = {}
+        self._pool_generation: int = 0
+        self._pool_finalizer = weakref.finalize(
+            self, _close_sqlite_pool_set, self._pool_lock, self._pooled_conns, self._pooled_conn_threads
+        )
         self.initialize()
 
-    def connect(self) -> sqlite3.Connection:
+    def _open_raw_connection(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path, timeout=self.busy_timeout_ms / 1000.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA temp_store=MEMORY")
-        conn.execute("PRAGMA cache_size=-16384")
+        conn.execute("PRAGMA cache_size=-65536")
+        conn.execute("PRAGMA mmap_size=268435456")
         conn.execute(f"PRAGMA busy_timeout={self.busy_timeout_ms}")
         return conn
+
+    def _release_pooled_connection(self, conn: sqlite3.Connection) -> None:
+        try:
+            if conn.in_transaction:
+                conn.rollback()
+        except sqlite3.Error:
+            with self._pool_lock:
+                self._pooled_conns.discard(conn)
+                self._pooled_conn_threads.pop(conn, None)
+            try:
+                conn.close()
+            except sqlite3.Error:
+                logging.getLogger(__name__).debug("Failed to close broken pooled SQLite connection")
+            if getattr(self._pool_local, "conn", None) is conn:
+                self._pool_local.conn = None
+                self._pool_local.holder = None
+            return
+        with self._pool_lock:
+            still_tracked = conn in self._pooled_conns
+        if not still_tracked:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                logging.getLogger(__name__).debug("Failed to close evicted SQLite connection")
+
+    def close_pooled_connections(self) -> None:
+        """Close all thread-local pooled SQLite connections (required before restore/file replacement)."""
+        with self._pool_lock:
+            self._pool_generation += 1
+            snapshot = list(self._pooled_conns)
+            self._pooled_conns.clear()
+            self._pooled_conn_threads.clear()
+        self._pool_local.conn = None
+        self._pool_local.holder = None
+        for conn in snapshot:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                logging.getLogger(__name__).debug("Ignored SQLite close error while draining connection pool")
+
+    def close(self) -> None:
+        """Execute close on ``SQLiteStore``."""
+        self.close_pooled_connections()
+
+    def connect(self, *, pooled: bool = True) -> sqlite3.Connection:
+        """Execute connect on ``SQLiteStore``."""
+        if not pooled:
+            return self._open_raw_connection()
+        gen = self._pool_generation
+        cached = getattr(self._pool_local, "conn", None)
+        cached_gen = getattr(self._pool_local, "gen", -1)
+        if cached is not None and cached_gen == gen:
+            with self._pool_lock:
+                tracked = cached in self._pooled_conns
+            if tracked:
+                return _PooledSQLiteConnection(cached, self)  # type: ignore[return-value]
+        # Reap any pooled connections belonging to threads that have already exited.
+        dead_conns: list[sqlite3.Connection] = []
+        with self._pool_lock:
+            for tracked_conn, owner_th in list(self._pooled_conn_threads.items()):
+                if not owner_th.is_alive():
+                    dead_conns.append(tracked_conn)
+                    self._pooled_conns.discard(tracked_conn)
+                    self._pooled_conn_threads.pop(tracked_conn, None)
+        for dead_conn in dead_conns:
+            try:
+                dead_conn.close()
+            except sqlite3.Error:
+                logging.getLogger(__name__).debug("Ignored SQLite close error while reaping dead-thread connection")
+        conn = self._open_raw_connection()
+        cur_thread = threading.current_thread()
+        with self._pool_lock:
+            self._pooled_conns.add(conn)
+            self._pooled_conn_threads[conn] = cur_thread
+            cur_gen = self._pool_generation
+        holder = _ThreadSQLiteConnHolder(conn, cur_gen)
+        weakref.finalize(holder, _evict_single_pooled_conn, self._pool_lock, self._pooled_conns, self._pooled_conn_threads, conn)
+        self._pool_local.conn = conn
+        self._pool_local.gen = cur_gen
+        self._pool_local.holder = holder
+        return _PooledSQLiteConnection(conn, self)  # type: ignore[return-value]
 
     def initialize(self) -> None:
         """Create legacy tables if needed and apply forward-only migrations."""
@@ -457,6 +618,30 @@ class SQLiteStore:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_review_events_detection_id ON review_events(detection_id)")
             conn.commit()
             self._ensure_run_datasets_lineage_roles(conn)
+            self._ensure_detection_vlm_audit_columns(conn)
+
+    @staticmethod
+    def _ensure_detection_vlm_audit_columns(conn: sqlite3.Connection) -> None:
+        """VLM-02: Idempotently add VLM audit & immutable YOLO baseline columns to detections without breaking v13 migration checksum."""
+        existing = {str(r["name"]) for r in conn.execute("PRAGMA table_info(detections)").fetchall()}
+        additions = (
+            ("yolo_original_class_index", "INTEGER"),
+            ("yolo_original_class_name", "TEXT"),
+            ("vlm_reviewed", "INTEGER DEFAULT 0"),
+            ("vlm_changed", "INTEGER DEFAULT 0"),
+            ("vlm_action", "TEXT"),
+            ("vlm_change_summary", "TEXT"),
+            ("vlm_confidence", "REAL"),
+            ("vlm_model", "TEXT"),
+            ("vlm_rationale", "TEXT"),
+        )
+        added_any = False
+        for col_name, col_type in additions:
+            if col_name not in existing:
+                conn.execute(f"ALTER TABLE detections ADD COLUMN {col_name} {col_type}")
+                added_any = True
+        if added_any:
+            conn.commit()
 
     @staticmethod
     def _ensure_run_datasets_lineage_roles(conn: sqlite3.Connection) -> None:
@@ -680,6 +865,7 @@ class SQLiteStore:
         self, recommendation_id: str, project_id: str, dataset_fingerprint: str,
         provider: str, model: str, recommendation: dict[str, Any],
     ) -> dict[str, Any]:
+        """Execute create ai training recommendation on ``SQLiteStore``."""
         now = _now()
         with self.transaction() as conn:
             if not conn.execute("SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
@@ -692,6 +878,7 @@ class SQLiteStore:
         return self.get_ai_training_recommendation(recommendation_id) or {}
 
     def get_ai_training_recommendation(self, recommendation_id: str) -> dict[str, Any] | None:
+        """Execute get ai training recommendation on ``SQLiteStore``."""
         with closing(self.connect()) as conn, conn:
             row = conn.execute("SELECT * FROM ai_training_recommendations WHERE id=?", (recommendation_id,)).fetchone()
         if row is None:
@@ -746,6 +933,7 @@ class SQLiteStore:
     def update_ai_training_recommendation(
         self, recommendation_id: str, *, status: str, job_id: str | None = None,
     ) -> dict[str, Any] | None:
+        """Execute update ai training recommendation on ``SQLiteStore``."""
         if status not in {"proposed", "started", "rejected"}:
             raise StoreError("Invalid AI training recommendation status.")
         with self.transaction() as conn:
@@ -1102,6 +1290,7 @@ class SQLiteStore:
         # transaction is active, and prevent new writes during the replacement.
         # Reuse an active transaction connection on the same thread so nested
         # store calls cannot self-deadlock on SQLite's write lock.
+        """Execute transaction on ``SQLiteStore``."""
         import time
         with self.maintenance_lock:
             existing = getattr(self._tx_local, "conn", None)
@@ -1130,10 +1319,16 @@ class SQLiteStore:
                     conn.rollback()
                 raise
             finally:
+                if timeout_ms is not None and int(timeout_ms) > 0:
+                    try:
+                        conn.execute(f"PRAGMA busy_timeout={self.busy_timeout_ms}")
+                    except sqlite3.Error:
+                        logging.getLogger(__name__).debug("Failed to reset pooled busy_timeout")
                 self._tx_local.conn = None
                 conn.close()
 
     def create_project(self, name: str, settings: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Execute create project on ``SQLiteStore``."""
         clean_name = str(name).strip()
         if not clean_name or len(clean_name) > 160:
             raise ValueError("Project name must contain 1..160 non-whitespace characters")
@@ -1159,7 +1354,38 @@ class SQLiteStore:
             return {"id": row["id"], "name": row["name"], "profile": row["profile"],
                     "settings": _load(row["settings_json"], {}), "created_at": row["created_at"], "updated_at": row["updated_at"]}
 
+    def get_project(self, project_id: str) -> dict[str, Any] | None:
+        """Return one project record by ID (or ``None`` if absent)."""
+        pid = str(project_id or "").strip()
+        if not pid:
+            return None
+        with closing(self.connect()) as conn, conn:
+            row = conn.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
+        if row is None:
+            return None
+        return {
+            "id": row["id"],
+            "name": row["name"],
+            "profile": row["profile"],
+            "settings": _load(row["settings_json"], {}),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def get_detection_project_id(self, detection_id: str) -> str | None:
+        """Resolve the owning ``project_id`` for a detection ID via ``runs`` (or ``None``)."""
+        did = str(detection_id or "").strip()
+        if not did:
+            return None
+        with closing(self.connect()) as conn, conn:
+            row = conn.execute(
+                "SELECT r.project_id FROM detections d JOIN runs r ON r.id = d.run_id WHERE d.id = ? LIMIT 1",
+                (did,),
+            ).fetchone()
+        return str(row["project_id"]) if row is not None and row["project_id"] else None
+
     def list_projects(self) -> list[dict[str, Any]]:
+        """List all projects ordered newest-first."""
         with closing(self.connect()) as conn, conn:
             rows = conn.execute("SELECT * FROM projects ORDER BY created_at DESC").fetchall()
         return [{"id": r["id"], "name": r["name"], "profile": r["profile"],
@@ -1167,6 +1393,7 @@ class SQLiteStore:
                  "updated_at": r["updated_at"]} for r in rows]
 
     def create_run(self, project_id: str, mode: str, config: dict[str, Any], model_id: str | None = None) -> str:
+        """Execute create run on ``SQLiteStore``."""
         allowed = {"ortho_only", "hybrid_ortho_frames", "images_only_batch", "training"}
         if mode not in allowed:
             raise ValueError(f"Unsupported run mode: {mode}")
@@ -1259,9 +1486,9 @@ class SQLiteStore:
             raise StoreError("Model checkpoint checksum does not match the file on disk")
         digest = computed_digest or supplied_digest
         # Recognize the archived thermal taxonomy by its exact checksum.
-        from .config import DEFAULT_CLASSES_PATH, load_class_map
+        from .config import DEFAULT_CLASSES_PATH, load_class_map, load_legacy_v1_class_map
         if class_map_sha256 and taxonomy_path is None:
-            legacy_map = load_class_map(DEFAULT_CLASSES_PATH.with_name("classes_v1.json"))
+            legacy_map = load_legacy_v1_class_map()
             if class_map_sha256 == legacy_map.hash:
                 taxonomy_profile = legacy_map.profile
         new_metadata = dict(metadata or {})
@@ -1351,6 +1578,7 @@ class SQLiteStore:
             return model_id
 
     def link_run_model(self, run_id: str, model_id: str, *, output_path: str | Path | None = None, connection: sqlite3.Connection | None = None) -> None:
+        """Execute link run model on ``SQLiteStore``."""
         with (nullcontext(connection) if connection is not None else self.transaction()) as conn:
             run = conn.execute("SELECT project_id FROM runs WHERE id=?", (run_id,)).fetchone()
             model = conn.execute("SELECT project_id FROM model_versions WHERE id=?", (model_id,)).fetchone()
@@ -1365,7 +1593,8 @@ class SQLiteStore:
             if output_path is not None:
                 fields.append("output_path=?")
                 values.append(str(Path(output_path).expanduser().resolve()))
-            if not set(fields).issubset({"model_id=?", "updated_at=?", "output_path=?"}):
+            _ALLOWED_RUN_MODEL_ASSIGNMENTS: frozenset[str] = frozenset({"model_id=?", "updated_at=?", "output_path=?"})
+            if not set(fields).issubset(_ALLOWED_RUN_MODEL_ASSIGNMENTS):
                 raise StoreError("Disallowed column assignment in update_run_model")
             values.append(run_id)
             conn.execute(f"UPDATE runs SET {','.join(fields)} WHERE id=?", values)
@@ -1654,6 +1883,7 @@ class SQLiteStore:
                     sp_res.unlink(missing_ok=True)
                     unlinked_files += 1
             except OSError:
+                logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/store.py:1788", exc_info=True)
                 continue
         return {
             "superseded_jobs": len(removed_job_ids),
@@ -1849,7 +2079,8 @@ class SQLiteStore:
                     "WHERE r.project_id=? ORDER BY rd.created_at DESC", (project_id,)
                 ).fetchall()
             else:
-                if table not in {"assets", "datasets", "model_versions", "jobs", "runs", "exports"}:
+                _ALLOWED_PROJECT_RECORD_TABLES: frozenset[str] = frozenset({"assets", "datasets", "model_versions", "jobs", "runs", "exports"})
+                if table not in _ALLOWED_PROJECT_RECORD_TABLES:
                     raise ValueError(f"Disallowed project record table: {table}")
                 rows = conn.execute(f"SELECT * FROM {table} WHERE project_id=? ORDER BY created_at DESC", (project_id,)).fetchall()
                 if record_type == "runs" and rows:
@@ -1885,7 +2116,10 @@ class SQLiteStore:
             else:
                 item["metadata"] = decoded
             output.append(item)
-        return output
+        _lpr_out = output
+        if table == 'exports' and isinstance(_lpr_out, list):
+            return self.annotate_exports_staleness(_lpr_out)
+        return _lpr_out
 
     def get_project_summary(self, project_id: str) -> dict[str, Any]:
         """Return aggregated project counts, job status breakdown, and detection review stats."""
@@ -1946,6 +2180,7 @@ class SQLiteStore:
     def create_job(self, job_id: str, project_id: str, run_id: str | None, kind: str,
                    request: dict[str, Any], *, phase: str = "queued", message: str = "Queued",
                    exclusive_kind: str | None = None) -> None:
+        """Execute create job on ``SQLiteStore``."""
         now = _now()
         with self.transaction() as conn:
             if exclusive_kind is not None:
@@ -2385,7 +2620,7 @@ class SQLiteStore:
                 fields["started_at"] = now
             if new_status in terminal_statuses:
                 fields["ended_at"] = current["ended_at"] or now
-            _allowed_job_cols = {"updated_at", "progress_json", "result_json", "error_json", "status", "phase", "message", "started_at", "ended_at"}
+            _allowed_job_cols: frozenset[str] = frozenset({"updated_at", "progress_json", "result_json", "error_json", "status", "phase", "message", "started_at", "ended_at"})
             if not set(fields).issubset(_allowed_job_cols):
                 raise StoreError(f"Disallowed job update column: {sorted(set(fields) - _allowed_job_cols)}")
             assignments = ",".join(f"{name}=?" for name in fields)
@@ -2400,7 +2635,8 @@ class SQLiteStore:
                 if "error" in updates:
                     run_fields.append("error_json=?")
                     run_values.append(_json(updates["error"]) if updates["error"] is not None else None)
-                if not set(run_fields).issubset({"updated_at=?", "status=?", "error_json=?"}):
+                _ALLOWED_RUN_UPDATE_ASSIGNMENTS: frozenset[str] = frozenset({"updated_at=?", "status=?", "error_json=?"})
+                if not set(run_fields).issubset(_ALLOWED_RUN_UPDATE_ASSIGNMENTS):
                     raise StoreError("Disallowed run update column")
                 run_values.append(current["run_id"])
                 conn.execute(f"UPDATE runs SET {','.join(run_fields)} WHERE id=?", run_values)
@@ -2494,6 +2730,7 @@ class SQLiteStore:
         return list(reversed(events))
 
     def get_run(self, run_id: str) -> dict[str, Any] | None:
+        """Execute get run on ``SQLiteStore``."""
         with closing(self.connect()) as conn, conn:
             row = conn.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
         if row is None:
@@ -2505,6 +2742,7 @@ class SQLiteStore:
                 "updated_at": row["updated_at"]}
 
     def get_model_version(self, model_id: str) -> dict[str, Any] | None:
+        """Execute get model version on ``SQLiteStore``."""
         with closing(self.connect()) as conn, conn:
             row = conn.execute("SELECT * FROM model_versions WHERE id=?", (model_id,)).fetchone()
         if row is None:
@@ -2565,6 +2803,140 @@ class SQLiteStore:
                             "active": int(asset_link_counts["active"] or 0),
                             "retired": int(asset_link_counts["retired"] or 0)},
             "exports": [{**dict(row), "metadata": _load(row["metadata_json"], {})} for row in exports],
+        }
+
+    def is_run_export_stale(self, run_id: str, export_created_at: str | None) -> bool:
+        """CBF-05: Return True when any review_events mutation on run_id occurred after export_created_at."""
+        if not run_id or not export_created_at:
+            return True
+        with closing(self.connect()) as conn:
+            row = conn.execute(
+                "SELECT MAX(re.created_at) AS latest_rev "
+                "FROM review_events re JOIN detections d ON d.id = re.detection_id "
+                "WHERE d.run_id = ?",
+                (str(run_id),),
+            ).fetchone()
+        latest = str(row["latest_rev"] or "") if row is not None else ""
+        return bool(latest and latest > str(export_created_at))
+
+    def annotate_exports_staleness(self, exports: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """HR-191-A2: Mark registered run exports with `stale=True` whenever review_events advanced past export created_at."""
+        out: list[dict[str, Any]] = []
+        for rec in exports:
+            if not isinstance(rec, dict):
+                continue
+            item = dict(rec)
+            rid = str(item.get("run_id") or "").strip()
+            ts = item.get("created_at")
+            item["stale"] = bool(rid and self.is_run_export_stale(rid, str(ts) if ts else None))
+            out.append(item)
+        return out
+
+    def get_multiplex_job_digest(
+        self,
+        *,
+        limit_active: int = 50,
+        project_id: str | None = None,
+        allowed_project_ids: Sequence[str] | None = None,
+        redact_paths: bool = False,
+    ) -> dict[str, Any]:
+        """Return lightweight active jobs + latest terminal watermark without reading result_json/request_json (CBF-06 & HR-191-A4 scoped)."""
+        import re as _re_sse
+        cap = max(1, min(200, int(limit_active)))
+        clean_pid = str(project_id or "").strip() or None
+        allowed_list = [str(x).strip() for x in allowed_project_ids if str(x).strip()] if allowed_project_ids is not None else None
+        with closing(self.connect()) as conn:
+            if clean_pid is not None:
+                if allowed_list is not None and clean_pid not in allowed_list:
+                    return {"active_jobs": [], "active_count": 0, "recent_terminal_sig": ""}
+                active_rows = conn.execute(
+                    "SELECT id, project_id, kind, status, phase, message, progress_json, updated_at "
+                    "FROM jobs WHERE project_id = ? AND status IN ('queued', 'running', 'pausing', 'paused') "
+                    "ORDER BY updated_at DESC LIMIT ?",
+                    (clean_pid, cap),
+                ).fetchall()
+                active_count_row = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM jobs WHERE project_id = ? AND status IN ('queued', 'running', 'pausing', 'paused')",
+                    (clean_pid,),
+                ).fetchone()
+                term_row = conn.execute(
+                    "SELECT id, status, COALESCE(updated_at, created_at) AS ts "
+                    "FROM jobs WHERE project_id = ? AND status IN ('completed', 'failed', 'cancelled', 'interrupted') "
+                    "ORDER BY COALESCE(updated_at, created_at) DESC LIMIT 1",
+                    (clean_pid,),
+                ).fetchone()
+            elif allowed_list is not None:
+                if not allowed_list:
+                    return {"active_jobs": [], "active_count": 0, "recent_terminal_sig": ""}
+                ph = ",".join("?" for _ in allowed_list)
+                active_rows = conn.execute(
+                    f"SELECT id, project_id, kind, status, phase, message, progress_json, updated_at "
+                    f"FROM jobs WHERE project_id IN ({ph}) AND status IN ('queued', 'running', 'pausing', 'paused') "
+                    f"ORDER BY updated_at DESC LIMIT ?",
+                    (*allowed_list, cap),
+                ).fetchall()
+                active_count_row = conn.execute(
+                    f"SELECT COUNT(*) AS cnt FROM jobs WHERE project_id IN ({ph}) AND status IN ('queued', 'running', 'pausing', 'paused')",
+                    tuple(allowed_list),
+                ).fetchone()
+                term_row = conn.execute(
+                    f"SELECT id, status, COALESCE(updated_at, created_at) AS ts "
+                    f"FROM jobs WHERE project_id IN ({ph}) AND status IN ('completed', 'failed', 'cancelled', 'interrupted') "
+                    f"ORDER BY COALESCE(updated_at, created_at) DESC LIMIT 1",
+                    tuple(allowed_list),
+                ).fetchone()
+            else:
+                active_rows = conn.execute(
+                    "SELECT id, project_id, kind, status, phase, message, progress_json, updated_at "
+                    "FROM jobs WHERE status IN ('queued', 'running', 'pausing', 'paused') "
+                    "ORDER BY updated_at DESC LIMIT ?",
+                    (cap,),
+                ).fetchall()
+                active_count_row = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM jobs WHERE status IN ('queued', 'running', 'pausing', 'paused')"
+                ).fetchone()
+                term_row = conn.execute(
+                    "SELECT id, status, COALESCE(updated_at, created_at) AS ts "
+                    "FROM jobs WHERE status IN ('completed', 'failed', 'cancelled', 'interrupted') "
+                    "ORDER BY COALESCE(updated_at, created_at) DESC LIMIT 1"
+                ).fetchone()
+
+        _path_rx = _re_sse.compile(r"(?:[A-Za-z]:\\[^\s\"']+)|(?:/(?:data|srv|home|Users|tmp|var|opt|mnt)/[^\s\"']+)")
+
+        def _scrub(val: Any) -> Any:
+            if not redact_paths:
+                return val
+            if isinstance(val, str):
+                return _path_rx.sub("<path>", val)
+            if isinstance(val, dict):
+                return {k: _scrub(v) for k, v in val.items() if not str(k).endswith("_path")}
+            if isinstance(val, list):
+                return [_scrub(x) for x in val]
+            return val
+
+        active_jobs = [
+            {
+                "id": row["id"],
+                "project_id": row["project_id"],
+                "kind": row["kind"],
+                "status": row["status"],
+                "phase": row["phase"],
+                "message": _scrub(row["message"]),
+                "progress": _scrub(_load(row["progress_json"], {})),
+                "updated_at": row["updated_at"],
+            }
+            for row in active_rows
+        ]
+        active_count = int(active_count_row["cnt"]) if active_count_row is not None else len(active_jobs)
+        recent_terminal_sig = (
+            f"{term_row['id']}:{str(term_row['status'] or '').lower()}:{term_row['ts'] or ''}"
+            if term_row is not None
+            else ""
+        )
+        return {
+            "active_jobs": active_jobs,
+            "active_count": active_count,
+            "recent_terminal_sig": recent_terminal_sig,
         }
 
     def get_job_status(self, job_id: str) -> dict[str, Any] | None:
@@ -2672,6 +3044,7 @@ class SQLiteStore:
         }
 
     def get_job(self, job_id: str) -> dict[str, Any] | None:
+        """Execute get job on ``SQLiteStore``."""
         with closing(self.connect()) as conn, conn:
             row = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
         if row is None:
@@ -2702,7 +3075,7 @@ class SQLiteStore:
                     asset_key = _path_key(asset.get("asset_path") or asset.get("path"))
                     reconstructed = []
                     try:
-                        from .config import load_class_map
+                        from .config import load_class_map, load_legacy_v1_class_map
                         class_map = load_class_map()
                     except Exception:
                         class_map = None
@@ -3038,6 +3411,7 @@ class SQLiteStore:
         return self.get_job(row["id"]) if row else None
 
     def register_asset(self, project_id: str, asset: dict[str, Any]) -> str:
+        """Execute register asset on ``SQLiteStore``."""
         raw_path = str(asset.get("asset_path") or asset.get("path") or "").strip()
         if not raw_path:
             raise ValueError("Asset path is required")
@@ -3065,6 +3439,7 @@ class SQLiteStore:
             return asset_id
 
     def link_run_asset(self, run_id: str, asset_id: str, role: str, metadata: dict[str, Any] | None = None) -> None:
+        """Execute link run asset on ``SQLiteStore``."""
         with self.transaction() as conn:
             run = conn.execute("SELECT project_id FROM runs WHERE id=?", (run_id,)).fetchone()
             asset = conn.execute("SELECT project_id FROM assets WHERE id=?", (asset_id,)).fetchone()
@@ -3091,7 +3466,7 @@ class SQLiteStore:
         saved = 0
         now = _now()
         seen_detection_ids: set[str] = set()
-        valid_review_states = {"pending", "approved", "rejected", "needs_review", "confirmed", "unclassified"}
+        valid_review_states = {"pending", "approved", "rejected", "needs_review", "confirmed", "unclassified", "vlm_auto_reclassified"}
         with self.transaction() as conn:
             job = conn.execute(
                 "SELECT id,project_id,run_id,kind,status,progress_json FROM jobs WHERE id=?", (job_id,)
@@ -3246,6 +3621,8 @@ class SQLiteStore:
                     requested_review_status = str(detection.get("review_status") or "needs_review")
                     if requested_review_status not in valid_review_states:
                         raise StoreError(f"Detection {detection_id} has an unsupported review status")
+                    if requested_review_status == "vlm_auto_reclassified":
+                        requested_review_status = "needs_review"
                     geometry = {
                         "polygon": normalized_polygon,
                         "coordinate_space": asset.get("coordinate_space"),
@@ -3664,6 +4041,7 @@ class SQLiteStore:
                         target_asset = a_item
                         break
                 except (OSError, RuntimeError):
+                    logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/store.py:3800", exc_info=True)
                     continue
             if target_asset is None:
                 raise StoreError("The selected image is missing from the completed inference result")
@@ -4017,24 +4395,33 @@ class SQLiteStore:
             if job is None or job["kind"] != "inference" or job["status"] != "completed" or not job["run_id"]:
                 raise StoreError("Updating reflectance temperatures requires a completed inference job.")
             run_id = str(job["run_id"])
-            for det_id, meas_patch in measurements_by_id.items():
-                if not meas_patch:
-                    continue
-                row = conn.execute(
-                    "SELECT measurement_json FROM detections WHERE id=? AND run_id=? AND retired_at IS NULL",
-                    (str(det_id), run_id),
-                ).fetchone()
-                if row is None:
-                    continue
-                cur_m = _load(row["measurement_json"], {})
-                if not isinstance(cur_m, dict):
-                    cur_m = {}
-                cur_m.update(meas_patch)
-                conn.execute(
-                    "UPDATE detections SET measurement_json=? WHERE id=? AND run_id=?",
-                    (_json(cur_m), str(det_id), run_id),
-                )
-                updated_count += 1
+            non_empty = {str(det_id): patch for det_id, patch in measurements_by_id.items() if patch}
+            if non_empty:
+                det_ids = list(non_empty.keys())
+                existing_rows: dict[str, str | None] = {}
+                for chunk_start in range(0, len(det_ids), 200):
+                    chunk = det_ids[chunk_start : chunk_start + 200]
+                    placeholders = ",".join("?" for _ in chunk)
+                    for row in conn.execute(
+                        f"SELECT id, measurement_json FROM detections WHERE run_id=? AND retired_at IS NULL AND id IN ({placeholders})",
+                        (run_id, *chunk),
+                    ).fetchall():
+                        existing_rows[str(row["id"])] = row["measurement_json"]
+                batch_updates: list[tuple[str, str, str]] = []
+                for det_id, meas_patch in non_empty.items():
+                    if det_id not in existing_rows:
+                        continue
+                    cur_m = _load(existing_rows[det_id], {})
+                    if not isinstance(cur_m, dict):
+                        cur_m = {}
+                    cur_m.update(meas_patch)
+                    batch_updates.append((_json(cur_m), det_id, run_id))
+                if batch_updates:
+                    conn.executemany(
+                        "UPDATE detections SET measurement_json=? WHERE id=? AND run_id=?",
+                        batch_updates,
+                    )
+                    updated_count = len(batch_updates)
             result = _load(job["result_json"], {})
             req_doc = _load(job["request_json"], {})
             if reflectance_map_path:
@@ -4566,20 +4953,53 @@ class SQLiteStore:
                     for tk in ("t_max_c", "t_min_c", "t_mean_c", "t_hot_statistic_c", "t_ref_c", "delta_t_c", "measurement_state", "measurement_quality"):
                         meas[tk] = None
                 disp_name = "Suspected Crack Module" if item["class_name"] == "potential_induced_degradation" else item["class_display_name"]
+                orig_idx = row["yolo_original_class_index"] if "yolo_original_class_index" in row.keys() and row["yolo_original_class_index"] is not None else meas.get("yolo_original_class_index")
+                orig_name = row["yolo_original_class_name"] if "yolo_original_class_name" in row.keys() and row["yolo_original_class_name"] else meas.get("yolo_original_class_name")
+                if orig_idx is None:
+                    orig_idx = old_index
+                if not orig_name:
+                    try:
+                        from .config import load_class_map
+                        orig_name = str(load_class_map().model_class(int(orig_idx))["name"])
+                    except Exception:
+                        orig_name = f"class_{orig_idx}"
+                vlm_summary = f"{orig_name} -> {item['class_name']}"
+                meas["yolo_original_class_index"] = int(orig_idx)
+                meas["yolo_original_class_name"] = str(orig_name)
+                meas["vlm_reviewed"] = True
+                meas["vlm_changed"] = True
+                meas["vlm_action"] = "reclassified"
+                meas["vlm_change_summary"] = vlm_summary
+                meas["vlm_rationale"] = note
                 old_value = {"class_index": old_index, "class_id": old_id, "measurement": old_meas_snap}
                 new_value = {
                     "class_index": item["class_index"], "class_id": item["class_id"],
                     "class_name": item["class_name"], "class_display_name": disp_name,
                     "batch_id": operation_id, "rationale": note,
+                    "yolo_original_class_index": int(orig_idx),
+                    "yolo_original_class_name": str(orig_name),
+                    "vlm_action": "reclassified",
+                    "vlm_change_summary": vlm_summary,
                 }
                 conn.execute(
-                    "UPDATE detections SET model_index=?,class_id=?,measurement_json=? WHERE id=? AND run_id=?",
-                    (item["class_index"], item["class_id"], _json(meas), item["detection_id"], job["run_id"]),
+                    "UPDATE detections SET model_index=?,class_id=?,measurement_json=?,"
+                    "yolo_original_class_index=COALESCE(yolo_original_class_index, ?),"
+                    "yolo_original_class_name=COALESCE(yolo_original_class_name, ?),"
+                    "vlm_reviewed=1,vlm_changed=1,vlm_action=?,vlm_change_summary=?,vlm_rationale=? "
+                    "WHERE id=? AND run_id=?",
+                    (item["class_index"], item["class_id"], _json(meas),
+                     int(orig_idx), str(orig_name), "reclassified", vlm_summary, note,
+                     item["detection_id"], job["run_id"]),
                 )
                 payload_changes[item["detection_id"]] = (
                     {"class_index": item["class_index"], "class_id": item["class_id"],
                      "class_name": item["class_name"], "class_display_name": disp_name,
                      "edited": True, "vlm_batch_id": operation_id,
+                     "yolo_original_class_index": int(orig_idx),
+                     "yolo_original_class_name": str(orig_name),
+                     "vlm_reviewed": True, "vlm_changed": True,
+                     "vlm_action": "reclassified", "vlm_change_summary": vlm_summary,
+                     "vlm_rationale": note,
                      "t_max_c": meas.get("t_max_c"), "t_min_c": meas.get("t_min_c"),
                      "t_mean_c": meas.get("t_mean_c"), "delta_t_c": meas.get("delta_t_c"),
                      "measurement_state": meas.get("measurement_state"),
@@ -4601,6 +5021,73 @@ class SQLiteStore:
                 "changed_count": sum(1 for item in updated if item["changed"]),
                 "unchanged_count": sum(1 for item in updated if not item["changed"]),
                 "results": updated, "updated_at": now}
+
+    def record_auto_vlm_review_events(self, job_id: str, assets: list[dict[str, Any]]) -> int:
+        """Persist 1-click-undoable `review_events` audit entries for Gate-D Auto-VLM reclassifications and FP rejections."""
+        from .config import load_class_map
+
+        cmap = load_class_map()
+        now = _now()
+        inserted = 0
+        with self.transaction() as conn:
+            for asset in assets or []:
+                if not isinstance(asset, dict):
+                    continue
+                for det in asset.get("detections") or []:
+                    if not isinstance(det, dict) or not det.get("vlm_reviewed"):
+                        continue
+                    det_id = str(det.get("id") or "").strip()
+                    if not det_id:
+                        continue
+                    v_act = str(det.get("vlm_action") or "").strip().casefold()
+                    if v_act not in {"reclassified", "rejected_fp"}:
+                        continue
+                    exists = conn.execute("SELECT id FROM detections WHERE id=?", (det_id,)).fetchone()
+                    if exists is None:
+                        continue
+                    if v_act == "reclassified" and det.get("vlm_changed"):
+                        orig_idx = int(det.get("yolo_original_class_index") if det.get("yolo_original_class_index") is not None else det.get("class_index", 0))
+                        new_idx = int(det.get("class_index", orig_idx))
+                        try:
+                            orig_cid = int(cmap.model_class(orig_idx)["class_id"])
+                        except Exception:
+                            orig_cid = orig_idx
+                        try:
+                            new_cid = int(cmap.model_class(new_idx)["class_id"])
+                        except Exception:
+                            new_cid = new_idx
+                        old_value = {"class_index": orig_idx, "class_id": orig_cid, "review_status": "needs_review"}
+                        new_value = {
+                            "class_index": new_idx,
+                            "class_id": new_cid,
+                            "vlm_action": "reclassified",
+                            "vlm_confidence": det.get("vlm_confidence"),
+                            "vlm_model": det.get("vlm_model"),
+                            "vlm_rationale": det.get("vlm_rationale"),
+                            "job_id": str(job_id),
+                        }
+                        conn.execute(
+                            "INSERT INTO review_events(id,detection_id,action,old_value_json,new_value_json,created_at) VALUES(?,?,?,?,?,?)",
+                            (str(uuid.uuid4()), det_id, "batch_reclassify", _json(old_value), _json(new_value), now),
+                        )
+                        inserted += 1
+                    elif v_act == "rejected_fp" and det.get("excluded"):
+                        old_value = {"excluded_at": None}
+                        new_value = {
+                            "excluded_at": now,
+                            "excluded": True,
+                            "vlm_action": "rejected_fp",
+                            "vlm_confidence": det.get("vlm_confidence"),
+                            "vlm_model": det.get("vlm_model"),
+                            "vlm_rationale": det.get("vlm_rationale"),
+                            "job_id": str(job_id),
+                        }
+                        conn.execute(
+                            "INSERT INTO review_events(id,detection_id,action,old_value_json,new_value_json,created_at) VALUES(?,?,?,?,?,?)",
+                            (str(uuid.uuid4()), det_id, "exclude_detection", _json(old_value), _json(new_value), now),
+                        )
+                        inserted += 1
+        return inserted
 
     def set_detection_excluded(self, detection_id: str, excluded: bool) -> dict[str, Any]:
         """Soft-exclude a false detection from downstream exports; retain it for review/undo."""
@@ -4667,18 +5154,43 @@ class SQLiteStore:
             action = str(target["action"])
             restored: dict[str, Any] = {"action": action}
             polygon_to_sync = None
+            _row_has_vlm = bool(row["vlm_changed"] or (row["vlm_action"] and str(row["vlm_action"]) != "unchanged"))
             if action == "review_decision":
                 restored_status = str(old_value.get("review_status") or "needs_review")
                 restored_notes = str(old_value.get("notes") or "")
-                conn.execute("UPDATE detections SET review_status=?,notes=? WHERE id=?",
-                             (restored_status, restored_notes, detection_id))
-                restored.update({"review_status": restored_status, "notes": restored_notes})
+                cur_m_rev = _load(row["measurement_json"], {})
+                if not isinstance(cur_m_rev, dict):
+                    cur_m_rev = {}
+                if _row_has_vlm or cur_m_rev.get("vlm_changed") or cur_m_rev.get("vlm_action"):
+                    cur_m_rev["vlm_changed"] = False
+                    cur_m_rev["vlm_action"] = "reverted_by_human"
+                    cur_m_rev["vlm_change_summary"] = "Reverted by human undo"
+                    conn.execute(
+                        "UPDATE detections SET review_status=?,notes=?,measurement_json=?,vlm_changed=0,vlm_action=?,vlm_change_summary=? WHERE id=?",
+                        (restored_status, restored_notes, _json(cur_m_rev), "reverted_by_human", "Reverted by human undo", detection_id),
+                    )
+                else:
+                    conn.execute("UPDATE detections SET review_status=?,notes=?,measurement_json=? WHERE id=?",
+                                 (restored_status, restored_notes, _json(cur_m_rev), detection_id))
+                restored.update({"review_status": restored_status, "notes": restored_notes, "vlm_action": cur_m_rev.get("vlm_action")})
             elif action == "exclude_detection":
                 restored_excluded_at = old_value.get("excluded_at")
-                conn.execute("UPDATE detections SET excluded_at=? WHERE id=?",
-                             (restored_excluded_at, detection_id))
+                cur_m_ex = _load(row["measurement_json"], {})
+                if not isinstance(cur_m_ex, dict):
+                    cur_m_ex = {}
+                if _row_has_vlm or cur_m_ex.get("vlm_changed") or cur_m_ex.get("vlm_action"):
+                    cur_m_ex["vlm_changed"] = False
+                    cur_m_ex["vlm_action"] = "reverted_by_human"
+                    cur_m_ex["vlm_change_summary"] = "Reverted by human undo"
+                    conn.execute(
+                        "UPDATE detections SET excluded_at=?,measurement_json=?,vlm_changed=0,vlm_action=?,vlm_change_summary=? WHERE id=?",
+                        (restored_excluded_at, _json(cur_m_ex), "reverted_by_human", "Reverted by human undo", detection_id),
+                    )
+                else:
+                    conn.execute("UPDATE detections SET excluded_at=?,measurement_json=? WHERE id=?",
+                                 (restored_excluded_at, _json(cur_m_ex), detection_id))
                 restored.update({"excluded": restored_excluded_at is not None,
-                                 "excluded_at": restored_excluded_at})
+                                 "excluded_at": restored_excluded_at, "vlm_action": cur_m_ex.get("vlm_action")})
             elif action == "batch_reclassify":
                 from .config import load_class_map
                 class_index = int(old_value["class_index"])
@@ -4692,8 +5204,17 @@ class SQLiteStore:
                 if isinstance(old_value.get("measurement"), dict):
                     for mk, mv in old_value["measurement"].items():
                         cur_meas[mk] = mv
-                conn.execute("UPDATE detections SET model_index=?,class_id=?,measurement_json=? WHERE id=?",
-                             (class_index, class_id, _json(cur_meas), detection_id))
+                if _row_has_vlm or cur_meas.get("vlm_changed") or cur_meas.get("vlm_action"):
+                    cur_meas["vlm_changed"] = False
+                    cur_meas["vlm_action"] = "reverted_by_human"
+                    cur_meas["vlm_change_summary"] = "Reverted by human undo"
+                    conn.execute(
+                        "UPDATE detections SET model_index=?,class_id=?,measurement_json=?,vlm_changed=0,vlm_action=?,vlm_change_summary=? WHERE id=?",
+                        (class_index, class_id, _json(cur_meas), "reverted_by_human", "Reverted by human undo", detection_id),
+                    )
+                else:
+                    conn.execute("UPDATE detections SET model_index=?,class_id=?,measurement_json=? WHERE id=?",
+                                 (class_index, class_id, _json(cur_meas), detection_id))
                 restored.update({"class_index": class_index, "class_id": class_id,
                                  "class_name": info["name"], "class_display_name": inference_display_name(info)})
                 if isinstance(old_value.get("measurement"), dict):
@@ -4909,7 +5430,7 @@ class SQLiteStore:
         """Persist a recalculated module association in SQLite and inference payloads."""
         if not isinstance(association, dict):
             raise StoreError("Module association must be a structured object")
-        encoded_association = _json(association)
+        _json(association)
         module_id = association.get("module_id")
         if module_id is not None:
             module_id = str(module_id).strip()
@@ -5150,6 +5671,7 @@ class SQLiteStore:
                 if os.path.normcase(str(Path(rp).expanduser().resolve())) == norm_key:
                     return str(r["id"]), normalized
             except (OSError, RuntimeError):
+                logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/store.py:5395", exc_info=True)
                 continue
         return None, normalized
 
@@ -5374,11 +5896,14 @@ class SQLiteStore:
             base_conditions.append("d.model_index=?")
             base_params.append(class_index)
         if review_status:
-            valid_review_statuses = {"pending", "approved", "rejected", "needs_review", "confirmed", "unclassified"}
+            valid_review_statuses = {"pending", "approved", "rejected", "needs_review", "confirmed", "unclassified", "vlm_auto_reclassified"}
             if str(review_status) not in valid_review_statuses:
                 raise StoreError("Unsupported detection review status filter.")
-            base_conditions.append("d.review_status=?")
-            base_params.append(str(review_status))
+            if str(review_status) == "vlm_auto_reclassified":
+                base_conditions.append("d.vlm_action='reclassified' AND d.vlm_changed=1")
+            else:
+                base_conditions.append("d.review_status=?")
+                base_params.append(str(review_status))
         if min_confidence is not None:
             base_conditions.append("d.confidence>=?")
             base_params.append(float(min_confidence))
@@ -5446,6 +5971,7 @@ class SQLiteStore:
     def register_export(self, project_id: str, export_type: str, path: str | Path, *,
                         run_id: str | None = None, job_id: str | None = None,
                         sha256: str | None = None, metadata: dict[str, Any] | None = None) -> str:
+        """Execute register export on ``SQLiteStore``."""
         export_path = Path(path).expanduser().resolve(strict=True)
         if not export_path.is_file():
             raise StoreError("Export path must point to an existing file")
@@ -5504,6 +6030,7 @@ class SQLiteStore:
         return True
 
     def backup_to(self, destination: str | Path) -> None:
+        """Execute backup to on ``SQLiteStore``."""
         dest = Path(destination)
         dest.parent.mkdir(parents=True, exist_ok=True)
         with self.maintenance_lock:

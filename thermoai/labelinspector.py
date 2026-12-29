@@ -20,11 +20,12 @@ from pathlib import Path
 from typing import Any
 
 from typing import TYPE_CHECKING
-if TYPE_CHECKING:
-    from fastapi import APIRouter
 from pydantic import BaseModel, Field
 
 from .filesystem import PathBoundaryError, is_link_or_reparse_point, is_regular_nonsymlink_file, reject_linked_path_components, resolve_within_root
+
+if TYPE_CHECKING:
+    from fastapi import APIRouter
 
 IMG_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff", ".btf"}
 BACKUP_DIR = "_label_backups"
@@ -34,6 +35,7 @@ _BACKUP_LOCK = threading.RLock()
 
 
 class LabelError(ValueError):
+    """Domain exception raised for label error failures."""
     pass
 
 
@@ -187,18 +189,6 @@ def _read_class_labels(root: Path, *, allowed_root: Path | None = None) -> tuple
     return names, display_names, colors
 
 
-def _read_names(root: Path) -> dict[int, str]:
-    return _read_class_labels(root)[0]
-
-
-def _read_display_names(root: Path, names: dict[int, str] | None = None) -> dict[int, str]:
-    return _read_class_labels(root)[1]
-
-
-def _read_colors(root: Path) -> dict[int, str]:
-    return _read_class_labels(root)[2]
-
-
 def _label_path_for(root: Path, image: Path) -> Path:
     rel = image.relative_to(root)
     parts = list(rel.parts)
@@ -251,6 +241,7 @@ def _safe_label_path(root: Path, image: Path) -> Path:
 
 
 def scan_dataset(root: Path) -> list[tuple[Path, Path]]:
+    """Execute scan dataset."""
     raw_root = Path(root).expanduser()
     if is_link_or_reparse_point(raw_root):
         raise LabelError(f"Dataset root cannot be a symbolic link or reparse point: {raw_root}")
@@ -276,6 +267,7 @@ def scan_dataset(root: Path) -> list[tuple[Path, Path]]:
         try:
             lab_p = _safe_label_path(root, image)
         except LabelError:
+            logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/labelinspector.py:279", exc_info=True)
             continue
         pairs.append((image, lab_p))
     return pairs
@@ -312,10 +304,12 @@ def _safe(root: str, rel: str, *, allowed_root: Path | None = None) -> tuple[Pat
 
 
 class OpenRequest(BaseModel):
+    """Validated request/response schema for open request."""
     root: str = Field(min_length=1)
 
 
 class SaveRequest(BaseModel):
+    """Validated request/response schema for save request."""
     root: str = Field(min_length=1)
     image: str = Field(min_length=1, description="Image path relative to root")
     text: str = Field(max_length=2_000_000)
@@ -382,6 +376,7 @@ def audit_dataset_labels_for_ground(
                 W, H = rgb.size
                 gray = np.asarray(rgb.convert("L"), dtype=np.float32)
         except Exception:
+            logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/labelinspector.py:385", exc_info=True)
             continue
 
         frame_p15 = float(np.percentile(gray, 15.0))
@@ -408,7 +403,7 @@ def audit_dataset_labels_for_ground(
             patch = gray[y0:y1, x0:x1]
             # Check inter-row dark corridor / high bimodal ground-to-panel transition inside a single-module box
             dark_frac = float(np.mean(patch <= (frame_p15 + 0.12 * frame_span)))
-            bright_soil_frac = float(np.mean(patch >= (frame_p85 + 0.10 * frame_span)))
+            _bright_soil_frac = float(np.mean(patch >= (frame_p85 + 0.10 * frame_span)))
             patch_std = float(np.std(patch))
             is_spanning_cls = cls_id in {0, 5, 6, 10, 12, 13, 20, 33, 34}
             heuristic_suspect = (not is_spanning_cls) and (dark_frac >= 0.34 or (patch_std / frame_span) >= 0.42)
@@ -492,7 +487,50 @@ def audit_dataset_labels_for_ground(
         "flagged": flagged,
     }
 
+def _resolve_paired_grayscale_dataset_root(root_dir: Path) -> Path | None:
+    """CBF-07: Locate sibling `<dataset>_grayscale` (or base dataset when editing `_grayscale`) if present."""
+    name = root_dir.name
+    if name.endswith("_grayscale"):
+        cand = root_dir.with_name(name[: -len("_grayscale")])
+    else:
+        cand = root_dir.with_name(f"{name}_grayscale")
+    if cand != root_dir and cand.is_dir() and not is_link_or_reparse_point(cand):
+        return cand
+    return None
+
+
+def _sync_sibling_grayscale_label(root_dir: Path, label_path: Path, *, deleted: bool = False, body: str = "") -> bool:
+    """CBF-07: Propagate atomic Label Inspector save/delete to paired `_grayscale` mirror and invalidate stat cache."""
+    mirror_root = _resolve_paired_grayscale_dataset_root(root_dir)
+    synced = False
+    if mirror_root is not None:
+        try:
+            rel = label_path.relative_to(root_dir)
+            mirror_lab = mirror_root / rel
+            if not is_link_or_reparse_point(mirror_lab):
+                if deleted:
+                    if mirror_lab.is_file():
+                        mirror_lab.unlink()
+                        synced = True
+                else:
+                    mirror_lab.parent.mkdir(parents=True, exist_ok=True)
+                    from .core.filesystem import atomic_write_bytes
+                    atomic_write_bytes(mirror_lab, (body + "\n").encode("utf-8"))
+                    synced = True
+        except Exception:
+            logging.getLogger(__name__).debug("Paired _grayscale label sync skipped", exc_info=True)
+    try:
+        from .dataset_stat_cache import invalidate_dataset_stat_cache
+        invalidate_dataset_stat_cache(root_dir)
+        if mirror_root is not None:
+            invalidate_dataset_stat_cache(mirror_root)
+    except Exception:
+        logging.getLogger(__name__).warning("DatasetStatCache invalidation failed for %s", root_dir, exc_info=True)
+    return synced
+
+
 def build_router(*, allowed_root: str | Path | None = None) -> "APIRouter":
+    """Execute build router."""
     from fastapi import APIRouter, HTTPException, Query, Response
     """Build Label Inspector routes; hosted deployments may enforce a fixed data-root jail."""
     router = APIRouter(prefix="/api/v1/labels")
@@ -628,9 +666,11 @@ def build_router(*, allowed_root: str | Path | None = None) -> "APIRouter":
                     if lab_removed:
                         lab.unlink()
                     p.unlink()
+                    mirror_synced = _sync_sibling_grayscale_label(r, lab, deleted=True)
                     return {"saved": True, "deleted": True, "deleted_image": image_rel,
                             "image_backup": image_backup,
                             "label_path": lab.relative_to(r).as_posix(), "label_removed": lab_removed,
+                            "grayscale_mirror_synced": mirror_synced,
                             "boxes": 0, "backup": backup, "deleted_sidecars": removed_sidecars}
 
                 lab.parent.mkdir(parents=True, exist_ok=True)
@@ -640,10 +680,13 @@ def build_router(*, allowed_root: str | Path | None = None) -> "APIRouter":
                     if is_link_or_reparse_point(lab):
                         raise LabelError("Refusing to overwrite a linked label file.")
                     tmp_lab.write_text(body + "\n", encoding="utf-8")
-                    os.replace(tmp_lab, lab)
+                    from .core.filesystem import atomic_replace_with_retry
+                    atomic_replace_with_retry(tmp_lab, lab)
                 finally:
                     tmp_lab.unlink(missing_ok=True)
+                mirror_synced = _sync_sibling_grayscale_label(r, lab, deleted=False, body=body)
                 return {"saved": True, "deleted": False, "label_path": lab.relative_to(r).as_posix(),
+                        "grayscale_mirror_synced": mirror_synced,
                         "boxes": len(boxes), "backup": backup}
         except LabelError as exc:
             raise fail(exc) from exc
@@ -675,10 +718,18 @@ def build_router(*, allowed_root: str | Path | None = None) -> "APIRouter":
         try:
             r_dir, _ = safe(raw_root, ".")
             pairs = scan_dataset(r_dir)
-            yaml_p = r_dir / "data.yaml"
-            return clean_out_of_bounds_pairs(
-                r_dir, pairs, yaml_path=yaml_p if (not is_link_or_reparse_point(yaml_p) and is_regular_nonsymlink_file(yaml_p)) else None
-            )
+            res = dict(clean_out_of_bounds_pairs(pairs, r_dir))
+            res["modified_label_files"] = int(res.get("files_modified", 0) or 0)
+            mirror_dir = _resolve_paired_grayscale_dataset_root(r_dir)
+            if mirror_dir is not None:
+                try:
+                    m_root, _ = safe(str(mirror_dir), ".")
+                    m_pairs = scan_dataset(m_root)
+                    clean_out_of_bounds_pairs(m_pairs, m_root)
+                    res["grayscale_mirror_synced"] = True
+                except Exception:
+                    logging.getLogger(__name__).debug("Paired _grayscale cleanup sync skipped", exc_info=True)
+            return res
         except Exception as exc:
             raise fail(exc) from exc
 

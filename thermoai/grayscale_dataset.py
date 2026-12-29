@@ -10,15 +10,15 @@ import logging
 
 import hashlib
 import json
-import os
 import re
 import shutil
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from .core.filesystem import atomic_replace_with_retry
 from typing import Any
 
-from PIL import Image, ImageChops
+from PIL import Image
 from .filesystem import is_link_or_reparse_point
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
@@ -35,6 +35,7 @@ class GrayscaleDatasetError(ValueError):
 
 
 def normalize_suffix(raw_suffix: str | None = DEFAULT_SUFFIX) -> str:
+    """Execute normalize suffix."""
     suffix = str(raw_suffix or "").strip() or DEFAULT_SUFFIX
     if not suffix.startswith(("_", "-")):
         suffix = "_" + suffix
@@ -121,7 +122,7 @@ def _save_grayscale(source: Path, destination: Path) -> str:
                         ):
                             with tmp.open("wb") as fh:
                                 fh.write(raw_bytes)
-                            os.replace(tmp, destination)
+                            atomic_replace_with_retry(tmp, destination)
                             return "copied_already_grayscale"
                         if arr.ndim == 3 and arr.shape[2] == 3 and arr.dtype == _np_g.uint8:
                             gray = _cv2_g.cvtColor(arr, _cv2_g.COLOR_BGR2GRAY)
@@ -134,7 +135,7 @@ def _save_grayscale(source: Path, destination: Path) -> str:
                             if ok_e:
                                 with tmp.open("wb") as fh:
                                     fh.write(memoryview(enc_buf))
-                                os.replace(tmp, destination)
+                                atomic_replace_with_retry(tmp, destination)
                                 return "converted_to_grayscale"
             except ImportError:
                 logging.getLogger(__name__).debug("OpenCV unavailable; using Pillow grayscale path")
@@ -145,7 +146,7 @@ def _save_grayscale(source: Path, destination: Path) -> str:
             image.load()
             if _is_grayscale_image(image):
                 shutil.copy2(source, tmp)
-                os.replace(tmp, destination)
+                atomic_replace_with_retry(tmp, destination)
                 return "copied_already_grayscale"
             if image.mode in {"RGBA", "LA"} or (image.mode == "P" and "transparency" in image.info):
                 rgba = image.convert("RGBA")
@@ -161,7 +162,7 @@ def _save_grayscale(source: Path, destination: Path) -> str:
                 grayscale.save(tmp, format="WEBP", quality=98, method=4)
             else:
                 grayscale.save(tmp, format=image.format or None)
-            os.replace(tmp, destination)
+            atomic_replace_with_retry(tmp, destination)
             return "converted_to_grayscale"
     except Exception as exc:
         raise GrayscaleDatasetError(f"Could not convert image '{source}': {exc}") from exc
@@ -365,6 +366,7 @@ def create_grayscale_dataset_mirror(
     suffix: str = DEFAULT_SUFFIX,
     consolidate_module_type: str | None = None,
     max_workers: int | None = None,
+    prewritten_gray_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Create or repair one grayscale dataset mirror using an atomic directory swap.
 
@@ -437,6 +439,12 @@ def create_grayscale_dataset_mirror(
         from concurrent.futures import ThreadPoolExecutor
 
         staging.mkdir(mode=0o700, parents=False, exist_ok=False)
+        fused_root: Path | None = None
+        if prewritten_gray_dir is not None:
+            cand_fused = Path(prewritten_gray_dir).expanduser()
+            if cand_fused.is_dir() and not is_link_or_reparse_point(cand_fused):
+                fused_root = cand_fused.resolve()
+        fused_reused = 0
         image_tasks: list[tuple[Path, Path]] = []
         for source_file in files:
             relative = source_file.relative_to(source_dir)
@@ -445,7 +453,20 @@ def create_grayscale_dataset_mirror(
             lower_name = source_file.name.casefold()
             if source_file.suffix.casefold() in IMAGE_EXTENSIONS:
                 destination.parent.mkdir(parents=True, exist_ok=True)
-                image_tasks.append((source_file, destination))
+                prewritten_src = (fused_root / relative) if fused_root is not None else None
+                if (
+                    prewritten_src is not None
+                    and prewritten_src.is_file()
+                    and not is_link_or_reparse_point(prewritten_src)
+                ):
+                    try:
+                        from .core.filesystem import atomic_replace_with_retry
+                        atomic_replace_with_retry(prewritten_src, destination)
+                    except OSError:
+                        shutil.copy2(prewritten_src, destination)
+                    fused_reused += 1
+                else:
+                    image_tasks.append((source_file, destination))
             elif lower_name in {"data.yaml", "dataset.yaml"}:
                 _rewrite_yaml(
                     source_file, destination, target_dir,
@@ -485,8 +506,11 @@ def create_grayscale_dataset_mirror(
                     modes = list(pool.map(lambda pair: _save_grayscale(pair[0], pair[1]), image_tasks))
             if shutil.disk_usage(mirror_root).free < reserve_bytes:
                 raise GrayscaleDatasetError("Free space fell below the 64 MiB grayscale mirror reserve.")
-            converted = sum(1 for m in modes if m == "converted_to_grayscale")
-            copied_grayscale = len(modes) - converted
+            conv_fallback = sum(1 for m in modes if m == "converted_to_grayscale")
+            converted = fused_reused + conv_fallback
+            copied_grayscale = len(modes) - conv_fallback
+        else:
+            converted = fused_reused
         marker = {
             "schema_version": 1,
             "source_dataset": str(source_dir),

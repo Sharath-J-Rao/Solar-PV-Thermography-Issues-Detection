@@ -18,11 +18,13 @@ from .filesystem import sha256_file
 
 
 class IngestError(RuntimeError):
+    """Domain exception raised for ingest error failures."""
     pass
 
 
 @dataclass(frozen=True)
 class AssetInspection:
+    """Encapsulates asset inspection state and operations."""
     path: str
     sha256: str
     kind: str
@@ -40,10 +42,12 @@ class AssetInspection:
     crs_wkt: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
+        """Execute to dict on ``AssetInspection``."""
         return asdict(self)
 
 
 class ThermalAssetAdapter(Protocol):
+    """Encapsulates thermal asset adapter state and operations."""
     name: str
     def can_open(self, path: Path) -> bool: ...
     def inspect(self, path: Path) -> AssetInspection: ...
@@ -51,10 +55,12 @@ class ThermalAssetAdapter(Protocol):
 
 
 class AdapterRegistry:
+    """Encapsulates adapter registry state and operations."""
     def __init__(self, adapters: list[ThermalAssetAdapter] | None = None):
         self.adapters = list(adapters or [])
 
     def register(self, adapter: ThermalAssetAdapter) -> None:
+        """Execute register on ``AdapterRegistry``."""
         if not getattr(adapter, "name", None):
             raise IngestError("Adapter must have a non-empty name")
         if any(existing.name == adapter.name for existing in self.adapters):
@@ -62,6 +68,7 @@ class AdapterRegistry:
         self.adapters.append(adapter)
 
     def find(self, path: Path) -> ThermalAssetAdapter | None:
+        """Execute find on ``AdapterRegistry``."""
         for adapter in self.adapters:
             try:
                 if adapter.can_open(path):
@@ -94,10 +101,10 @@ def validate_raster_mbtiles(path: str | Path) -> dict[str, Any]:
     if header != b"SQLite format 3\x00":
         raise IngestError("File with .mbtiles extension is not a valid SQLite MBTiles archive.")
 
-    uri = f"file:{urllib.parse.quote(src.as_posix())}?mode=ro"
+    from .core.sqlite import open_tuned_sqlite
     conn = None
     try:
-        conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+        conn = open_tuned_sqlite(src, busy_timeout_ms=30000, wal=False, read_only=True, row_factory=None)
         tables = {
             str(r[0]).casefold()
             for r in conn.execute("SELECT name FROM sqlite_master WHERE type IN ('table','view')").fetchall()
@@ -198,7 +205,8 @@ def inspect_asset(
         except ImportError as exc:
             raise IngestError("rasterio is required to inspect GeoTIFF/MBTiles raster assets") from exc
         try:
-            with rasterio.open(asset_path) as ds:
+            from .inference import _fast_gdal_env, _safe_rasterio_open
+            with _fast_gdal_env(rasterio), _safe_rasterio_open(rasterio, asset_path) as ds:
                 if ds.width <= 0 or ds.height <= 0 or ds.count <= 0:
                     raise IngestError("Invalid raster dimensions or band count")
                 dtypes = tuple(str(value) for value in ds.dtypes)
@@ -320,7 +328,8 @@ def read_raster_window(
     try:
         import rasterio
         from rasterio.windows import Window
-        with rasterio.open(asset_path) as dataset:
+        from .inference import _fast_gdal_env, _safe_rasterio_open
+        with _fast_gdal_env(rasterio), _safe_rasterio_open(rasterio, asset_path) as dataset:
             if x_off + width > dataset.width or y_off + height > dataset.height:
                 raise IngestError("Requested window exceeds raster dimensions")
             if indexes is None:
@@ -359,7 +368,8 @@ def read_palette_colormap(path: str | Path, band: int = 1) -> np.ndarray:
         if isinstance(band, bool) or not isinstance(band, (int, np.integer)) or int(band) < 1:
             raise IngestError("Palette band index must be a positive integer")
         import rasterio
-        with rasterio.open(asset_path) as ds:
+        from .inference import _fast_gdal_env, _safe_rasterio_open
+        with _fast_gdal_env(rasterio), _safe_rasterio_open(rasterio, asset_path) as ds:
             if int(band) > ds.count:
                 raise IngestError(f"Palette band index must be within 1..{ds.count}")
             cmap = ds.colormap(int(band))

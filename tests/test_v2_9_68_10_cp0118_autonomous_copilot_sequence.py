@@ -30,13 +30,25 @@ def test_hr118_schema_bounds_zero_val_skip_quota_poll_rate_and_poly_to_thinfilm_
     assert cfg["replay_fraction"] == 0.5
 
     clock_now = [100.0]
-    sup = CopilotSequenceSupervisor(app_home=tmp_path, min_poll_interval_seconds=30.0, plateau_limit=2, clock_fn=lambda: clock_now[0])
+    sup = CopilotSequenceSupervisor(
+        app_home=tmp_path,
+        min_poll_interval_seconds=30.0,
+        plateau_limit=2,
+        llm_advisor_fn=lambda ctx: {"_invoked": True, "_total_tokens": 500},
+        clock_fn=lambda: clock_now[0],
+    )
     snap0 = sup.attach_session(list_id="seq-1", list_name="AFK Multi-Tech", initial_technology="poly", target_map50=0.85, target_map50_95=0.60)
     assert snap0["copilot_control_active"] is True
     assert snap0["active_technology"] == "poly"
     assert (tmp_path / "cache" / "training_scheduler" / "run_ledger.json").is_file()
 
-    sup_reloaded = CopilotSequenceSupervisor(app_home=tmp_path, min_poll_interval_seconds=30.0, plateau_limit=2, clock_fn=lambda: clock_now[0])
+    sup_reloaded = CopilotSequenceSupervisor(
+        app_home=tmp_path,
+        min_poll_interval_seconds=30.0,
+        plateau_limit=2,
+        llm_advisor_fn=lambda ctx: {"_invoked": True, "_total_tokens": 500},
+        clock_fn=lambda: clock_now[0],
+    )
     assert sup_reloaded.get_snapshot()["copilot_control_active"] is True
     assert sup_reloaded.get_snapshot()["session_id"] == snap0["session_id"]
 

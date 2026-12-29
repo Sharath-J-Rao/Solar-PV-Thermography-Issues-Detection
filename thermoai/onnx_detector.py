@@ -9,11 +9,13 @@ import numpy as np
 
 
 class DetectorError(RuntimeError):
+    """Domain exception raised for detector error failures."""
     pass
 
 
 @dataclass(frozen=True)
 class ProviderSelection:
+    """Encapsulates provider selection state and operations."""
     provider: str
     available: tuple[str, ...]
     fallback_reason: str | None = None
@@ -23,17 +25,27 @@ class ProviderSelection:
 
 @dataclass(frozen=True)
 class RawInference:
+    """Encapsulates raw inference state and operations."""
     output_names: tuple[str, ...]
     outputs: tuple[np.ndarray, ...]
 
 
 class ONNXDetector:
-    VALID_PROVIDERS = {"auto", "CPUExecutionProvider", "CUDAExecutionProvider", "DmlExecutionProvider"}
+    """Encapsulates onnxdetector state and operations."""
+    VALID_PROVIDERS = {
+        "auto",
+        "CPUExecutionProvider",
+        "CUDAExecutionProvider",
+        "DmlExecutionProvider",
+        "TensorrtExecutionProvider",
+    }
 
     def __init__(
         self, model_path: str | Path, *, prefer_cuda: bool = True,
         execution_provider: str | None = None, intra_op_threads: int | None = None,
+        use_io_binding: bool | None = None,
     ):
+        import os as _os_onnx
         self.model_path = Path(model_path)
         self.prefer_cuda = bool(prefer_cuda)
         self.execution_provider = str(execution_provider or ("auto" if prefer_cuda else "CPUExecutionProvider"))
@@ -43,6 +55,10 @@ class ONNXDetector:
                 f"choose one of {', '.join(sorted(self.VALID_PROVIDERS))}."
             )
         self.intra_op_threads = intra_op_threads
+        if use_io_binding is None:
+            self.use_io_binding = _os_onnx.environ.get("SOLARPV_ONNX_IO_BINDING", "").strip().casefold() in {"1", "true", "yes", "on"}
+        else:
+            self.use_io_binding = bool(use_io_binding)
         self.session = None
         self.selection: ProviderSelection | None = None
         self._input_contract_cache: dict[str, Any] | None = None
@@ -89,6 +105,7 @@ class ONNXDetector:
                 try:
                     relative = membership.relative_to(mount_root)
                 except ValueError:
+                    logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/onnx_detector.py:92", exc_info=True)
                     continue
                 roots.append((mount_point, unified, relative))
         except (OSError, ValueError, IndexError):
@@ -134,6 +151,7 @@ class ONNXDetector:
         return options
 
     def load(self) -> ProviderSelection:
+        """Execute load on ``ONNXDetector``."""
         if not self.model_path.is_file():
             raise DetectorError(f"Model file does not exist: {self.model_path}")
         try:
@@ -144,9 +162,17 @@ class ONNXDetector:
         if "CPUExecutionProvider" not in available:
             raise DetectorError("ONNX Runtime CPUExecutionProvider is required")
 
+        import os as _os_ep
         requested = self.execution_provider
+        _trt_opt_in = _os_ep.environ.get("SOLARPV_ONNX_ENABLE_TENSORRT", "").strip().casefold() in {"1", "true", "yes", "on"}
         if requested == "auto":
-            preference = ["CUDAExecutionProvider", "DmlExecutionProvider", "CPUExecutionProvider"]
+            preference = (
+                ["TensorrtExecutionProvider", "CUDAExecutionProvider", "DmlExecutionProvider", "CPUExecutionProvider"]
+                if _trt_opt_in
+                else ["CUDAExecutionProvider", "DmlExecutionProvider", "CPUExecutionProvider"]
+            )
+        elif requested == "TensorrtExecutionProvider":
+            preference = ["TensorrtExecutionProvider", "CUDAExecutionProvider", "CPUExecutionProvider"]
         else:
             # An explicit provider request may fall back to CPU, but it must not
             # silently switch to a different accelerator with different runtime
@@ -165,6 +191,21 @@ class ONNXDetector:
 
         def create(provider: str):
             options = self._session_options(ort, provider, self.intra_op_threads)
+            if provider == "TensorrtExecutionProvider":
+                trt_opts = {"trt_fp16_enable": True, "trt_engine_cache_enable": True}
+                providers_with_opts: list[Any] = [
+                    ("TensorrtExecutionProvider", trt_opts),
+                    "CUDAExecutionProvider",
+                    "CPUExecutionProvider",
+                ]
+                try:
+                    return ort.InferenceSession(str(self.model_path), sess_options=options, providers=providers_with_opts)
+                except TypeError:
+                    return ort.InferenceSession(
+                        str(self.model_path),
+                        sess_options=options,
+                        providers=["TensorrtExecutionProvider", "CUDAExecutionProvider", "CPUExecutionProvider"],
+                    )
             providers = [provider]
             if provider != "CPUExecutionProvider":
                 providers.append("CPUExecutionProvider")
@@ -305,6 +346,7 @@ class ONNXDetector:
                 "reference_provider": reference_provider, "providers": reports}
 
     def input_contract(self) -> dict[str, Any]:
+        """Execute input contract on ``ONNXDetector``."""
         if self.session is None:
             raise DetectorError("Call load() before input_contract()")
         if self._input_contract_cache is None:
@@ -337,8 +379,50 @@ class ONNXDetector:
             if isinstance(exp, int) and exp > 0 and actual != exp:
                 raise DetectorError(f"Input shape mismatch at dimension {dim}: got {actual}, expected {exp}")
         names = self._output_names_cache or tuple(output.name for output in self.session.get_outputs())
+        if self.use_io_binding:
+            bound_values = self._try_infer_io_binding(contract["name"], arr, names)
+            if bound_values is not None:
+                return RawInference(tuple(names), tuple(np.asarray(value) for value in bound_values))
         values = self.session.run(list(names), {contract["name"]: arr})
         return RawInference(tuple(names), tuple(np.asarray(value) for value in values))
+
+    def _try_infer_io_binding(
+        self,
+        input_name: str,
+        arr: np.ndarray,
+        output_names: tuple[str, ...],
+    ) -> list[Any] | None:
+        """REV33-PERF-01C: Optional ONNX Runtime GPU IO Binding with transparent fallback to session.run()."""
+        active_provider = self.selection.provider if self.selection is not None else "CPUExecutionProvider"
+        if active_provider not in {"CUDAExecutionProvider", "TensorrtExecutionProvider"}:
+            return None
+        io_factory = getattr(self.session, "io_binding", None)
+        run_bound = getattr(self.session, "run_with_iobinding", None)
+        if not callable(io_factory) or not callable(run_bound):
+            return None
+        try:
+            binding = io_factory()
+            contig = np.ascontiguousarray(arr, dtype=np.float32)
+            if hasattr(binding, "bind_cpu_input"):
+                binding.bind_cpu_input(input_name, contig)
+            elif hasattr(binding, "bind_input"):
+                binding.bind_input(
+                    name=input_name,
+                    device_type="cpu",
+                    device_id=0,
+                    element_type=np.float32,
+                    shape=tuple(contig.shape),
+                    buffer_ptr=int(contig.ctypes.data),
+                )
+            else:
+                return None
+            for out_name in output_names:
+                binding.bind_output(out_name, device_type="cuda", device_id=0)
+            run_bound(binding)
+            return list(binding.copy_outputs_to_cpu())
+        except Exception:
+            logging.getLogger(__name__).debug("ONNX GPU IO Binding unavailable for current batch; falling back to session.run()", exc_info=True)
+            return None
 
 
 class ONNXRuntimeOBBAdapter:
@@ -351,7 +435,8 @@ class ONNXRuntimeOBBAdapter:
     def __init__(self, model_path: str | Path, *, class_map: Any,
                  prefer_cuda: bool = True, execution_provider: str | None = None,
                  max_det: int = 1000, max_batch_size: int = 8,
-                 intra_op_threads: int | None = None):
+                 intra_op_threads: int | None = None,
+                 use_io_binding: bool | None = None):
         self.model_path = Path(model_path).expanduser().resolve()
         self.class_map = class_map
         self.prefer_cuda = bool(prefer_cuda)
@@ -365,7 +450,8 @@ class ONNXRuntimeOBBAdapter:
         self.exported_max_det: int | None = None
         self.detector = ONNXDetector(self.model_path, prefer_cuda=self.prefer_cuda,
                                      execution_provider=execution_provider,
-                                     intra_op_threads=intra_op_threads)
+                                     intra_op_threads=intra_op_threads,
+                                     use_io_binding=use_io_binding)
         self.predict_imgsz: tuple[int, int] | None = None
         self.provider_selection: ProviderSelection | None = None
         self.metadata: dict[str, Any] = {}
@@ -435,9 +521,10 @@ class ONNXRuntimeOBBAdapter:
         return {**internal, **sidecar, "_internal": internal, "_sidecar": sidecar}
 
     def load(self) -> ProviderSelection:
-        from .config import validate_class_names, load_class_map, DEFAULT_CLASSES_PATH
+        """Execute load on ``ONNXRuntimeOBBAdapter``."""
+        from .config import validate_class_names, load_class_map, load_legacy_v1_class_map, DEFAULT_CLASSES_PATH
         self._legacy_unused_index = False
-        self._legacy_map = load_class_map(DEFAULT_CLASSES_PATH.with_name('classes_v1.json'))
+        self._legacy_map = load_legacy_v1_class_map()
         validate_class_names(
             [self.class_map.model_by_index[i]["name"] for i in sorted(self.class_map.model_by_index)],
             source="ONNX adapter class map",
@@ -611,6 +698,7 @@ class ONNXRuntimeOBBAdapter:
 
     def predict_batch(self, images: list[np.ndarray], *, conf: float = 0.25,
                       iou: float = 0.45) -> list[list[Any]]:
+        """Execute predict batch on ``ONNXRuntimeOBBAdapter``."""
         if self.detector.session is None or self.predict_imgsz is None or self._contract is None:
             raise DetectorError("Call load() before predict_batch().")
         if not images:
@@ -651,7 +739,7 @@ class ONNXRuntimeOBBAdapter:
                 # The exported graph returns OBB geometry in model-input pixel
                 # coordinates. Undo letterboxing before returning detections to
                 # the shared pipeline, which expects source image/tile pixels.
-                scale_x, scale_y, pad_left, pad_top, source_w, source_h = transforms[start + index]
+                scale_x, scale_y, pad_left, pad_top, _source_w, _source_h = transforms[start + index]
                 restored = []
                 for detection in detections:
                     # Do not clamp each OBB vertex independently: that can collapse
@@ -674,6 +762,7 @@ class ONNXRuntimeOBBAdapter:
 
     def predict(self, image: np.ndarray, *, conf: float = 0.25,
                 iou: float = 0.45) -> list[Any]:
+        """Execute predict on ``ONNXRuntimeOBBAdapter``."""
         return self.predict_batch([image], conf=conf, iou=iou)[0]
 
     def close(self) -> None:

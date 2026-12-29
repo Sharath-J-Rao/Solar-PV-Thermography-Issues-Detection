@@ -22,6 +22,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 
+from ..auth import tenant_allows_upload_manifest
 from ..filesystem import (
     is_link_or_reparse_point,
     is_real_directory,
@@ -56,6 +57,7 @@ _QUOTA_THREAD_LOCK = threading.RLock()
 
 
 class StartUploadRequest(BaseModel):
+    """Validated request/response schema for start upload request."""
     filename: str = Field(min_length=1, max_length=180)
     total_size: int = Field(gt=0, le=_MAX_UPLOAD_BYTES)
     sha256: str = Field(pattern=r"^[0-9a-fA-F]{64}$")
@@ -262,6 +264,7 @@ def _staging_quota_usage(staging: Path) -> tuple[int, int]:
                         actual_bytes += int(info.st_size)
                 except OSError:
                     # Uninspectable files are not trusted or followed.
+                    logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/routes/chunked_uploads.py:265", exc_info=True)
                     continue
             manifest_path = resolved / "manifest.json"
             manifest = None
@@ -307,7 +310,8 @@ def _write_manifest_atomic(session: Path, manifest: dict[str, Any]) -> None:
             os.fsync(stream.fileno())
         if is_link_or_reparse_point(manifest_path):
             raise RuntimeError("Upload manifest changed to a link before publication.")
-        os.replace(temporary, manifest_path)
+        from ..core.filesystem import atomic_replace_with_retry
+        atomic_replace_with_retry(temporary, manifest_path)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -486,6 +490,7 @@ def _cleanup_upload_storage(staging: Path, complete: Path, *, now: datetime | No
         except Exception:
             # A locked, repointed, or otherwise invalid session is retained for
             # inspection; cleanup must never compromise a live upload request.
+            logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/routes/chunked_uploads.py:489", exc_info=True)
             continue
 
     # A crash during final assembly can leave an orphaned hidden partial.
@@ -503,6 +508,7 @@ def _cleanup_upload_storage(staging: Path, complete: Path, *, now: datetime | No
                     and datetime.fromtimestamp(info.st_mtime, timezone.utc) < expiry):
                 candidate.unlink()
         except (OSError, RuntimeError, OverflowError):
+            logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/routes/chunked_uploads.py:506", exc_info=True)
             continue
 
 
@@ -551,8 +557,10 @@ def _cleanup_orphan_spools(spool_root: Path) -> None:
             except ProcessLookupError:
                 candidate.unlink(missing_ok=True)
             except OSError:
+                logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/routes/chunked_uploads.py:554", exc_info=True)
                 continue
         except (OSError, ValueError, OverflowError):
+            logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/routes/chunked_uploads.py:556", exc_info=True)
             continue
 
 
@@ -602,7 +610,7 @@ def build_router(upload_root: str | Path) -> APIRouter:
         ).start()
 
     @router.post("/chunked")
-    def start_upload(req: StartUploadRequest) -> dict[str, Any]:
+    def start_upload(req: StartUploadRequest, request: Request) -> dict[str, Any]:
         # Reservations are serialized across API processes sharing this storage root.
         # TTL cleanup and quota calculation run inside the same lock as session creation.
         filename = _safe_filename(req.filename)
@@ -642,8 +650,11 @@ def build_router(upload_root: str | Path) -> APIRouter:
                 session = staging / upload_id
                 session.mkdir(mode=0o700)
                 now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                _req_principal = getattr(getattr(request, "state", None), "principal", None)
+                _owner_tenant = str(getattr(_req_principal, "tenant_id", "default") or "default").strip() or "default"
                 manifest = {
                     "upload_id": upload_id,
+                    "tenant_id": _owner_tenant,
                     "filename": filename,
                     "relative_path": relative_path,
                     "total_size": int(req.total_size),
@@ -671,7 +682,7 @@ def build_router(upload_root: str | Path) -> APIRouter:
                           "active_sessions": active_sessions + 1,
                           "reserved_bytes": reserved_bytes + int(req.total_size)}}
 
-    def get_manifest(upload_id: str) -> tuple[Path, dict[str, Any]]:
+    def get_manifest(upload_id: str, request: Request | None = None) -> tuple[Path, dict[str, Any]]:
         if not _UPLOAD_ID.fullmatch(upload_id):
             raise HTTPException(status_code=404, detail="Upload session not found.")
         session = staging / upload_id
@@ -714,13 +725,24 @@ def build_router(upload_root: str | Path) -> APIRouter:
                 raise ValueError("upload checksum declaration is invalid")
             if not isinstance(data.get("convert_to_cog"), bool):
                 raise ValueError("upload conversion setting is invalid")
+            raw_tenant = data.get("tenant_id")
+            if raw_tenant is not None and (not isinstance(raw_tenant, str) or len(raw_tenant.strip()) > 128):
+                raise ValueError("upload tenant metadata is invalid")
+            if request is not None:
+                _req_principal = getattr(getattr(request, "state", None), "principal", None)
+                _t_ok, _t_err = tenant_allows_upload_manifest(_req_principal, data)
+                if not _t_ok:
+                    raise HTTPException(status_code=403, detail=_t_err or "Upload session belongs to a different tenant.")
             return session_resolved, data
+        except HTTPException:
+            raise
         except (OSError, RuntimeError, ValueError, TypeError, json.JSONDecodeError) as exc:
             raise HTTPException(status_code=404, detail="Upload session is missing or invalid.") from exc
 
     @router.get("/chunked/{upload_id}/status")
     def upload_status(
         upload_id: str,
+        request: Request,
         offset: int = Query(default=0, ge=0),
         limit: int = Query(default=1000, ge=1, le=5000),
     ) -> dict[str, Any]:
@@ -734,7 +756,7 @@ def build_router(upload_root: str | Path) -> APIRouter:
         # cross-process lock used by chunk commits, completion and TTL cleanup.
         # Without this, concurrent completion could remove the session mid-scan.
         with _session_lock(staging / upload_id, upload_id):
-            session, manifest = get_manifest(upload_id)
+            session, manifest = get_manifest(upload_id, request)
             chunk_count = int(manifest["chunk_count"])
             if offset >= chunk_count and offset != 0:
                 raise HTTPException(status_code=416, detail="Status offset is outside the upload range.")
@@ -796,7 +818,7 @@ def build_router(upload_root: str | Path) -> APIRouter:
 
     @router.put("/chunked/{upload_id}/{chunk_index}")
     async def upload_chunk(upload_id: str, chunk_index: int, request: Request) -> dict[str, Any]:
-        session, manifest = get_manifest(upload_id)
+        session, manifest = get_manifest(upload_id, request)
         if chunk_index < 0 or chunk_index >= int(manifest["chunk_count"]):
             raise HTTPException(status_code=416, detail="Chunk index is outside the upload range.")
         expected = min(
@@ -837,7 +859,7 @@ def build_router(upload_root: str | Path) -> APIRouter:
                     await run_in_threadpool(os.fsync, spool.fileno())
                 target = session / f"chunk-{chunk_index:08d}.part"
                 with _session_lock(session, upload_id):
-                    session, manifest = get_manifest(upload_id)
+                    session, manifest = get_manifest(upload_id, request)
                     expected_after_lock = min(
                         int(manifest["chunk_size"]),
                         int(manifest["total_size"]) - chunk_index * int(manifest["chunk_size"]),
@@ -870,7 +892,8 @@ def build_router(upload_root: str | Path) -> APIRouter:
                     reject_linked_path_components(root, spool_path, label="Upload spool file")
                     if not is_regular_nonsymlink_file(spool_path):
                         raise HTTPException(status_code=409, detail="Upload spool file is unsafe.")
-                    os.replace(spool_path, target)
+                    from ..core.filesystem import atomic_replace_with_retry
+                    atomic_replace_with_retry(spool_path, target)
                     manifest["last_activity_utc"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
                     _write_manifest_atomic(session, manifest)
             finally:
@@ -889,10 +912,10 @@ def build_router(upload_root: str | Path) -> APIRouter:
             chunk_stream_slots.release()
 
     @router.post("/chunked/{upload_id}/complete")
-    def complete_upload(upload_id: str) -> dict[str, Any]:
-        session, manifest = get_manifest(upload_id)
+    def complete_upload(upload_id: str, request: Request) -> dict[str, Any]:
+        session, manifest = get_manifest(upload_id, request)
         with _session_lock(session, upload_id):
-            session, manifest = get_manifest(upload_id)
+            session, manifest = get_manifest(upload_id, request)
             reject_linked_path_components(staging, session, label="Upload completion session")
             reject_linked_path_components(root, complete, label="Upload completion directory")
             filename = _safe_filename(str(manifest["filename"]))
@@ -960,7 +983,8 @@ def build_router(upload_root: str | Path) -> APIRouter:
                             from ..ingest import validate_raster_mbtiles
                             validate_raster_mbtiles(temporary)
                         import rasterio
-                        with rasterio.open(temporary) as raster:
+                        from ..inference import _fast_gdal_env, _safe_rasterio_open
+                        with _fast_gdal_env(rasterio), _safe_rasterio_open(rasterio, temporary) as raster:
                             if raster.width <= 0 or raster.height <= 0 or raster.count <= 0:
                                 raise ValueError("invalid raster dimensions or band count")
                             expected_driver = "MBTiles" if suffix == ".mbtiles" else "GTiff"
@@ -1128,7 +1152,8 @@ def build_router(upload_root: str | Path) -> APIRouter:
                         if not is_regular_nonsymlink_file(cog_destination):
                             raise HTTPException(status_code=409, detail="Existing COG output is not a regular file.")
                         try:
-                            with rasterio.open(destination) as original, rasterio.open(cog_destination) as existing_cog:
+                            from ..inference import _fast_gdal_env, _safe_rasterio_open
+                            with _fast_gdal_env(rasterio), _safe_rasterio_open(rasterio, destination) as original, _safe_rasterio_open(rasterio, cog_destination) as existing_cog:
                                 matches = (
                                     existing_cog.width == original.width
                                     and existing_cog.height == original.height

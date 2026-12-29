@@ -4,6 +4,7 @@ from __future__ import annotations
 import hmac
 import logging
 import os
+import re
 import threading
 import time
 from collections import OrderedDict
@@ -241,17 +242,20 @@ def required_role_for_request(method: str, path: str) -> str:
             "/api/v1/system/folder-path",
             "/api/v1/system/maintenance/storage",
             "/api/v1/hosted/files",
+            "/api/v1/workspace/browse",
         } or norm_path.startswith("/api/v1/system/mcp/") or norm_path.startswith("/api/v1/system/setup/"):
             return "admin"
         if (
             norm_path in {
                 "/api/v1/settings",
+                "/api/v1/modules",
                 "/api/v1/system/integrations",
                 "/api/v1/system/torch-status",
                 "/api/v1/system/gpu-status",
                 "/api/v1/system/onnx-providers",
                 "/api/v1/system/app-update/check",
                 "/api/v1/system/run-alerts",
+                "/api/v1/events/stream",
                 "/api/v1/model/export-onnx-zip",
                 "/api/v1/vlm/export-sft-rag",
                 "/api/v1/vlm/sft-packages",
@@ -280,11 +284,12 @@ def required_role_for_request(method: str, path: str) -> str:
         "/api/v1/system/open-folder",
         "/api/v1/system/maintenance/cleanup",
         "/api/v1/system/maintenance/vacuum",
+        "/api/v1/system/maintenance/clear-cache",
         "/api/v1/system/app-update/apply",
         "/api/v1/system/startup",
         "/api/v1/system/install-torch",
         "/api/v1/train/vlm/install-deps",
-    } or norm_path.startswith("/api/v1/system/email/") or norm_path.startswith("/api/v1/system/mcp/") or norm_path.startswith("/api/v1/system/docker-host") or norm_path.startswith("/api/v1/system/setup/"):
+    } or norm_path.startswith("/api/v1/modules/") or norm_path.startswith("/api/v1/system/email/") or norm_path.startswith("/api/v1/system/mcp/") or norm_path.startswith("/api/v1/system/docker-host") or norm_path.startswith("/api/v1/system/setup/"):
         return "admin"
     if (
         norm_path.endswith("/review")
@@ -319,7 +324,44 @@ def required_role_for_request(method: str, path: str) -> str:
         or norm_path.startswith("/api/v1/vlm/rag/rules")
     ):
         return "reviewer"
-    return "operator"
+    if (
+        norm_path in {
+            "/api/v1/browse",
+            "/api/v1/dataset-index/scan",
+            "/api/v1/detect",
+            "/api/v1/detect/batch-folder-job",
+            "/api/v1/detect/batch-folder-job/clear-queue",
+            "/api/v1/detect/discover-batch-pairs",
+            "/api/v1/detect/history/prune",
+            "/api/v1/model/export-onnx",
+            "/api/v1/plugin/detect",
+            "/api/v1/plugin/upload",
+            "/api/v1/projects",
+            "/api/v1/settings",
+            "/api/v1/storage/presign",
+            "/api/v1/system/mcp-data/inventory",
+            "/api/v1/system/mcp-data/read-file",
+            "/api/v1/system/module-footprints/inspect",
+            "/api/v1/system/onnx-parity",
+            "/api/v1/train",
+            "/api/v1/ui-state",
+        }
+        or norm_path.startswith("/api/v1/annotation/")
+        or norm_path.startswith("/api/v1/dataset/")
+        or norm_path.startswith("/api/v1/jobs/")
+        or norm_path.startswith("/api/v1/labels/")
+        or norm_path.startswith("/api/v1/models/")
+        or norm_path.startswith("/api/v1/projects/")
+        or norm_path.startswith("/api/v1/settings/preset/")
+        or norm_path.startswith("/api/v1/train/")
+        or norm_path.startswith("/api/v1/uploads/chunked")
+        or (norm_path.startswith("/api/v1/detect/batch-folder-job/") and norm_path.endswith("/cancel"))
+        or (norm_path.startswith("/api/v1/detect/") and norm_path.endswith("/class-only-negative-feedback"))
+        or (norm_path.startswith("/api/v1/detections/") and norm_path.endswith("/delete-all"))
+    ):
+        return "operator"
+    # Fail closed: any new or unrecognized mutating route requires admin until explicitly classified.
+    return "admin"
 
 
 def role_allows(actual_role: str, required_role: str) -> bool:
@@ -352,3 +394,192 @@ def record_auth_event(
         tenant_id or "-",
         reason or "-",
     )
+
+
+def extract_project_tenant(project: dict[str, Any] | None) -> str:
+    """Return the normalized tenant owner ID of a project record (default ``"default"``)."""
+    if not isinstance(project, dict):
+        return "default"
+    settings_doc = project.get("settings") if isinstance(project.get("settings"), dict) else {}
+    raw = project.get("tenant_id") if project.get("tenant_id") is not None else settings_doc.get("tenant_id")
+    return str(raw or "default").strip() or "default"
+
+
+def tenant_allows_project(principal: AuthenticatedPrincipal | None, project: dict[str, Any] | None) -> bool:
+    """Return True when ``principal`` is authorized to access ``project`` under hosted tenant isolation."""
+    if principal is None or project is None:
+        return True
+    p_tenant = str(getattr(principal, "tenant_id", "default") or "default").strip() or "default"
+    proj_tenant = extract_project_tenant(project)
+    return p_tenant == proj_tenant
+
+
+def tenant_allows_storage_uri(
+    principal: AuthenticatedPrincipal | None,
+    location: Any,
+    *,
+    store: Any = None,
+) -> tuple[bool, str | None]:
+    """Enforce hosted tenant scoping on object-storage URIs for non-default tenants."""
+    if principal is None:
+        return True, None
+    p_tenant = str(getattr(principal, "tenant_id", "default") or "default").strip() or "default"
+    if p_tenant == "default":
+        return True, None
+    raw_key = str(getattr(location, "key", None) or getattr(location, "raw", "") or "").strip().replace("\\", "/")
+    norm_key = raw_key.lstrip("/")
+    if norm_key.startswith(f"tenants/{p_tenant}/") or f"/tenants/{p_tenant}/" in f"/{norm_key}":
+        return True, None
+    m_proj = re.search(r"(?:^|/)projects/([A-Za-z0-9._-]{1,128})(?:/|$)", norm_key)
+    if m_proj and store is not None and hasattr(store, "get_project"):
+        proj = store.get_project(m_proj.group(1))
+        if proj is not None and tenant_allows_project(principal, proj):
+            return True, None
+    return False, f"Storage object URI is outside tenant {p_tenant!r} boundary."
+
+
+def tenant_allows_upload_manifest(
+    principal: AuthenticatedPrincipal | None,
+    manifest: dict[str, Any] | None,
+) -> tuple[bool, str | None]:
+    """CHU-TENANT-01: Enforce hosted tenant ownership on chunked upload sessions."""
+    if principal is None or not isinstance(manifest, dict):
+        return True, None
+    p_tenant = str(getattr(principal, "tenant_id", "default") or "default").strip() or "default"
+    owner_tenant = str(manifest.get("tenant_id") or "default").strip() or "default"
+    if owner_tenant == p_tenant:
+        return True, None
+    return False, f"Access denied: upload session belongs to a different tenant (caller tenant={p_tenant!r})."
+
+
+def enforce_hosted_tenant_object_access(
+    *,
+    store: Any,
+    principal: AuthenticatedPrincipal | None,
+    path: str,
+    query_params: Any = None,
+    body_json: Any = None,
+) -> tuple[bool, str | None]:
+    """HR-AUD-09: Enforce object-level tenant ownership across project, job, run, detection, export, and RAG routes."""
+    if principal is None or store is None:
+        return True, None
+    p_tenant = str(getattr(principal, "tenant_id", "default") or "default").strip() or "default"
+    norm_path = str(path or "").rstrip("/")
+
+    project_ids: set[str] = set()
+    job_ids: set[str] = set()
+    run_ids: set[str] = set()
+    detection_ids: set[str] = set()
+
+    _SKIP_PATH_TOKENS = {
+        "active", "status", "history", "summary", "metrics", "live-metrics",
+        "feedback", "batch", "batch-compare", "batch-folder-job", "batch-summary",
+        "runs", "jobs", "vlm", "ai", "scheduler", "upload",
+    }
+    for pat, bucket in (
+        (r"/api/v1/projects/([^/]+)", project_ids),
+        (r"/api/v1/jobs/([^/]+)", job_ids),
+        (r"/api/v1/detect/batch-folder-job/([^/]+)", job_ids),
+        (r"/api/v1/detect/([^/]+)", job_ids),
+        (r"/api/v1/dataset/jobs/([^/]+)", job_ids),
+        (r"/api/v1/train/jobs/([^/]+)", job_ids),
+        (r"/api/v1/plugin/jobs/([^/]+)", job_ids),
+        (r"/api/v1/runs/([^/]+)", run_ids),
+        (r"/api/v1/detections/([^/]+)", detection_ids),
+        (r"/api/v1/plugin/detections/([^/]+)", detection_ids),
+    ):
+        m = re.search(pat, norm_path)
+        if m:
+            tok = m.group(1).strip()
+            if tok and tok not in _SKIP_PATH_TOKENS:
+                bucket.add(tok)
+
+    def _add_key_value(k_raw: Any, v: Any, *, depth: int = 0) -> None:
+        if depth > 8:
+            return
+        k = str(k_raw).strip().casefold()
+        if isinstance(v, str):
+            val = v.strip()
+            if not val:
+                return
+            if k == "project_id":
+                project_ids.add(val)
+            elif k in {"job_id", "scope_job_id", "detect_job_id", "training_job_id", "batch_id"}:
+                job_ids.add(val)
+            elif k == "run_id":
+                run_ids.add(val)
+            elif k == "detection_id":
+                detection_ids.add(val)
+        elif isinstance(v, (list, tuple, set)):
+            for item in v:
+                if isinstance(item, str) and item.strip():
+                    val = item.strip()
+                    if k in {"project_ids", "project_id"}:
+                        project_ids.add(val)
+                    elif k in {"job_ids", "job_id", "batch_ids"}:
+                        job_ids.add(val)
+                    elif k in {"run_ids", "run_id"}:
+                        run_ids.add(val)
+                    elif k in {"detection_ids", "detection_id"}:
+                        detection_ids.add(val)
+                elif isinstance(item, (dict, list, tuple)):
+                    _collect_any(item, depth=depth + 1)
+        elif isinstance(v, dict):
+            _collect_any(v, depth=depth + 1)
+
+    def _collect_any(obj: Any, *, depth: int = 0) -> None:
+        if depth > 8 or obj is None:
+            return
+        if isinstance(obj, dict):
+            for k_raw, v in obj.items():
+                if isinstance(v, dict):
+                    _collect_any(v, depth=depth + 1)
+                else:
+                    _add_key_value(k_raw, v, depth=depth)
+        elif isinstance(obj, (list, tuple)):
+            for elem in obj:
+                if isinstance(elem, tuple) and len(elem) == 2 and isinstance(elem[0], str):
+                    _add_key_value(elem[0], elem[1], depth=depth)
+                elif isinstance(elem, (dict, list, tuple)):
+                    _collect_any(elem, depth=depth + 1)
+
+    _collect_any(query_params)
+    _collect_any(body_json)
+
+    if hasattr(store, "get_job"):
+        for jid in job_ids:
+            try:
+                job_row = store.get_job(jid)
+            except Exception:
+                job_row = None
+            if isinstance(job_row, dict) and job_row.get("project_id"):
+                project_ids.add(str(job_row["project_id"]))
+
+    if hasattr(store, "get_run"):
+        for rid in run_ids:
+            try:
+                run_row = store.get_run(rid)
+            except Exception:
+                run_row = None
+            if isinstance(run_row, dict) and run_row.get("project_id"):
+                project_ids.add(str(run_row["project_id"]))
+
+    if hasattr(store, "get_detection_project_id"):
+        for did in detection_ids:
+            try:
+                dpid = store.get_detection_project_id(did)
+            except Exception:
+                dpid = None
+            if dpid:
+                project_ids.add(dpid)
+
+    if hasattr(store, "get_project"):
+        for pid in project_ids:
+            try:
+                proj = store.get_project(pid)
+            except Exception:
+                proj = None
+            if proj is not None and not tenant_allows_project(principal, proj):
+                return False, f"Access denied: project {pid!r} belongs to a different tenant (caller tenant={p_tenant!r})."
+
+    return True, None

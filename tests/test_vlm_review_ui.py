@@ -40,10 +40,56 @@ for (const [value, min, expected] of [[null, null, true], [null, 0, false], [1, 
     assert.equal(meetsDeltaThreshold(value, min), expected);
 }
 let tick, resolve, stopped = 0, notices = [], cleanup;
-const getAuthToken = () => "hosted";
+let authToken = "hosted";
+const getAuthToken = () => authToken;
+const isTabVisible = () => true;
 const setInterval = cb => { tick = cb; return 1; };
 const clearInterval = () => { stopped++; };
 const import_react = {useRef: current => ({current}), useEffect: cb => { cleanup = cb(); }};
+// 1. Authenticated SSE-first streaming path (Node 20+ fetch + AbortController):
+//    proves duplicate jobId registration spawns exactly 1 watcher & 1 completion notice.
+let sseCalls = 0, sseAborted = 0;
+const origFetch = globalThis.fetch;
+globalThis.fetch = async (url, opts) => {
+    sseCalls++;
+    assert.equal(url, "/api/v1/jobs/job-sse/events/stream");
+    assert.equal(opts.headers.Authorization, "Bearer hosted");
+    opts.signal?.addEventListener("abort", () => { sseAborted++; });
+    const enc = new TextEncoder();
+    let sent = false;
+    return {
+        ok: true,
+        body: {
+            getReader() {
+                return {
+                    async read() {
+                        if (!sent) {
+                            sent = true;
+                            return { value: enc.encode('data: {"status":"completed","message":"done"}\n\n'), done: false };
+                        }
+                        return { value: undefined, done: true };
+                    }
+                };
+            }
+        }
+    };
+};
+const watchSse = useActionJobs((...args) => notices.push(args));
+const sseResp = {tool:"train_from_make_data_job", result:{job_id:"job-sse"}};
+watchSse(sseResp);
+watchSse(sseResp);
+await new Promise(done => setImmediate(done));
+await new Promise(done => setImmediate(done));
+assert.equal(sseCalls, 1);
+assert.equal(notices.length, 1);
+assert.equal(sseAborted, 1);
+cleanup();
+// 2. Polling fallback path (unauthenticated / no EventSource):
+//    proves identical jobId dedup, single poll call, and single clearInterval on terminal status.
+globalThis.fetch = origFetch;
+authToken = "";
+notices = [];
+stopped = 0;
 calls = 0;
 api = () => new Promise(done => { calls++; resolve = done; });
 const watch = useActionJobs((...args) => notices.push(args));

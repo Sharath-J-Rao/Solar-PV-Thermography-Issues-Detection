@@ -283,10 +283,12 @@ def sanitize_settings_section_values(section: str, values: dict[str, Any], *, ha
 
 
 def tool_name(call: dict[str, Any]) -> str:
+    """Execute tool name."""
     return str((call.get("function") or {}).get("name") or "")
 
 
 def tool_arguments(call: dict[str, Any]) -> dict[str, Any]:
+    """Execute tool arguments."""
     raw = (call.get("function") or {}).get("arguments", "{}")
     if isinstance(raw, dict):
         value = raw
@@ -353,9 +355,8 @@ class PendingActionLedger:
     def _connect(self):
         if is_link_or_reparse_point(self.path.parent) or is_link_or_reparse_point(self.path) or (self.path.exists() and not is_regular_nonsymlink_file(self.path)):
             raise RuntimeError("Co-Pilot action ledger path changed to a linked or non-regular file.")
-        conn = sqlite3.connect(self.path, timeout=10.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout=10000")
+        from .core.sqlite import open_tuned_sqlite
+        conn = open_tuned_sqlite(self.path, busy_timeout_ms=30000, wal=True, row_factory=sqlite3.Row)
         try:
             yield conn
             if conn.in_transaction:
@@ -369,6 +370,7 @@ class PendingActionLedger:
 
     def create(self, token_hash: str, name: str, arguments: dict[str, Any], *,
                conversation_id: str, ttl_seconds: int = 600) -> None:
+        """Execute create on ``PendingActionLedger``."""
         if not re.fullmatch(r"[0-9a-f]{64}", str(token_hash)):
             raise ValueError("Invalid approval token digest.")
         conversation_key = _normalized_conversation_id(conversation_id)
@@ -400,6 +402,7 @@ class PendingActionLedger:
             )
 
     def consume(self, token_hash: str, *, conversation_id: str) -> tuple[str, dict[str, Any]] | None:
+        """Execute consume on ``PendingActionLedger``."""
         conversation_key = _normalized_conversation_id(conversation_id)
         if conversation_key is None:
             return None
@@ -462,6 +465,7 @@ class PendingActionLedger:
             )
 
     def discard(self, token_hash: str, *, conversation_id: str) -> bool:
+        """Execute discard on ``PendingActionLedger``."""
         conversation_key = _normalized_conversation_id(conversation_id)
         if conversation_key is None:
             return False
@@ -474,6 +478,7 @@ class PendingActionLedger:
             return cursor.rowcount > 0
 
     def clear_conversation(self, *, conversation_id: str) -> int:
+        """Execute clear conversation on ``PendingActionLedger``."""
         conversation_key = _normalized_conversation_id(conversation_id)
         if conversation_key is None:
             return 0
@@ -486,6 +491,7 @@ class PendingActionLedger:
             return int(cursor.rowcount or 0)
 
     def protected_attachment_ids(self) -> set[str]:
+        """Execute protected attachment ids on ``PendingActionLedger``."""
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
         found: set[str] = set()
         with self._connect() as conn:
@@ -496,6 +502,7 @@ class PendingActionLedger:
                 try:
                     arguments = json.loads(row["arguments_json"])
                 except (TypeError, ValueError, json.JSONDecodeError):
+                    logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/ai_copilot.py:499", exc_info=True)
                     continue
                 ids = arguments.get("attachment_ids") if isinstance(arguments, dict) else None
                 if isinstance(ids, list):
@@ -517,6 +524,7 @@ def _token_digest(token: str) -> str:
 def create_pending_action(name: str, arguments: dict[str, Any], *,
                           ledger: PendingActionLedger | None = None,
                           conversation_id: str | None = None) -> str:
+    """Execute create pending action."""
     token = uuid.uuid4().hex
     if ledger is not None:
         ledger.create(_token_digest(token), name, dict(arguments), conversation_id=str(conversation_id or ""))
@@ -572,6 +580,7 @@ def clear_pending_actions_for_conversation(
 
 def consume_pending_action(token: str, *, ledger: PendingActionLedger | None = None,
                            conversation_id: str | None = None) -> tuple[str, dict[str, Any]] | None:
+    """Execute consume pending action."""
     if ledger is not None:
         try:
             return ledger.consume(_token_digest(token), conversation_id=str(conversation_id or ""))
@@ -597,6 +606,7 @@ def release_pending_action(token: str, *, ledger: PendingActionLedger | None = N
 
 def finalize_pending_action(token: str, *, ledger: PendingActionLedger | None = None,
                             conversation_id: str | None = None) -> None:
+    """Execute finalize pending action."""
     if ledger is not None:
         try:
             ledger.finalize(_token_digest(token), conversation_id=str(conversation_id or ""))

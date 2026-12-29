@@ -140,11 +140,62 @@ jobs:
       - name: Install static-analysis tools
         run: python -m pip install -e ".[quality]"
       - name: Ruff critical lint rules across runtime package
-        run: ruff check thermoai run_api.py run_training_worker.py install_torch.py --select E9,F63,F7,F82 && ruff check thermoai/auth.py thermoai/backup.py thermoai/bundle_paths.py thermoai/cog.py thermoai/config.py thermoai/deployment.py thermoai/filesystem.py thermoai/geo.py thermoai/gsd.py thermoai/inference_service.py thermoai/job_lifecycle.py thermoai/manifest.py thermoai/mcp_data_access.py thermoai/module_types.py thermoai/obb.py thermoai/object_storage.py thermoai/palette.py thermoai/response_schemas.py thermoai/secret_store.py thermoai/settings.py thermoai/storage_guard.py thermoai/supervision.py thermoai/thermal_contrast.py thermoai/tiling.py thermoai/training_performance.py thermoai/test_runner.py thermoai/training_scheduler.py thermoai/ui_state.py thermoai/worker_control.py --select E4,E7,E9,F
+        run: ruff check thermoai run_api.py run_training_worker.py install_torch.py --select E9,F63,F7,F82 && ruff check thermoai thermoai/__init__.py thermoai/ai_attachments.py thermoai/ai_copilot.py thermoai/ai_provider.py thermoai/ai_training.py thermoai/annotation.py thermoai/api.py thermoai/auth.py thermoai/auto_vlm_review.py thermoai/backup.py thermoai/batch_detect_compare.py thermoai/bundle_paths.py thermoai/cog.py thermoai/config.py thermoai/connectors/__init__.py thermoai/connectors/contracts.py thermoai/connectors/registry.py thermoai/copilot_sequence_supervisor.py thermoai/core/__init__.py thermoai/core/filesystem.py thermoai/core/hashing.py thermoai/core/http_client.py thermoai/core/sqlite.py thermoai/core/time_utils.py thermoai/dataset_builder.py thermoai/dataset_control.py thermoai/dataset_discovery.py thermoai/dataset_index.py thermoai/dataset_jobs.py thermoai/dataset_package.py thermoai/dataset_stat_cache.py thermoai/defect_reference.py thermoai/defect_stitching.py thermoai/deployment.py thermoai/detection_metrics.py thermoai/diagnostics.py thermoai/email_delivery.py thermoai/embedded_mcp.py thermoai/export.py thermoai/export_metadata.py thermoai/feedback_manager.py thermoai/filesystem.py thermoai/flir_radiometry.py thermoai/folder_map.py thermoai/folder_supervision.py thermoai/geo.py thermoai/geo_nms.py thermoai/geojson_import_helpers.py thermoai/georeference.py thermoai/grayscale_dataset.py thermoai/gsd.py thermoai/hybrid_pipeline.py thermoai/inference.py thermoai/inference_adapter_cache.py thermoai/inference_evidence.py thermoai/inference_job_runner.py thermoai/inference_paths.py thermoai/inference_service.py thermoai/inference_worker.py thermoai/ingest.py thermoai/job_lifecycle.py thermoai/label_cleanup.py thermoai/labelinspector.py thermoai/live_process_log.py thermoai/manifest.py thermoai/mcp_data_access.py thermoai/mcp_server.py thermoai/mcp_vlm_eval.py thermoai/missed_diagnostics.py thermoai/missed_geojson_import.py thermoai/module_association.py thermoai/module_types.py thermoai/negative_samples.py thermoai/obb.py thermoai/object_storage.py thermoai/onnx_detector.py thermoai/palette.py thermoai/photo_registration.py thermoai/plugins/__init__.py thermoai/plugins/raw_frame_registration.py thermoai/plugins/sharpness.py thermoai/process_tree.py thermoai/project_maintenance.py thermoai/radiometry.py thermoai/raster_cache.py thermoai/recall_recovery.py thermoai/response_schemas.py thermoai/retention.py thermoai/routes/__init__.py thermoai/routes/chunked_uploads.py thermoai/routes/copilot_supervisor.py thermoai/routes/copilot_support.py thermoai/routes/dataset_build.py thermoai/routes/dataset_index.py thermoai/routes/detection_actions.py thermoai/routes/detection_exports.py thermoai/routes/detection_metadata.py thermoai/routes/detection_review.py thermoai/routes/detection_status.py thermoai/routes/feedback.py thermoai/routes/job_events.py thermoai/routes/job_lifecycle.py thermoai/routes/maintenance.py thermoai/routes/modules.py thermoai/routes/negative_samples.py thermoai/routes/onnx_export.py thermoai/routes/operations.py thermoai/routes/projects.py thermoai/routes/qgis_plugin.py thermoai/routes/raster_preview.py thermoai/routes/settings.py thermoai/routes/storage.py thermoai/routes/system_integrations.py thermoai/routes/test_runner.py thermoai/routes/training_metrics.py thermoai/routes/ui_root.py thermoai/routes/vlm_training.py thermoai/routes/workspace.py thermoai/runtime_acceptance.py thermoai/schemas.py thermoai/secret_store.py thermoai/settings.py thermoai/sharpness.py thermoai/standalone_runner.py thermoai/storage_guard.py thermoai/store.py thermoai/supervision.py thermoai/telemetry.py thermoai/test_runner.py thermoai/thermal_contrast.py thermoai/tiling.py thermoai/training.py thermoai/training_control.py thermoai/training_job_runner.py thermoai/training_live_metrics.py thermoai/training_math.py thermoai/training_models.py thermoai/training_performance.py thermoai/training_preflight.py thermoai/training_scheduler.py thermoai/training_worker_runtime.py thermoai/training_worker_service.py thermoai/training_worker_services.py thermoai/ui.py thermoai/ui_state.py thermoai/vlm_corpus_collector.py thermoai/vlm_review.py thermoai/vlm_service.py thermoai/vlm_trainer.py thermoai/worker_control.py thermoai/worker_host.py thermoai/worker_runtime.py thermoai/xml_metadata.py thermoai/yolo26_obb.py thermoai/yoloe_pass2.py --select E4,E7,E9,F
       - name: Ruff undefined-name and unbound-local scan across runtime package
         run: ruff check thermoai --select F821,F823
       - name: mypy typed service, security, storage, and configuration modules
         run: mypy --python-version 3.12
+      - name: Release doc-sync and version consistency gate
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          import thermoai
+          ver = thermoai.__version__
+          root = Path(".")
+          for fname in ("STATUS.md", "PENDING_TASKS.md", "TEST_RESULTS.md", "REGRESSION_REGISTER.md", "docs/CANONICAL_DOCS_INDEX.md"):
+              txt = (root / fname).read_text(encoding="utf-8")
+              assert ver in txt, f"{fname} lags behind thermoai.__version__ ({ver})"
+          ps = json.loads((root / "PROJECT_STATE.json").read_text(encoding="utf-8"))
+          assert ps.get("version") == ver, f"PROJECT_STATE.json version {ps.get('version')} != {ver}"
+          assert (root / f"BUILD_INFO_v{ver}.json").is_file(), f"Missing BUILD_INFO_v{ver}.json"
+          print(f"Release doc-sync gate PASS for v{ver}")
+          PY
+      - name: Cyclomatic complexity regression gate on tracked hotspots
+        run: |
+          python - <<'PY'
+          import ast
+          from pathlib import Path
+          def _cc(node: ast.AST) -> int:
+              c = 1
+              for n in ast.walk(node):
+                  if isinstance(n, (ast.If, ast.While, ast.For, ast.AsyncFor, ast.ExceptHandler, ast.With, ast.AsyncWith, ast.IfExp, ast.Assert)):
+                      c += 1
+                  elif isinstance(n, ast.BoolOp):
+                      c += len(n.values) - 1
+                  elif isinstance(n, ast.comprehension):
+                      c += 1 + len(n.ifs)
+              return c
+          ceilings = {
+              ('thermoai/training_job_runner.py', 'execute_training_job'): 556,
+              ('thermoai/training.py', 'prepare_virtual_dataset'): 407,
+              ('thermoai/missed_geojson_import.py', 'import_missed_issues_from_geojson'): 221,
+              ('thermoai/inference_job_runner.py', 'run_detection_job'): 328,
+              ('thermoai/vlm_service.py', 'handle_standalone_vlm_chat'): 94,
+              ('thermoai/radiometry.py', 'measure_reflectance_map_temperatures'): 115,
+              ('thermoai/mcp_data_access.py', 'validate_mcp_request_parent_folder_jail'): 92,
+          }
+          failures = []
+          for (rel, fn_name), max_cc in ceilings.items():
+              tree = ast.parse(Path(rel).read_text(encoding="utf-8"), filename=rel)
+              matches = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == fn_name]
+              assert matches, f"Tracked hotspot missing: {rel}::{fn_name}"
+              actual = _cc(matches[0])
+              if actual > max_cc:
+                  failures.append(f"{rel}::{fn_name} CC={actual} > ceiling {max_cc}")
+          assert not failures, "Cyclomatic complexity regression: " + "; ".join(failures)
+          print(f"Complexity regression gate PASS across {len(ceilings)} tracked hotspots")
+          PY
 
   package-release:
     name: Package release source ZIP

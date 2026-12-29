@@ -39,6 +39,7 @@ def _close_temporary_app_logs(temporary_root: Path) -> None:
         try:
             Path(filename).relative_to(temporary_root)
         except ValueError:
+            logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/runtime_acceptance.py:42", exc_info=True)
             continue
         logger.removeHandler(handler)
         handler.close()
@@ -220,7 +221,7 @@ def _hosted_asgi_acceptance(app_root: Path, app_home: Path) -> list[dict[str, An
                            f"HTTP {csv_status}; POS and calibration files share the same server folder." if csv_ok
                            else f"HTTP {csv_status}; folder grouping or filename preservation failed.")
 
-                    traversal_status, traversal = client.post(
+                    traversal_status, _traversal = client.post(
                         "/api/v1/uploads/chunked",
                         json={
                             "filename": "escape.pos", "relative_path": "../escape.pos",

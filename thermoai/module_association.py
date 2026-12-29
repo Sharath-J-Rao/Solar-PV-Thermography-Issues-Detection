@@ -27,6 +27,7 @@ class ModuleAssociationError(ValueError):
 
 @dataclass(frozen=True)
 class ModuleFootprint:
+    """Encapsulates module footprint state and operations."""
     module_id: str
     geometry: Any
     properties: dict[str, Any]
@@ -35,6 +36,7 @@ class ModuleFootprint:
 
 @dataclass
 class ModuleCatalog:
+    """Encapsulates module catalog state and operations."""
     source_path: str
     source_crs: str
     target_crs: str

@@ -20,8 +20,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .telemetry import PhaseTelemetry
+from .auto_vlm_review import (
+    _VALID_VLM_ACTIONS as _VALID_VLM_ACTIONS,
+    _VLM_HIGH_CONFUSION_CLASSES as _VLM_HIGH_CONFUSION_CLASSES,
+    _encode_auto_vlm_crop_data_uris as _encode_auto_vlm_crop_data_uris,
+    build_default_auto_vlm_verifier as build_default_auto_vlm_verifier,
+    run_automated_vlm_review_on_assets as run_automated_vlm_review_on_assets,
+)
 from .inference_adapter_cache import InferenceAdapterCache
+from .telemetry import PhaseTelemetry
 from .store import process_identity_for_pid
 
 
@@ -168,6 +175,237 @@ def _asset_result_payload(asset_number: int, result: Any, class_entries: list[di
     }
 
 
+
+def _sample_inference_system_telemetry_stage(
+    now_m: float,
+    last_telemetry_sample: list[Any],
+) -> dict[str, Any]:
+    """Rate-limited CPU/RAM/VRAM telemetry probe (at most 1 Hz) for inference progress updates."""
+    if last_telemetry_sample[1] and (now_m - float(last_telemetry_sample[0])) < 1.0:
+        return dict(last_telemetry_sample[1])
+    snap: dict[str, Any] = {}
+    try:
+        import psutil as _ps
+        snap["cpu_percent"] = round(float(_ps.cpu_percent(interval=None)), 1)
+        vm = _ps.virtual_memory()
+        snap["ram_used_gb"] = round(float(vm.used) / (1024 ** 3), 2)
+        snap["ram_total_gb"] = round(float(vm.total) / (1024 ** 3), 2)
+    except Exception:
+        logging.getLogger(__name__).debug("RAM telemetry sampling unavailable", exc_info=True)
+    try:
+        import torch as _tc
+        if _tc.cuda.is_available():
+            snap["vram_used_gb"] = round(float(_tc.cuda.memory_allocated()) / (1024 ** 3), 2)
+            snap["vram_reserved_gb"] = round(float(_tc.cuda.memory_reserved()) / (1024 ** 3), 2)
+            snap["vram_total_gb"] = round(float(_tc.cuda.get_device_properties(0).total_memory) / (1024 ** 3), 2)
+    except Exception:
+        logging.getLogger(__name__).debug("VRAM telemetry sampling unavailable", exc_info=True)
+    last_telemetry_sample[0] = now_m
+    last_telemetry_sample[1] = snap
+    return dict(snap)
+
+
+def _report_inference_progress_stage(
+    event: dict[str, Any],
+    *,
+    job_id: str,
+    mode: Any,
+    worker_progress: dict[str, Any],
+    stage_order: tuple[str, ...],
+    stage_states: dict[str, str],
+    raw_frame_phases: set[str] | frozenset[str],
+    phase_telemetry: Any,
+    job_t0: float,
+    last_actual_progress: list[float],
+    last_telemetry_sample: list[Any],
+    cached_wpid: int,
+    cached_wident: Any,
+    cancel_path: Path,
+    job_update_fn: Any,
+) -> None:
+    """Update live worker progress state, stage telemetry, and worker console output."""
+    msg_txt = str(event.get("message") or "Processing…")
+    ph_now = str(event.get("phase") or "processing")
+    now_m = time.monotonic()
+    last_actual_progress[0] = now_m
+    if ph_now in stage_states:
+        idx_cur = stage_order.index(ph_now)
+        for prev_st in stage_order[:idx_cur]:
+            if stage_states[prev_st] in {"pending", "running"}:
+                stage_states[prev_st] = "completed"
+        stage_states[ph_now] = "running"
+    if ph_now in raw_frame_phases and "tile_total" not in event:
+        worker_progress.pop("tile_current", None)
+        worker_progress.pop("tile_total", None)
+    worker_progress.update(event)
+    worker_progress["mode"] = str(mode.value if hasattr(mode, "value") else mode)
+    worker_progress["stage_telemetry"] = phase_telemetry.observe(ph_now)
+    worker_progress["stages"] = dict(stage_states)
+    worker_progress["elapsed_seconds"] = round(now_m - job_t0, 1)
+    now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    worker_progress["last_progress_utc"] = now_iso
+    worker_progress["system_telemetry"] = _sample_inference_system_telemetry_stage(now_m, last_telemetry_sample)
+    worker_progress.update({
+        "worker_type": "inference_process",
+        "worker_pid": cached_wpid,
+        "worker_identity": cached_wident,
+        "cancel_file": str(cancel_path),
+    })
+    job_update_fn(job_id, phase=ph_now, message=msg_txt, progress=dict(worker_progress))
+    # HR-91-WORKER-CONSOLE-LIVE: Flush concise line to persistent_worker.log so Worker Console never looks empty!
+    try:
+        print(f"[{now_iso[11:19]}] [job:{job_id[:8]}] [{ph_now}] {msg_txt}", flush=True)
+    except OSError:
+        logging.getLogger(__name__).debug("Worker console progress print skipped", exc_info=True)
+
+
+def _run_yoloe_pass2_on_assets_stage(
+    assets: list[dict[str, Any]],
+    *,
+    job_id: str,
+    app_home: Path,
+    yoloe_eff_weights: str | None,
+    yoloe_auto_dl: bool,
+    module_type: str | None,
+    cancel_path: Path,
+    cancellation_requested_fn: Any,
+    job_update_fn: Any,
+    max_prompts_per_class: Any = 5,
+) -> list[dict[str, Any]]:
+    """Execute full-orthomosaic YOLOE-26 Pass-2 & FP Gates A-C across georeferenced assets."""
+    from .gsd import estimate_gsd_from_transform
+    from .inference import InferenceCancelled, get_cached_in_memory_orthomosaic
+    from .yoloe_pass2 import YOLOEPass2Config, YOLOEPass2Connector
+
+    job_update_fn(job_id, phase="yoloe_pass2", message="Preparing/running full-orthomosaic YOLOE-26 Pass-2 & FP Gates A–C…")
+    y_cfg = YOLOEPass2Config(
+        enabled=True,
+        weights_path=yoloe_eff_weights,
+        app_home=app_home,
+        auto_download=yoloe_auto_dl,
+        max_prompts_per_class=max(1, min(12, int(max_prompts_per_class or 5))),
+        module_type=str(module_type or "other"),
+    )
+    y_conn = YOLOEPass2Connector(y_cfg)
+    y_summaries: list[dict[str, Any]] = []
+    for asset_rec in assets:
+        if not isinstance(asset_rec, dict) or asset_rec.get("coordinate_space") != "georeferenced":
+            continue
+        a_path = asset_rec.get("asset_path") or asset_rec.get("path")
+        cached_pair = get_cached_in_memory_orthomosaic(a_path) if a_path else None
+        a_rgb = cached_pair[0] if cached_pair is not None else None
+        a_gsd = None
+        if asset_rec.get("transform") and (asset_rec.get("crs_wkt") or asset_rec.get("crs")):
+            gsd_doc = estimate_gsd_from_transform(
+                asset_rec["transform"],
+                asset_rec.get("crs_wkt") or asset_rec.get("crs"),
+                int(asset_rec.get("width") or 0),
+                int(asset_rec.get("height") or 0),
+            )
+            a_gsd = gsd_doc.get("mean_m_per_px")
+        y_res = y_conn.run_on_orthomosaic(
+            pass1_detections=list(asset_rec.get("detections") or []),
+            image_rgb=a_rgb,
+            asset_path=a_path,
+            gsd_m_per_px=a_gsd,
+            width=asset_rec.get("width"),
+            height=asset_rec.get("height"),
+            cancel_check=lambda _cp=cancel_path: _cp.exists(),
+        )
+        pass1_count = len(asset_rec.get("detections") or [])
+        asset_rec["pass1_detection_count"] = pass1_count
+        if y_res.recoveries:
+            asset_rec.setdefault("detections", []).extend(y_res.recoveries)
+        # Priority 5: Keep per-asset detection counters synchronized after YOLOE Pass-2 recoveries.
+        asset_rec["yoloe_recovered_count"] = len(y_res.recoveries)
+        asset_rec["detection_count"] = len(asset_rec.get("detections") or [])
+        y_summaries.append({
+            "asset_id": asset_rec.get("asset_id"),
+            "skipped": y_res.skipped,
+            "skip_reason": y_res.skip_reason,
+            "pass1_count": pass1_count,
+            "recovered_count": len(y_res.recoveries),
+            "raw_proposals": y_res.raw_proposals,
+            "pass1_dedup_rejected": y_res.pass1_dedup_rejected,
+            "cross_tile_dedup_rejected": y_res.cross_tile_dedup_rejected,
+            "dedup_rejected": y_res.dedup_rejected,
+            "gate_a_rejected": y_res.gate_a_rejected,
+            "gate_b_rejected": y_res.gate_b_rejected,
+            "gate_c_rejected": y_res.gate_c_rejected,
+            "geometry_rejected_count": y_res.geometry_rejected_count,
+            "warnings": list(y_res.warnings),
+            "prompts_retained_count": y_res.prompts_retained_count,
+            "prompts_dropped_count": y_res.prompts_dropped_count,
+            "resolved_weights_path": y_res.resolved_weights_path,
+            "auto_downloaded": y_res.auto_downloaded,
+        })
+    if cancellation_requested_fn():
+        raise InferenceCancelled("Inference job cancelled during YOLOE-26 Pass-2.")
+    return y_summaries
+
+
+def _sync_post_yoloe_detection_counters(
+    assets: list[dict[str, Any]],
+    completed_result: dict[str, Any],
+    *,
+    is_hybrid_raw_mode: bool,
+    unmapped_raw_count: int | None = None,
+) -> int:
+    """Priority 5: Synchronize asset and job detection counters after YOLOE Pass-2 recoveries."""
+    eff_unmapped = int(completed_result.get("unmapped_raw_detection_count") or 0) if unmapped_raw_count is None else int(unmapped_raw_count)
+    for item in assets:
+        if isinstance(item, dict) and isinstance(item.get("detections"), list):
+            item["detection_count"] = len(item["detections"])
+    if is_hybrid_raw_mode:
+        new_total = sum(
+            int(item.get("detection_count") or 0)
+            for item in assets
+            if isinstance(item, dict) and item.get("coordinate_space") == "georeferenced"
+        ) + eff_unmapped
+    else:
+        new_total = sum(
+            int(item.get("detection_count") or 0)
+            for item in assets
+            if isinstance(item, dict) and not item.get("detail_only")
+        )
+    yoloe_rec_total = sum(
+        int(s.get("recovered_count") or 0)
+        for s in (completed_result.get("yoloe_pass2_summary") or [])
+        if isinstance(s, dict)
+    )
+    completed_result["detection_count"] = int(new_total)
+    completed_result["yoloe_recovered_count"] = int(yoloe_rec_total)
+    completed_result["pass1_detection_count"] = max(0, int(new_total) - int(yoloe_rec_total))
+    return int(new_total)
+
+
+def _collect_batch_vlm_corpus_stage(
+    assets: list[dict[str, Any]],
+    *,
+    app_home: Path,
+    project_id: str | None,
+    job_id: str,
+    module_type: str | None,
+    conn_reg: Any,
+) -> dict[str, Any] | None:
+    """CP255-P1-U2 (AUD-25): Fault-isolated incremental positive-only VLM corpus capture via ConnectorRegistry."""
+    if conn_reg is not None and not conn_reg.is_enabled("site_vlm_collector"):
+        return None
+    try:
+        from .vlm_corpus_collector import SiteVLMCorpusCollector
+        collector = SiteVLMCorpusCollector(app_home)
+        return collector.collect_from_assets(
+            assets,
+            project_id=str(project_id or ""),
+            job_id=str(job_id or ""),
+            module_type=module_type,
+            positive_only=True,
+        )
+    except Exception:
+        logging.getLogger(__name__).debug("Incremental positive-only VLM corpus capture skipped", exc_info=True)
+        return None
+
+
 class InferenceJobRunner:
     """Execute detector jobs using injected application-domain services."""
 
@@ -267,9 +505,8 @@ class InferenceJobRunner:
         app_home = self.app_home
         store = self.store
         settings = self.settings
-        _job_update = lambda target_job_id, **updates: self._job_update(
-            target_job_id, dispatch_owner=dispatch_owner, **updates
-        )
+        def _job_update(target_job_id: str, **updates: Any) -> Any:
+            return self._job_update(target_job_id, dispatch_owner=dispatch_owner, **updates)
         # Call the module-level _asset_result_payload helper directly.
         get_module_catalog = self.get_module_catalog
         # Only one GPU inference run at a time; avoids simultaneous model loads and VRAM spikes.
@@ -311,7 +548,10 @@ class InferenceJobRunner:
                         from .inference_paths import resolve_orthomosaic_or_zip_path
                         request.asset_path = str(resolve_orthomosaic_or_zip_path(request.asset_path))
                         # Hashing multi-gigabyte rasters is not required for inference.
-                        orthomosaic_info = inspect_asset(request.asset_path, calculate_hash=False)
+                        from .inference_worker import pop_prefetched_asset_info
+                        orthomosaic_info = pop_prefetched_asset_info(request.asset_path)
+                        if orthomosaic_info is None:
+                            orthomosaic_info = inspect_asset(request.asset_path, calculate_hash=False)
                         if orthomosaic_info.kind != "raster":
                             raise ValueError("The selected orthomosaic is not a readable GeoTIFF raster.")
                         if not orthomosaic_info.crs or not orthomosaic_info.transform:
@@ -422,9 +662,9 @@ class InferenceJobRunner:
                     adapter_key, create_model_adapter
                 )
                 # Record the validated checkpoint identity before any detections are persisted.
-                from .config import DEFAULT_CLASSES_PATH
+                from .config import DEFAULT_CLASSES_PATH, load_legacy_v1_class_map
                 verified_map = (
-                    load_class_map(DEFAULT_CLASSES_PATH.with_name("classes_v1.json"))
+                    load_legacy_v1_class_map()
                     if getattr(adapter, "_legacy_unused_index", False) else cmap
                 )
                 verified_model_id = store.register_model_version(
@@ -495,63 +735,26 @@ class InferenceJobRunner:
                 _stage_states: dict[str, str] = {st_k: "pending" for st_k in _stage_order}
 
                 def _sample_system_telemetry(now_m: float) -> dict[str, Any]:
-                    if _last_telemetry_sample[1] and (now_m - float(_last_telemetry_sample[0])) < 1.0:
-                        return dict(_last_telemetry_sample[1])
-                    snap: dict[str, Any] = {}
-                    try:
-                        import psutil as _ps
-                        snap["cpu_percent"] = round(float(_ps.cpu_percent(interval=None)), 1)
-                        vm = _ps.virtual_memory()
-                        snap["ram_used_gb"] = round(float(vm.used) / (1024 ** 3), 2)
-                        snap["ram_total_gb"] = round(float(vm.total) / (1024 ** 3), 2)
-                    except Exception:
-                        logging.getLogger(__name__).debug("RAM telemetry sampling unavailable", exc_info=True)
-                    try:
-                        import torch as _tc
-                        if _tc.cuda.is_available():
-                            snap["vram_used_gb"] = round(float(_tc.cuda.memory_allocated()) / (1024 ** 3), 2)
-                            snap["vram_reserved_gb"] = round(float(_tc.cuda.memory_reserved()) / (1024 ** 3), 2)
-                            snap["vram_total_gb"] = round(float(_tc.cuda.get_device_properties(0).total_memory) / (1024 ** 3), 2)
-                    except Exception:
-                        logging.getLogger(__name__).debug("VRAM telemetry sampling unavailable", exc_info=True)
-                    _last_telemetry_sample[0] = now_m
-                    _last_telemetry_sample[1] = snap
-                    return dict(snap)
+                    return _sample_inference_system_telemetry_stage(now_m, _last_telemetry_sample)
 
                 def report_progress(event: dict[str, Any]) -> None:
-                    msg_txt = str(event.get("message") or "Processing…")
-                    ph_now = str(event.get("phase") or "processing")
-                    now_m = time.monotonic()
-                    _last_actual_progress[0] = now_m
-                    if ph_now in _stage_states:
-                        idx_cur = _stage_order.index(ph_now)
-                        for prev_st in _stage_order[:idx_cur]:
-                            if _stage_states[prev_st] in {"pending", "running"}:
-                                _stage_states[prev_st] = "completed"
-                        _stage_states[ph_now] = "running"
-                    if ph_now in _raw_frame_phases and "tile_total" not in event:
-                        worker_progress.pop("tile_current", None)
-                        worker_progress.pop("tile_total", None)
-                    worker_progress.update(event)
-                    worker_progress["mode"] = str(mode.value if hasattr(mode, "value") else mode)
-                    worker_progress["stage_telemetry"] = phase_telemetry.observe(ph_now)
-                    worker_progress["stages"] = dict(_stage_states)
-                    worker_progress["elapsed_seconds"] = round(now_m - _job_t0, 1)
-                    now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
-                    worker_progress["last_progress_utc"] = now_iso
-                    worker_progress["system_telemetry"] = _sample_system_telemetry(now_m)
-                    worker_progress.update({
-                        "worker_type": "inference_process",
-                        "worker_pid": _cached_wpid,
-                        "worker_identity": _cached_wident,
-                        "cancel_file": str(cancel_path),
-                    })
-                    _job_update(job_id, phase=ph_now, message=msg_txt, progress=dict(worker_progress))
-                    # HR-91-WORKER-CONSOLE-LIVE: Flush concise line to persistent_worker.log so Worker Console never looks empty!
-                    try:
-                        print(f"[{now_iso[11:19]}] [job:{job_id[:8]}] [{ph_now}] {msg_txt}", flush=True)
-                    except OSError:
-                        logging.getLogger(__name__).debug("Worker console progress print skipped", exc_info=True)
+                    _report_inference_progress_stage(
+                        event,
+                        job_id=job_id,
+                        mode=mode,
+                        worker_progress=worker_progress,
+                        stage_order=_stage_order,
+                        stage_states=_stage_states,
+                        raw_frame_phases=_raw_frame_phases,
+                        phase_telemetry=phase_telemetry,
+                        job_t0=_job_t0,
+                        last_actual_progress=_last_actual_progress,
+                        last_telemetry_sample=_last_telemetry_sample,
+                        cached_wpid=_cached_wpid,
+                        cached_wident=_cached_wident,
+                        cancel_path=cancel_path,
+                        job_update_fn=_job_update,
+                    )
 
                 from .inference import resolve_allowed_output_classes, select_model_detections
                 from .yolo26_obb import resolve_trained_classes_for_checkpoint
@@ -575,18 +778,30 @@ class InferenceJobRunner:
                     consolidate=do_consolidate,
                 )
 
+                from .recall_recovery import load_class_conf_thresholds_for_weights
+                loaded_class_thresholds = load_class_conf_thresholds_for_weights(weights_value)
+                _finite_cls_thresh = [
+                    float(v) for v in (loaded_class_thresholds or {}).values()
+                    if isinstance(v, (int, float)) and 0.0 < float(v) <= 1.0
+                ]
+                eff_model_conf = (
+                    max(0.10, min(float(request.conf), min(_finite_cls_thresh)))
+                    if _finite_cls_thresh
+                    else float(request.conf)
+                )
+
                 def _post_model_filter(raw_dets):
                     return select_model_detections(
                         raw_dets, cmap, module_type, consolidate=do_consolidate, allowed=allowed,
                     )
 
                 def predict_for_module(tile):
-                    return _post_model_filter(adapter.predict(tile, conf=request.conf, iou=request.iou))
+                    return _post_model_filter(adapter.predict(tile, conf=eff_model_conf, iou=request.iou))
 
                 def predict_batch_for_module(images):
                     return [
                         _post_model_filter(detections)
-                        for detections in adapter.predict_batch(images, conf=request.conf, iou=request.iou)
+                        for detections in adapter.predict_batch(images, conf=eff_model_conf, iou=request.iou)
                     ]
 
                 def predict_raw_batch_for_module(images, confidence):
@@ -615,7 +830,11 @@ class InferenceJobRunner:
                                     multi_view_consensus_min_frames=int(getattr(request, "multi_view_min_frames", 3) or 3),
                                     force_grayscale=bool(getattr(request, "force_grayscale", False)),
                                     grayscale_fallback=bool(getattr(request, "grayscale_fallback", True)),
-            hybrid_missed_defect_pipeline=bool(getattr(request, "hybrid_missed_defect_pipeline", True)),
+                                    hybrid_missed_defect_pipeline=bool(getattr(request, "hybrid_missed_defect_pipeline", True)),
+                                    enable_yoloe_pass2=bool(getattr(request, "enable_yoloe_pass2", False)),
+                                    enable_legacy_heuristic_pass2=bool(getattr(request, "enable_legacy_heuristic_pass2", False)),
+                                    yoloe_weights_path=getattr(request, "yoloe_weights_path", None),
+                                    class_conf_thresholds=loaded_class_thresholds,
                                     pass2_conf_floor=float(getattr(request, "pass2_conf_floor", 0.12) or 0.12),
                                     pass2_min_delta_t_c=float(getattr(request, "pass2_min_delta_t_c", 2.5) or 2.5),
                                     reflectance_map_path=(
@@ -653,37 +872,24 @@ class InferenceJobRunner:
                     # Preflight above has already confirmed raster, CRS and affine transform.
                     results = [pipeline.run_orthomosaic(request.asset_path, inspection=orthomosaic_info)]
                 elif mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK:
-                    report_progress({
-                        "phase": "option2_start",
-                        "asset_current": 0,
-                        "asset_total": len(raw_paths),
-                        "message": f"Starting Option 2 (Orthomosaic + {len(raw_paths)} raw thermal frames)…",
-                    })
+                    _raw_loc_enabled = True
                     try:
-                        fallback = pipeline.run_orthomosaic_with_raw_fallback(
-                            request.asset_path, raw_paths, batch_id=uuid.uuid4().hex[:12],
-                            orthomosaic_inspection=orthomosaic_info,
-                            orthomosaic_error=orthomosaic_error,
-                            raw_source_root=raw_source_root,
-                            anomaly_output_folder=anomaly_output_folder,
-                            allowed_anomaly_output_root=managed_anomaly_root,
-                            calibration_path=request.calibration_path,
-                            calibration_crs=request.calibration_crs,
-                        )
-                        results = ([fallback["primary_map"]] if fallback.get("primary_map") is not None
-                                   else [fallback["orthomosaic"]])
-                        if fallback.get("raw_batch"):
-                            results.extend(fallback["raw_batch"]["results"])
-                            image_source_results = list(fallback["raw_batch"].get("image_results") or [])
-                            raw_manifest = fallback["raw_batch"]["manifest"]
-                    except InferenceCancelled:
-                        raise
-                    except Exception as opt2_exc:
+                        from .connectors.registry import get_connector_registry_for_app_home
+                        _raw_loc_enabled = get_connector_registry_for_app_home(app_home).is_enabled("raw_frame_localization")
+                    except Exception:
+                        logging.getLogger(__name__).debug("ConnectorRegistry raw_frame_localization lookup skipped", exc_info=True)
+                    if not _raw_loc_enabled:
                         if orthomosaic_info is not None and orthomosaic_error is None:
-                            report_progress({"phase": "option2_fallback", "message": f"Option 2 failed ({opt2_exc}); falling back to Option 1 (orthomosaic-only)."})
+                            report_progress({
+                                "phase": "option2_fallback",
+                                "message": "Raw-Frame Localization module is disabled in Settings -> Modules & Connectors; running Option 1 (orthomosaic-only).",
+                            })
                             results = [pipeline.run_orthomosaic(request.asset_path, inspection=orthomosaic_info)]
                         elif raw_paths:
-                            report_progress({"phase": "option2_fallback", "message": f"Option 2 failed ({opt2_exc}); falling back to Option 3 (raw images batch)."})
+                            report_progress({
+                                "phase": "option2_fallback",
+                                "message": "Raw-Frame Localization module is disabled in Settings -> Modules & Connectors; running Option 3 (standalone raw batch).",
+                            })
                             raw_results, raw_manifest = pipeline.run_standalone_batch(
                                 raw_paths, batch_id=uuid.uuid4().hex[:12],
                                 source_root=raw_source_root,
@@ -693,7 +899,49 @@ class InferenceJobRunner:
                             results = list(raw_results)
                             image_source_results = list(raw_results)
                         else:
+                            raise ValueError("Raw-Frame Localization module is disabled and no valid orthomosaic or raw frames were provided.")
+                    else:
+                        report_progress({
+                            "phase": "option2_start",
+                            "asset_current": 0,
+                            "asset_total": len(raw_paths),
+                            "message": f"Starting Option 2 (Orthomosaic + {len(raw_paths)} raw thermal frames)…",
+                        })
+                        try:
+                            fallback = pipeline.run_orthomosaic_with_raw_fallback(
+                                request.asset_path, raw_paths, batch_id=uuid.uuid4().hex[:12],
+                                orthomosaic_inspection=orthomosaic_info,
+                                orthomosaic_error=orthomosaic_error,
+                                raw_source_root=raw_source_root,
+                                anomaly_output_folder=anomaly_output_folder,
+                                allowed_anomaly_output_root=managed_anomaly_root,
+                                calibration_path=request.calibration_path,
+                                calibration_crs=request.calibration_crs,
+                            )
+                            results = ([fallback["primary_map"]] if fallback.get("primary_map") is not None
+                                       else [fallback["orthomosaic"]])
+                            if fallback.get("raw_batch"):
+                                results.extend(fallback["raw_batch"]["results"])
+                                image_source_results = list(fallback["raw_batch"].get("image_results") or [])
+                                raw_manifest = fallback["raw_batch"]["manifest"]
+                        except InferenceCancelled:
                             raise
+                        except Exception as opt2_exc:
+                            if orthomosaic_info is not None and orthomosaic_error is None:
+                                report_progress({"phase": "option2_fallback", "message": f"Option 2 failed ({opt2_exc}); falling back to Option 1 (orthomosaic-only)."})
+                                results = [pipeline.run_orthomosaic(request.asset_path, inspection=orthomosaic_info)]
+                            elif raw_paths:
+                                report_progress({"phase": "option2_fallback", "message": f"Option 2 failed ({opt2_exc}); falling back to Option 3 (raw images batch)."})
+                                raw_results, raw_manifest = pipeline.run_standalone_batch(
+                                    raw_paths, batch_id=uuid.uuid4().hex[:12],
+                                    source_root=raw_source_root,
+                                    anomaly_output_folder=anomaly_output_folder,
+                                    allowed_anomaly_output_root=managed_anomaly_root,
+                                )
+                                results = list(raw_results)
+                                image_source_results = list(raw_results)
+                            else:
+                                raise
                 elif mode == InferenceMode.STANDALONE_THERMAL_BATCH:
                     report_progress({"phase": "processing_images", "message": f"Processing {len(raw_paths)} raw images…", "asset_current": 0, "asset_total": len(raw_paths)})
                     results, raw_manifest = pipeline.run_standalone_batch(
@@ -862,6 +1110,85 @@ class InferenceJobRunner:
                                     "hybrid_triangulation": fallback.get("hybrid_triangulation") if mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK and 'fallback' in locals() else None,
                                     "stage_telemetry": stage_telemetry,
                                     "error": "; ".join(errors) if errors else None}
+                # NEW-03: Load persisted Settings -> Modules & Connectors switchboard (ASGI-free, zero heavy imports)
+                _conn_reg = None
+                try:
+                    from .connectors.registry import get_connector_registry_for_app_home
+                    _conn_reg = get_connector_registry_for_app_home(app_home)
+                except Exception:
+                    logging.getLogger(__name__).debug("ConnectorRegistry load skipped in inference worker", exc_info=True)
+                _det_cfg_sec = (settings.get().get("DETECTION") or {}) if settings is not None else {}
+                _yoloe_fields_set = getattr(request, "model_fields_set", None) or getattr(request, "__fields_set__", set()) or set()
+                _yoloe_explicit_false = ("enable_yoloe_pass2" in _yoloe_fields_set) and (not bool(getattr(request, "enable_yoloe_pass2", False)))
+                _yoloe_req = bool(getattr(request, "enable_yoloe_pass2", False))
+                _yoloe_mod_overrides = getattr(_conn_reg, "_enabled_overrides", {}) if _conn_reg is not None else {}
+                _yoloe_mod_explicit_off = ("yoloe_pass2" in _yoloe_mod_overrides) and (not bool(_yoloe_mod_overrides.get("yoloe_pass2")))
+                _yoloe_mod_on = bool(_conn_reg is not None and _conn_reg.is_enabled("yoloe_pass2"))
+                _yoloe_settings_auto = bool(_det_cfg_sec.get("AutoYoloePass2", True))
+                _yoloe_auto_dl = bool(_det_cfg_sec.get("YoloeAutoDownload", True))
+                _yoloe_eff_weights = (
+                    str(getattr(request, "yoloe_weights_path", None) or "").strip()
+                    or str(_det_cfg_sec.get("YoloeWeights") or "yoloe-26s-seg.pt").strip()
+                    or "yoloe-26s-seg.pt"
+                )
+                # Phase 2/3 (YOLOE-AUTO-01): Automatically download & run YOLOE-26 Pass-2 unless explicitly disabled per-job, in Settings, or in Modules & Connectors.
+                if (not _yoloe_explicit_false) and (not _yoloe_mod_explicit_off) and (_yoloe_req or _yoloe_mod_on or _yoloe_settings_auto):
+                    try:
+                        completed_result["yoloe_pass2_summary"] = _run_yoloe_pass2_on_assets_stage(
+                            assets,
+                            job_id=job_id,
+                            app_home=app_home,
+                            yoloe_eff_weights=_yoloe_eff_weights,
+                            yoloe_auto_dl=_yoloe_auto_dl,
+                            module_type=module_type,
+                            cancel_path=cancel_path,
+                            cancellation_requested_fn=cancellation_requested,
+                            job_update_fn=_job_update,
+                            max_prompts_per_class=_det_cfg_sec.get("YoloeMaxPromptsPerClass", 5),
+                        )
+                        total_detections = _sync_post_yoloe_detection_counters(
+                            assets,
+                            completed_result,
+                            is_hybrid_raw_mode=(mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK),
+                        )
+                    except InferenceCancelled:
+                        raise
+                    except Exception as y_exc:
+                        logging.warning("YOLOE-26 Pass-2 skipped non-fatally for job %s: %s", job_id, y_exc)
+                        completed_result["yoloe_pass2_summary"] = [{"skipped": True, "skip_reason": f"error:{type(y_exc).__name__}"}]
+                # VLM-02: Run guarded automated VLM review phase before export & persistence.
+                try:
+                    _job_update(job_id, phase="vlm_review", message="Checking automated VLM verification gate…")
+                    raw_req_vlm = existing_job.get("request") if isinstance(existing_job.get("request"), dict) else {}
+                    vlm_cfg_sec = (settings.get().get("VLM") or {}) if settings is not None else {}
+                    eff_auto_vlm = (
+                        bool(raw_req_vlm["auto_vlm_review"])
+                        if "auto_vlm_review" in raw_req_vlm
+                        else bool(vlm_cfg_sec.get("AutoReviewEnabled", getattr(request, "auto_vlm_review", True)))
+                    )
+                    if _conn_reg is not None and not _conn_reg.is_enabled("vlm_auto_review"):
+                        eff_auto_vlm = False
+                    eff_gate_mode = (
+                        str(raw_req_vlm["auto_vlm_gate_mode"])
+                        if raw_req_vlm.get("auto_vlm_gate_mode")
+                        else str(vlm_cfg_sec.get("AutoGateMode") or getattr(request, "auto_vlm_gate_mode", "smart") or "smart")
+                    )
+                    vlm_rev_summary = run_automated_vlm_review_on_assets(
+                        assets,
+                        auto_vlm_review=eff_auto_vlm,
+                        gate_mode=eff_gate_mode,
+                        min_apply_conf=float(getattr(request, "auto_vlm_min_apply_conf", 0.80) or 0.80),
+                        module_type=getattr(request, "module_type", None),
+                        cancel_check=lambda _cp=cancel_path: _cp.exists(),
+                    )
+                    completed_result["vlm_review_summary"] = vlm_rev_summary
+                    if cancellation_requested():
+                        raise InferenceCancelled("Inference job cancelled during automated VLM review.")
+                except InferenceCancelled:
+                    raise
+                except Exception as vlm_exc:
+                    logging.warning("Automated VLM review phase skipped non-fatally for job %s: %s", job_id, vlm_exc)
+                    completed_result["vlm_review_summary"] = {"enabled": True, "skipped_reason": f"error:{type(vlm_exc).__name__}"}
                 raw_req_dict = existing_job.get("request") if isinstance(existing_job.get("request"), dict) else {}
                 batch_geo_cfg = raw_req_dict.get("batch_geojson_compare")
                 compare_requested = bool(
@@ -870,10 +1197,16 @@ class InferenceJobRunner:
                     and batch_geo_cfg.get("geojson_path")
                     and request.asset_path
                 )
+                _det_zip_sec = (settings.get().get("DETECTION") or {}) if settings is not None else {}
+                eff_create_zip = (
+                    bool(request.create_export_zip)
+                    if getattr(request, "create_export_zip", None) is not None
+                    else bool(_det_zip_sec.get("AutoCreateExportZip", False))
+                )
                 image_zip_descriptor = None
                 image_zip_error = None
                 image_zip_metadata = {}
-                if image_detection_assets and raw_source_root is not None:
+                if image_detection_assets and raw_source_root is not None and eff_create_zip:
                     try:
                         from .export import create_image_detection_zip
                         from .config import load_class_map
@@ -939,7 +1272,32 @@ class InferenceJobRunner:
                     except Exception as archive_exc:
                         image_zip_error = f"Image-detection ZIP could not be prepared: {type(archive_exc).__name__}: {archive_exc}"
                         logging.exception("Could not create image-detection ZIP for inference job %s", job_id)
-                elif assets and not compare_requested:
+                elif image_detection_assets and raw_source_root is not None:
+                    requested_base = (Path(request.asset_path).stem if request.asset_path
+                                      else Path(request.raw_folder_path or "thermal_images").name)
+                    safe_base = re.sub(r"[^A-Za-z0-9._ -]+", "_", str(requested_base)).strip(" ._-")[:100] or "image_detections"
+                    image_zip_metadata = {
+                        "job_id": job_id, "run_id": run_id, "project_id": project_id,
+                        "app_version": _heliorise_app_version,
+                        "archive_root_name": safe_base,
+                        "inference_mode": mode.value,
+                        "source_orthomosaic": Path(request.asset_path).name if request.asset_path else None,
+                        "source_images_folder": raw_source_root.name,
+                        "module_dimensions_enabled": module_dimensions_enabled,
+                        "module_dimensions": module_dimension_payload,
+                        "module_dimension_unit": "m",
+                        "module_footprints_source": Path(request.module_footprints_path).name if request.module_footprints_path else None,
+                        "module_association_enabled": bool(request.module_footprints_path),
+                    }
+                    image_zip_descriptor = {
+                        "on_demand": True,
+                        "file_name": f"{safe_base}.zip",
+                        "storage_name": None,
+                        "download_url": f"/api/v1/detect/{job_id}/export-image-zip",
+                        "image_count": len(image_detection_assets),
+                        "detection_count": int(total_detections),
+                    }
+                elif assets and not compare_requested and eff_create_zip:
                     try:
                         from .export import create_orthomosaic_detection_zip
                         from .config import load_class_map
@@ -1003,9 +1361,30 @@ class InferenceJobRunner:
                             "file_size_bytes": ortho_zip_res["file_size_bytes"],
                             "lightweight_batch_export": bool(eff_fast_batch),
                         }
+                    except InferenceCancelled:
+                        raise
                     except Exception as archive_exc:
                         image_zip_error = f"Orthomosaic detection ZIP could not be prepared: {type(archive_exc).__name__}: {archive_exc}"
                         logging.exception("Could not create orthomosaic detection ZIP for inference job %s", job_id)
+                elif assets and not compare_requested:
+                    requested_base = Path(request.asset_path).stem if request.asset_path else "orthomosaic_detections"
+                    safe_base = re.sub(r"[^A-Za-z0-9._ -]+", "_", str(requested_base)).strip(" ._-")[:100] or "orthomosaic_detections"
+                    image_zip_metadata = {
+                        "job_id": job_id, "run_id": run_id, "project_id": project_id,
+                        "app_version": _heliorise_app_version,
+                        "archive_root_name": safe_base,
+                        "inference_mode": mode.value,
+                        "source_orthomosaic": Path(request.asset_path).name if request.asset_path else None,
+                        "archive_kind": "orthomosaic_detection_package",
+                    }
+                    image_zip_descriptor = {
+                        "on_demand": True,
+                        "file_name": f"{safe_base}.zip",
+                        "storage_name": None,
+                        "download_url": f"/api/v1/detect/{job_id}/export-image-zip",
+                        "image_count": len(assets),
+                        "detection_count": int(total_detections),
+                    }
                 if image_detection_assets and raw_source_root is not None:
                     # Keep pixel-space evidence and the source root so review edits can
                     # rebuild the annotated JPEG ZIP instead of leaving a stale first-run archive.
@@ -1021,6 +1400,62 @@ class InferenceJobRunner:
                 # a completed but unrecorded inference run.
                 persisted_count = store.persist_inference_result(job_id, completed_result, dispatch_owner=dispatch_owner) if dispatch_owner else store.persist_inference_result(job_id, completed_result)
                 completed_result["persisted_detection_count"] = persisted_count
+                # CP255-P1-U2 (AUD-25): Non-blocking incremental positive-only VLM corpus capture (Plug-and-Play guarded).
+                completed_result["vlm_corpus_collection"] = _collect_batch_vlm_corpus_stage(
+                    assets,
+                    app_home=app_home,
+                    project_id=project_id,
+                    job_id=job_id,
+                    module_type=getattr(request, "module_type", None),
+                    conn_reg=_conn_reg,
+                )
+                # VLM-02: Write 1-click-undoable review_events audit rows for Gate-D Auto-VLM reclassifications & FP rejections.
+                if hasattr(store, "record_auto_vlm_review_events"):
+                    try:
+                        vlm_events_n = store.record_auto_vlm_review_events(job_id, assets)
+                        if isinstance(completed_result.get("vlm_review_summary"), dict):
+                            completed_result["vlm_review_summary"]["review_events_recorded"] = int(vlm_events_n)
+                    except Exception:
+                        logging.getLogger(__name__).debug("Auto-VLM review_events audit write skipped", exc_info=True)
+                # VLM-03: Write standalone <site>_reviewed.geojson directly & register as a "geojson" export record.
+                georef_assets_for_gj = [a for a in assets if isinstance(a, dict) and a.get("coordinate_space") == "georeferenced"]
+                if georef_assets_for_gj:
+                    try:
+                        from .core.filesystem import atomic_write_json
+                        from .core.hashing import sha256_file
+                        from .export import build_inference_geojson
+
+                        gj_base_raw = Path(request.asset_path).stem if request.asset_path else f"site_{job_id[:8]}"
+                        gj_safe = re.sub(r"[^A-Za-z0-9._ -]+", "_", str(gj_base_raw)).strip(" ._-")[:100] or f"site_{job_id[:8]}"
+                        gj_dir = app_home / "projects" / project_id / "exports"
+                        gj_dir.mkdir(parents=True, exist_ok=True)
+                        gj_path = gj_dir / f"{gj_safe}_{job_id[:8]}_reviewed.geojson"
+                        gj_doc = build_inference_geojson(georef_assets_for_gj, include_excluded=False)
+                        atomic_write_json(gj_path, gj_doc, indent=2, ensure_ascii=False)
+                        gj_sha = sha256_file(gj_path)
+                        gj_exp_id = store.register_export(
+                            project_id,
+                            "geojson",
+                            gj_path,
+                            run_id=run_id,
+                            job_id=job_id,
+                            sha256=gj_sha,
+                            metadata={
+                                "file_name": f"{gj_safe}_reviewed.geojson",
+                                "feature_count": len(gj_doc.get("features") or []),
+                                "excluded_omitted": True,
+                                "auto_vlm_reviewed": bool((completed_result.get("vlm_review_summary") or {}).get("reviewed", 0) > 0),
+                            },
+                        )
+                        completed_result["reviewed_geojson_export"] = {
+                            "export_id": gj_exp_id,
+                            "file_name": f"{gj_safe}_reviewed.geojson",
+                            "path": str(gj_path),
+                            "sha256": gj_sha,
+                            "feature_count": len(gj_doc.get("features") or []),
+                        }
+                    except Exception:
+                        logging.getLogger(__name__).debug("Direct standalone reviewed GeoJSON export registration skipped", exc_info=True)
 
                 # Compact only after successful SQLite persistence. Map-space geometry
                 # remains queryable from indexed detection rows; raw-frame polygons move
@@ -1099,13 +1534,39 @@ class InferenceJobRunner:
                         phase = "export"
                         _job_update(job_id, status="running", phase=phase, message="Exporting reviewed detections.")
                         site_asset = completed_result["assets"][0]
-                        archive = export_batch_site(
-                            store, app_home, project_id, str(run_id), job_id, site_asset, tif_p.name,
-                            fast_batch_export=eff_fast_batch,
-                            issues_sha256=cmp_rep.get("issues_sha256"),
-                        )
-                        completed_result["image_detection_zip"] = archive
-                        active_count = archive["detection_count"]
+                        if eff_create_zip:
+                            archive = export_batch_site(
+                                store, app_home, project_id, str(run_id), job_id, site_asset, tif_p.name,
+                                fast_batch_export=eff_fast_batch,
+                                issues_sha256=cmp_rep.get("issues_sha256"),
+                            )
+                            completed_result["image_detection_zip"] = archive
+                            active_count = archive["detection_count"]
+                        else:
+                            live_active_rows = store.list_detections(str(run_id), limit=-1, include_retired=False, include_excluded=False)
+                            active_count = len(live_active_rows)
+                            safe_site = re.sub(r"[^A-Za-z0-9._ -]+", "_", tif_p.stem).strip(" ._-")[:80] or "site_detections"
+                            completed_result["image_detection_zip"] = {
+                                "on_demand": True,
+                                "file_name": f"{safe_site}.zip",
+                                "storage_name": None,
+                                "download_url": f"/api/v1/detect/{job_id}/export-image-zip",
+                                "detection_count": active_count,
+                                "archive_kind": "orthomosaic_detection_package",
+                            }
+                            if hasattr(store, "supersede_prior_batch_runs_for_asset"):
+                                try:
+                                    store.supersede_prior_batch_runs_for_asset(
+                                        project_id,
+                                        str(tif_p),
+                                        keep_run_id=str(run_id),
+                                        keep_job_id=str(job_id),
+                                        exports_dir=app_home / "projects" / project_id / "exports",
+                                        keep_export_path=None,
+                                        issues_sha256=cmp_rep.get("issues_sha256"),
+                                    )
+                                except Exception:
+                                    logging.getLogger(__name__).debug("Non-fatal supersede cleanup skip", exc_info=True)
                         site_asset["detection_count"] = active_count
                         missed_n = int(cmp_rep.get("imported_missed_count") or 0)
                         matched_n = int(cmp_rep.get("matched_geojson_imported_count") or cmp_rep.get("already_detected_skipped") or 0)
@@ -1165,7 +1626,8 @@ class InferenceJobRunner:
                     from . import email_delivery as _mail
                     if _mail.enabled(app_home):
                         queued_full_email = False
-                        if _mail.auto_enabled(app_home):
+                        _email_mod_on = True if _conn_reg is None else _conn_reg.is_enabled("email_delivery")
+                        if _email_mod_on and _mail.auto_enabled(app_home):
                             saved = store.get_job(job_id) or {}
                             if saved.get("status") == "completed":
                                 _mail.enqueue(
@@ -1177,7 +1639,7 @@ class InferenceJobRunner:
                                     run_id=str(saved.get("run_id") or run_id),
                                 )
                                 queued_full_email = True
-                        if not queued_full_email and _mail.configured(app_home):
+                        if _email_mod_on and not queued_full_email and _mail.configured(app_home):
                             st_doc = store.get_job_status(job_id) if hasattr(store, "get_job_status") else (store.get_job(job_id) or {})
                             if (st_doc or {}).get("status") == "completed":
                                 _mail.enqueue_run_stopped(
@@ -1190,6 +1652,20 @@ class InferenceJobRunner:
                                 )
                 except Exception:
                     logging.exception("Could not queue email for completed inference job %s", job_id)
+                if _conn_reg is not None:
+                    try:
+                        _conn_reg.dispatch_event(
+                            "detection.completed",
+                            {
+                                "job_id": str(job_id),
+                                "run_id": str(run_id),
+                                "project_id": str(project_id),
+                                "detection_count": int(total_detections),
+                                "asset_count": len(assets),
+                            },
+                        )
+                    except Exception:
+                        logging.getLogger(__name__).debug("Connector detection.completed dispatch skipped", exc_info=True)
             except InferenceCancelled as exc:
                 cancel_file = app_home / "cache" / "inference_workers" / f"{job_id}.cancel"
                 cancel_file.unlink(missing_ok=True)

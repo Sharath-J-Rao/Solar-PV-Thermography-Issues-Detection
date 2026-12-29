@@ -46,6 +46,7 @@ class JobLifecycleService:
         return value
 
     def get_job(self, job_id: str) -> dict[str, Any]:
+        """Execute get job on ``JobLifecycleService``."""
         safe_id = self._validate_job_id(job_id)
         item = self.store.get_job(safe_id)
         if item is None:
@@ -90,6 +91,7 @@ class JobLifecycleService:
         return {"job_id": job_id, "status": state, "message": message}
 
     def pause(self, job_id: str) -> dict[str, Any]:
+        """Execute pause on ``JobLifecycleService``."""
         safe_id = self._validate_job_id(job_id)
         item = self.store.get_job_status(safe_id)
         if item is None:
@@ -104,7 +106,15 @@ class JobLifecycleService:
                 flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
                          | getattr(os, "O_NOFOLLOW", 0))
                 descriptor = os.open(str(pause_path), flags, 0o600)
-                with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+                try:
+                    stream = os.fdopen(descriptor, "w", encoding="utf-8")
+                except Exception:
+                    try:
+                        os.close(descriptor)
+                    except OSError:
+                        logging.getLogger(__name__).debug("Failed closing pause marker fd %s", descriptor, exc_info=True)
+                    raise
+                with stream:
                     stream.write(datetime.now(timezone.utc).isoformat(timespec="seconds"))
                     stream.flush()
                     os.fsync(stream.fileno())
@@ -118,6 +128,7 @@ class JobLifecycleService:
         )
 
     def resume(self, job_id: str) -> dict[str, Any]:
+        """Execute resume on ``JobLifecycleService``."""
         safe_id = self._validate_job_id(job_id)
         item = self.store.get_job_status(safe_id)
         if item is None:
@@ -143,6 +154,7 @@ class JobLifecycleService:
         )
 
     def cancel(self, job_id: str) -> dict[str, Any]:
+        """Execute cancel on ``JobLifecycleService``."""
         safe_id = self._validate_job_id(job_id)
         item = self.store.get_job_status(safe_id)
         if item is None:

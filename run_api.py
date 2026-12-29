@@ -369,9 +369,12 @@ def main() -> None:
             threading.Thread(target=_open_browser_after_health, args=(port,),
                              name="hosted-local-ui-opener", daemon=True).start()
         try:
+            limit_concurrency = max(16, min(4096, int(os.environ.get("SOLARPV_UVICORN_LIMIT_CONCURRENCY", "256") or 256)))
+            timeout_keep_alive = max(2, min(120, int(os.environ.get("SOLARPV_UVICORN_TIMEOUT_KEEP_ALIVE", "75") or 75)))
             server = uvicorn.Server(uvicorn.Config(
                 app, host="0.0.0.0", port=port, log_level="info", access_log=False,
                 proxy_headers=True, forwarded_allow_ips=_trusted_proxy_ips(),
+                limit_concurrency=limit_concurrency, timeout_keep_alive=timeout_keep_alive,
             ))
             server.run(sockets=[server_socket])
         finally:
@@ -419,8 +422,11 @@ def main() -> None:
                      name="web-ui-opener", daemon=True).start()
     v6_companions = _try_bind_ipv6_loopback_companion(port)
     try:
+        limit_concurrency = max(16, min(4096, int(os.environ.get("SOLARPV_UVICORN_LIMIT_CONCURRENCY", "128") or 128)))
+        timeout_keep_alive = max(2, min(120, int(os.environ.get("SOLARPV_UVICORN_TIMEOUT_KEEP_ALIVE", "75") or 75)))
         server = uvicorn.Server(uvicorn.Config(
             app, host=HOST, port=port, log_level="info", access_log=False, proxy_headers=False, forwarded_allow_ips="",
+            limit_concurrency=limit_concurrency, timeout_keep_alive=timeout_keep_alive,
         ))
         server.run(sockets=[server_socket, *v6_companions])
     finally:

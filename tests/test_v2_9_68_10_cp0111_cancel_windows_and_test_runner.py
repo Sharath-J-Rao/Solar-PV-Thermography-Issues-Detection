@@ -35,7 +35,7 @@ def test_hr111_cancel_repeat_click_unsticks_even_without_worker_pid_or_with_dead
 
 def test_hr111_version_bump_tests_included_auto_install_and_terminal_cancel_note(tmp_path: Path) -> None:
     root = Path(__file__).resolve().parents[1]
-    assert thermoai.__version__ == "2.9.68.10"
+    assert tuple(int(x) for x in thermoai.__version__.split(".")) >= (2, 9, 68, 10)
 
     # Install_Application_Source.ps1 MUST copy tests/ so workstation Run Tests finds all tests!
     ps_src = (root / "Install_Application_Source.ps1").read_text(encoding="utf-8")

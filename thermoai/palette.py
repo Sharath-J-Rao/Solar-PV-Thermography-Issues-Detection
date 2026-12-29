@@ -10,11 +10,13 @@ import numpy as np
 
 
 class PaletteError(ValueError):
+    """Domain exception raised for palette error failures."""
     pass
 
 
 @dataclass(frozen=True)
 class PaletteDecodeResult:
+    """Encapsulates palette decode result state and operations."""
     temperature_c: np.ndarray
     valid_mask: np.ndarray
     max_rgb_distance: float

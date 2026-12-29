@@ -8,6 +8,7 @@ from shapely import Polygon, STRtree
 
 
 def detection_counts(tp: int, fp: int, fn: int) -> dict:
+    """Execute detection counts."""
     return {
         "tp": tp, "fp": fp, "fn": fn,
         "precision": tp / (tp + fp) if tp + fp else None,

@@ -62,6 +62,24 @@ def _angle_delta(a: float, b: float) -> float:
     return min(delta, math.pi - delta)
 
 
+def circular_mean_axis_rad(angles_rad: list[float] | tuple[float, ...], weights: list[float] | tuple[float, ...] | None = None) -> float:
+    """CALC-02: Average undirected OBB axis angles in doubled-angle vector space so +89 deg and -89 deg wrap to 90 deg, not 0 deg."""
+    if not angles_rad:
+        return 0.0
+    sin_sum = 0.0
+    cos_sum = 0.0
+    for idx, ang in enumerate(angles_rad):
+        w = float(weights[idx]) if (weights is not None and idx < len(weights)) else 1.0
+        if not math.isfinite(w) or w <= 0.0 or not math.isfinite(float(ang)):
+            continue
+        two_theta = 2.0 * float(ang)
+        sin_sum += w * math.sin(two_theta)
+        cos_sum += w * math.cos(two_theta)
+    if abs(sin_sum) <= 1e-12 and abs(cos_sum) <= 1e-12:
+        return float(angles_rad[0]) % math.pi
+    return (0.5 * math.atan2(sin_sum, cos_sum)) % math.pi
+
+
 def _can_stitch(first: OBBDetection, second: OBBDetection,
                 first_poly: Polygon, second_poly: Polygon,
                 class_name: str, rule: StitchRule) -> bool:
@@ -160,16 +178,27 @@ def stitch_tile_spanning_detections(
         valid_members = [m_idx for m_idx in combined if polygons[m_idx] is not None]
         if len(valid_members) != len(combined):
             return
-        # Anchor the component's dominant axis to the largest-area trunk fragment, never a tiny seam end-cap.
+        # Anchor component consensus axis via area-weighted doubled-angle vector averaging (CALC-02) around largest trunk.
         reference_index = max(valid_members, key=lambda m_idx: (float(polygons[m_idx].area), -m_idx))
         reference_poly = polygons[reference_index]
-        assert reference_poly is not None
-        reference_angle, reference_short = _rect_axes(reference_poly)
+        if reference_poly is None:
+            return
+        _, reference_short = _rect_axes(reference_poly)
+        member_angles_w = [
+            (_rect_axes(polygons[m_idx])[0], float(polygons[m_idx].area))
+            for m_idx in valid_members
+            if polygons[m_idx] is not None and float(polygons[m_idx].area) > 0.0
+        ]
+        reference_angle = circular_mean_axis_rad(
+            [a for a, _ in member_angles_w],
+            [w for _, w in member_angles_w],
+        )
         if reference_short <= 0:
             return
         for member_index in combined:
             member_poly = polygons[member_index]
-            assert member_poly is not None
+            if member_poly is None:
+                return
             member_angle, member_short = _rect_axes(member_poly)
             if member_short <= 0:
                 return

@@ -65,15 +65,8 @@ def _atomic_write_json(target: Path, payload: dict[str, Any], *, prefix: str) ->
         if is_link_or_reparse_point(temporary):
             raise OSError("Metrics temp file became a link or reparse point.")
         # HR-87-OVERNIGHT-STABILITY: Retry transient Windows WinError 5/32 locks when UI polls live metrics.
-        import time as _time
-        for _attempt in range(6):
-            try:
-                os.replace(temporary, target)
-                break
-            except PermissionError:
-                if _attempt >= 5:
-                    raise
-                _time.sleep(0.05 * (_attempt + 1))
+        from .core.filesystem import atomic_replace_with_retry
+        atomic_replace_with_retry(temporary, target, max_retries=6, retry_delay_seconds=0.05)
     finally:
         if descriptor >= 0:
             os.close(descriptor)
@@ -265,6 +258,7 @@ def extract_classwise_metrics(source: Any, *, epoch: int | None = None) -> dict[
             try:
                 vals = class_result_fn(pos)
             except Exception:
+                logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/training_live_metrics.py:268", exc_info=True)
                 continue
             if not isinstance(vals, (tuple, list)) or len(vals) < 4:
                 continue
@@ -437,4 +431,10 @@ def write_classwise_metrics(
         payload["stage"] = dict(stage_info)
     folder = Path(raw_dir).expanduser().absolute()
     _atomic_write_json(folder / "classwise_metrics.json", payload, prefix=".classwise_metrics-")
+    if isinstance(payload.get("classes"), list) and payload["classes"]:
+        try:
+            from .recall_recovery import write_class_conf_thresholds
+            write_class_conf_thresholds(folder, payload["classes"])
+        except Exception:
+            logging.getLogger(__name__).debug("Per-class threshold calibration export skipped", exc_info=True)
     return payload

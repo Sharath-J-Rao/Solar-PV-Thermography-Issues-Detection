@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse
 
 from ..filesystem import PathBoundaryError, resolve_within_root
@@ -378,20 +378,36 @@ def build_router(*, store: SQLiteStore, app_home: Path, state: Any) -> APIRouter
             raise HTTPException(status_code=404, detail="Inference job not found.")
         if job.get("status") != "completed":
             raise HTTPException(status_code=409, detail="Image-detection ZIP is available after inference has completed.")
-        descriptor = ((job.get("result") or {}).get("image_detection_zip") or {})
+        result_doc = job.get("result") if isinstance(job.get("result"), dict) else {}
+        descriptor = (result_doc.get("image_detection_zip") or {})
         storage_name = str(descriptor.get("storage_name") or "")
-        # HR-64-FAST-BATCH-EXPORT: Automatically upgrade lightweight batch ZIPs with full crops, 512x512 strips, & overview on first download!
-        needs_full_upgrade = bool(descriptor.get("lightweight_batch_export"))
-        if (needs_full_upgrade or not storage_name or Path(storage_name).name != storage_name) and isinstance((job.get("result") or {}).get("assets"), list) and (job.get("result") or {}).get("assets"):
+        exports_root = app_home / "projects" / str(job["project_id"]) / "exports"
+        existing_on_disk = False
+        if storage_name and Path(storage_name).name == storage_name:
+            try:
+                cand_p = resolve_within_root(exports_root, storage_name, label="Image-detection ZIP", must_exist=True)
+                existing_on_disk = cand_p.is_file() and cand_p.suffix.lower() == ".zip"
+            except (PathBoundaryError, OSError):
+                existing_on_disk = False
+        has_buildable_evidence = bool(
+            (isinstance(result_doc.get("assets"), list) and result_doc.get("assets"))
+            or (isinstance(result_doc.get("image_detection_assets"), list) and result_doc.get("image_detection_assets"))
+            or result_doc.get("image_detection_evidence_ref")
+        )
+        needs_ondemand_build = bool(
+            descriptor.get("on_demand")
+            or descriptor.get("lightweight_batch_export")
+            or not existing_on_disk
+        )
+        if needs_ondemand_build and has_buildable_evidence:
             try:
                 built_desc = _build_reviewed_image_detection_zip(job_id, f"ondemand-{uuid.uuid4().hex[:8]}")
                 descriptor = built_desc
                 storage_name = str(built_desc.get("storage_name") or "")
             except Exception:
-                logging.getLogger(__name__).debug("Non-fatal fallback path at line 375", exc_info=True)
+                logging.getLogger(__name__).debug("On-demand ZIP generation fallback at export-image-zip", exc_info=True)
         if not storage_name or Path(storage_name).name != storage_name:
             raise HTTPException(status_code=404, detail="This inference job has no image-detection ZIP export.")
-        exports_root = app_home / "projects" / str(job["project_id"]) / "exports"
         try:
             export_path = resolve_within_root(
                 exports_root, storage_name, label="Image-detection ZIP", must_exist=True
@@ -737,11 +753,8 @@ def build_router(*, store: SQLiteStore, app_home: Path, state: Any) -> APIRouter
                 export_assets, class_map=cmap, metadata=module_dimension_metadata
             )
             export_path = export_dir / f"{export_stem}.geojson"
-            temp_path = export_path.with_suffix(export_path.suffix + ".tmp")
-            export_bytes = (json.dumps(payload, ensure_ascii=False, allow_nan=False, indent=2) + "\n").encode("utf-8")
-            temp_path.write_bytes(export_bytes)
-            os.replace(temp_path, export_path)
-            export_sha256 = hashlib.sha256(export_bytes).hexdigest()
+            from ..export import write_geojson_streaming
+            _export_nbytes, export_sha256 = write_geojson_streaming(payload, export_path, mode=0o644)
             store.register_export(
                 job["project_id"],
                 "geojson",
@@ -1164,22 +1177,31 @@ def build_router(*, store: SQLiteStore, app_home: Path, state: Any) -> APIRouter
             background=BackgroundTask(lambda: Path(zip_path).unlink(missing_ok=True)),
         )
 
-    def _resolve_verified_rag_project_id(raw_project_id: Any) -> str:
+    def _resolve_verified_rag_project_id(raw_project_id: Any, http_request: Request | None = None) -> str:
+        from ..auth import tenant_allows_project
+        principal = getattr(getattr(http_request, "state", None), "principal", None) if http_request is not None else None
+        p_tenant = str(getattr(principal, "tenant_id", "default") or "default").strip() or "default"
         supplied = str(raw_project_id).strip() if raw_project_id is not None else ""
         if not supplied:
+            if principal is not None and p_tenant != "default":
+                raise HTTPException(status_code=403, detail="Explicit tenant-owned project_id is required in hosted multi-tenant mode.")
             return str((store.ensure_default_project() or {}).get("id") or "default")
         if supplied == "default":
+            if principal is not None and p_tenant != "default":
+                raise HTTPException(status_code=403, detail="Access denied: default project belongs to a different tenant.")
             return "default"
         proj = store.get_project(supplied)
         if not proj:
             raise HTTPException(status_code=404, detail="Unknown project_id for VLM RAG rules.")
+        if not tenant_allows_project(principal, proj):
+            raise HTTPException(status_code=403, detail="Access denied: RAG project belongs to a different tenant.")
         return str(proj["id"])
 
     @router.get("/api/v1/vlm/rag/rules")
-    def list_vlm_rag_rules(project_id: str | None = None) -> dict[str, Any]:
+    def list_vlm_rag_rules(http_request: Request, project_id: str | None = None) -> dict[str, Any]:
         """List built-in IEC TS 62446-3 rules + custom project Site SOP rules used for VLM RAG triage."""
         from ..hybrid_pipeline import HybridRAGStore
-        pid = _resolve_verified_rag_project_id(project_id)
+        pid = _resolve_verified_rag_project_id(project_id, http_request)
         try:
             rules = HybridRAGStore(app_home).list_rules(pid, strict=True)
         except ValueError as exc:
@@ -1187,10 +1209,10 @@ def build_router(*, store: SQLiteStore, app_home: Path, state: Any) -> APIRouter
         return {"project_id": pid, "count": len(rules), "rules": rules}
 
     @router.post("/api/v1/vlm/rag/rules")
-    def add_vlm_rag_rule(payload: dict[str, Any]) -> dict[str, Any]:
+    def add_vlm_rag_rule(payload: dict[str, Any], http_request: Request) -> dict[str, Any]:
         """Create or update a project-specific Site SOP / IEC RAG rule for VLM triage."""
         from ..hybrid_pipeline import HybridRAGStore
-        pid = _resolve_verified_rag_project_id(payload.get("project_id"))
+        pid = _resolve_verified_rag_project_id(payload.get("project_id"), http_request)
         try:
             saved = HybridRAGStore(app_home).upsert_rule(
                 pid,
@@ -1206,10 +1228,10 @@ def build_router(*, store: SQLiteStore, app_home: Path, state: Any) -> APIRouter
             raise HTTPException(status_code=code, detail=str(exc)) from exc
 
     @router.delete("/api/v1/vlm/rag/rules/{rule_id}")
-    def remove_vlm_rag_rule(rule_id: str, project_id: str | None = None) -> dict[str, Any]:
+    def remove_vlm_rag_rule(rule_id: str, http_request: Request, project_id: str | None = None) -> dict[str, Any]:
         """Delete a custom Site SOP RAG rule."""
         from ..hybrid_pipeline import HybridRAGStore
-        pid = _resolve_verified_rag_project_id(project_id)
+        pid = _resolve_verified_rag_project_id(project_id, http_request)
         try:
             deleted = HybridRAGStore(app_home).delete_rule(pid, rule_id)
         except ValueError as exc:

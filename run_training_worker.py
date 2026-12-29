@@ -24,7 +24,6 @@ def _write_training_worker_heartbeat(app_home: Path, *, state: str, active_job_i
     hb_dir = app_home / "cache" / "training_workers"
     hb_dir.mkdir(parents=True, exist_ok=True)
     hb_file = hb_dir / "training_worker_heartbeat.json"
-    tmp_hb = hb_dir / f".training_worker_heartbeat.{os.getpid()}.tmp"
     payload = {
         "pid": os.getpid(),
         "mode": "poll_queue",
@@ -34,17 +33,10 @@ def _write_training_worker_heartbeat(app_home: Path, *, state: str, active_job_i
         "updated_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
     try:
-        tmp_hb.write_text(json.dumps(payload), encoding="utf-8")
-        for _hb_try in range(4):
-            try:
-                os.replace(tmp_hb, hb_file)
-                break
-            except PermissionError:
-                if _hb_try >= 3:
-                    raise
-                time.sleep(0.04 * (_hb_try + 1))
+        from thermoai.core.filesystem import atomic_write_json
+        atomic_write_json(hb_file, payload, indent=None)
     except OSError:
-        tmp_hb.unlink(missing_ok=True)
+        logging.getLogger(__name__).debug("Training worker heartbeat write failed", exc_info=True)
 
 
 def _check_training_worker_health(database_path: str) -> dict[str, Any]:

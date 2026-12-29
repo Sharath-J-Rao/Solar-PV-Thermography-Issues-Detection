@@ -20,6 +20,7 @@ class AIProviderError(RuntimeError):
 
 @dataclass(frozen=True)
 class Provider:
+    """Encapsulates provider state and operations."""
     name: str
     api_key: str
     model: str
@@ -43,9 +44,65 @@ _BLOCKED_METADATA_HOSTS: frozenset[str] = frozenset({
     "instance-data",
 })
 
+_BLOCKED_REBINDING_SUFFIXES: tuple[str, ...] = (
+    ".internal",
+    ".local",
+    ".localhost",
+    ".nip.io",
+    ".xip.io",
+    ".sslip.io",
+    ".localtest.me",
+)
 
-def _validated_provider_base_url(value: str) -> str | None:
-    """Validate configured provider origins before attaching API credentials (blocks SSRF metadata targets)."""
+
+def _is_restricted_non_loopback_ip(ip_obj: Any, *, allow_loopback: bool) -> bool:
+    if ip_obj.is_loopback:
+        return not allow_loopback
+    if ip_obj.is_link_local or ip_obj.is_unspecified or ip_obj.is_multicast or ip_obj.is_reserved:
+        return True
+    if not allow_loopback and ip_obj.is_private:
+        return True
+    return False
+
+
+def _validate_resolved_provider_host(host: str, *, allow_loopback: bool = False) -> None:
+    """AUD-05: Resolve domain hostnames via socket.getaddrinfo() and block private/link-local/metadata IPs."""
+    import ipaddress
+    import socket
+
+    clean = str(host or "").strip().casefold()
+    if not clean or clean in _BLOCKED_METADATA_HOSTS or any(clean.endswith(sfx) for sfx in _BLOCKED_REBINDING_SUFFIXES):
+        raise AIProviderError(f"Blocked restricted AI provider host: {clean}")
+    if allow_loopback and clean in {"localhost", "127.0.0.1", "::1"}:
+        return
+    try:
+        ip_lit = ipaddress.ip_address(clean)
+        if _is_restricted_non_loopback_ip(ip_lit, allow_loopback=allow_loopback):
+            raise AIProviderError(f"Blocked restricted AI provider IP: {clean}")
+        return
+    except ValueError:
+        logging.getLogger(__name__).debug("Resolving DNS for AI provider domain host %s", clean)
+
+    try:
+        addr_infos = socket.getaddrinfo(clean, None, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise AIProviderError(f"Could not resolve AI provider host: {clean}") from exc
+    for info in addr_infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        raw_ip = str(sockaddr[0]).split("%", 1)[0]
+        try:
+            resolved_ip = ipaddress.ip_address(raw_ip)
+        except ValueError:
+            logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/ai_provider.py:95", exc_info=True)
+            continue
+        if _is_restricted_non_loopback_ip(resolved_ip, allow_loopback=allow_loopback):
+            raise AIProviderError(f"AI provider host {clean} resolved to a restricted network address.")
+
+
+def _validated_provider_base_url(value: str, *, resolve_dns: bool = True) -> str | None:
+    """Validate configured provider origins before attaching API credentials (blocks SSRF metadata & DNS-rebinding)."""
     import ipaddress
     raw = str(value or "").strip()
     if "\\" in raw or any(ord(char) < 33 for char in raw):
@@ -56,21 +113,28 @@ def _validated_provider_base_url(value: str) -> str | None:
     except ValueError:
         return None
     host = (parsed.hostname or "").casefold()
-    if not host or host in _BLOCKED_METADATA_HOSTS or host.endswith(".internal"):
+    if not host or host in _BLOCKED_METADATA_HOSTS or any(host.endswith(sfx) for sfx in _BLOCKED_REBINDING_SUFFIXES):
         return None
     loopback = host in {"localhost", "127.0.0.1", "::1"}
+    is_ip_literal = False
     try:
         ip_obj = ipaddress.ip_address(host)
-        if ip_obj.is_link_local or ip_obj.is_unspecified or ip_obj.is_multicast:
-            return None
+        is_ip_literal = True
         if ip_obj.is_loopback:
             loopback = True
+        elif ip_obj.is_link_local or ip_obj.is_unspecified or ip_obj.is_multicast or ip_obj.is_reserved:
+            return None
     except ValueError:
         logging.getLogger(__name__).debug("Provider host %s is a domain name, not an IP literal", host)
     if (parsed.scheme not in {"https", "http"} or parsed.username or parsed.password
             or parsed.query or parsed.fragment or (port is not None and not 1 <= port <= 65535)
             or (parsed.scheme == "http" and not loopback)):
         return None
+    if resolve_dns and not is_ip_literal and not loopback:
+        try:
+            _validate_resolved_provider_host(host, allow_loopback=False)
+        except AIProviderError:
+            return None
     path = parsed.path.rstrip("/")
     if any(part in {".", ".."} for part in path.split("/")) or "\\" in path:
         return None
@@ -85,6 +149,10 @@ class _RejectProviderRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 def _open_provider_request(request: urllib.request.Request, *, timeout: float):
+    parsed = urlsplit(request.full_url)
+    host = (parsed.hostname or "").casefold()
+    allow_lb = host in {"localhost", "127.0.0.1", "::1"}
+    _validate_resolved_provider_host(host, allow_loopback=allow_lb)
     opener = urllib.request.build_opener(_RejectProviderRedirectHandler())
     return opener.open(request, timeout=timeout)
 
@@ -157,28 +225,128 @@ def _set_provider_cooldown(name: str, seconds: float) -> None:
         _COOLDOWN_UNTIL[name] = max(_COOLDOWN_UNTIL.get(name, 0.0), time.monotonic() + max(60.0, seconds))
 
 
+def _is_loopback_url_string(url_text: str) -> bool:
+    """Return True if url_text points to localhost / 127.0.0.1 / ::1."""
+    if not url_text:
+        return False
+    import ipaddress
+    s_host = (urlsplit(url_text).hostname or "").casefold()
+    if s_host in {"localhost", "127.0.0.1", "::1"}:
+        return True
+    if s_host:
+        try:
+            return ipaddress.ip_address(s_host).is_loopback
+        except ValueError:
+            return False
+    return False
+
+
+def _resolve_vlm_cloud_key(cloud_provider: str, settings_key: str, vlm_sec: dict[str, Any]) -> str:
+    """Resolve dedicated VLM cloud key or optional encrypted Copilot fallback key."""
+    key = os.environ.get("SOLARPV_VLM_API_KEY", "").strip() or settings_key
+    if not key:
+        allow_fallback_key = (
+            os.environ.get("SOLARPV_VLM_ALLOW_COPILOT_FALLBACK", "").strip() == "1"
+            or bool(vlm_sec.get("FallbackToCopilotKey", False))
+        )
+        if allow_fallback_key and cloud_provider in {"gemini", "openai", "anthropic"}:
+            _cp_prov, _cp_mod, cp_key = _settings_fallback("AI_COPILOT")
+            if cp_key and (not _cp_prov or _cp_prov == cloud_provider):
+                key = cp_key
+    return key
+
+
 def _vlm_providers() -> list[Provider]:
-    """Return dedicated VLM provider when configured via SOLARPV_VLM_* or Settings VLM (supports keyless local endpoints)."""
+    """Return dedicated VLM provider(s) supporting local, cloud, and hybrid (Local Primary -> Cloud Fallback) modes."""
     settings_provider, settings_model, settings_key, settings_url = _settings_fallback_with_url("VLM")
+    vlm_sec: dict[str, Any] = {}
+    if _SETTINGS_STORE is not None:
+        try:
+            raw_sec = _SETTINGS_STORE.get().get("VLM")
+            if isinstance(raw_sec, dict):
+                vlm_sec = raw_sec
+        except Exception:
+            vlm_sec = {}
+    backend_mode = (
+        os.environ.get("SOLARPV_VLM_BACKEND_MODE", "").strip().casefold()
+        or str(vlm_sec.get("BackendMode", "auto") or "auto").strip().casefold()
+    )
+    if backend_mode not in {"auto", "local", "cloud", "hybrid"}:
+        backend_mode = "auto"
+
     env_primary = os.environ.get("SOLARPV_VLM_PROVIDER", "").strip().casefold()
     primary = env_primary or settings_provider or "openai"
+    switched_local_to_cloud = False
+    if backend_mode == "local" and not env_primary:
+        primary = "local"
+    elif backend_mode == "cloud" and not env_primary and primary == "local":
+        primary = str(vlm_sec.get("CloudFallbackProvider", "gemini") or "gemini").strip().casefold()
+        switched_local_to_cloud = True
     if primary not in _DEFAULTS:
         primary = "openai"
-    model = os.environ.get("SOLARPV_VLM_MODEL", "").strip() or settings_model
+
+    env_model = os.environ.get("SOLARPV_VLM_MODEL", "").strip()
+    cloud_fb_model = (
+        os.environ.get("SOLARPV_VLM_CLOUD_FALLBACK_MODEL", "").strip()
+        or str(vlm_sec.get("CloudFallbackModel", "") or "").strip()
+    )
+    # F-04 & SIM-06: Enforce strict provider/model contract across auto/local/cloud/hybrid modes.
+    low_sm = settings_model.casefold()
+    looks_like_local_tag = (":" in settings_model) or low_sm.startswith(("qwen", "llava", "llama", "ollama/"))
+    looks_like_cloud_tag = low_sm.startswith(("gemini-", "gpt-", "claude-", "o1-", "o3-", "o4-"))
+    if env_model:
+        model = env_model
+    elif backend_mode == "cloud" and (switched_local_to_cloud or (primary in {"gemini", "openai", "anthropic"} and looks_like_local_tag)):
+        model = cloud_fb_model
+    elif backend_mode == "local" and looks_like_cloud_tag:
+        # Do not send a saved cloud-only model tag (e.g. gemini-2.5-flash) to local Ollama when forced to local mode.
+        return []
+    else:
+        model = settings_model or (cloud_fb_model if backend_mode == "cloud" else "")
     if not model:
         return []
-    raw_url = os.environ.get("SOLARPV_VLM_BASE_URL", "").strip() or settings_url or _DEFAULTS[primary]
+
+    env_url = os.environ.get("SOLARPV_VLM_BASE_URL", "").strip()
+    effective_settings_url = settings_url
+    if not env_url and effective_settings_url and primary in {"gemini", "openai", "anthropic"}:
+        # VLM-01: Never let a sticky local Ollama loopback URL hijack cloud VLM providers (WinError 10061).
+        if _is_loopback_url_string(effective_settings_url):
+            effective_settings_url = ""
+    elif not env_url and effective_settings_url and primary == "local":
+        # SIM-06: Never let a sticky cloud vendor URL hijack local Ollama/vLLM in local mode.
+        s_host_loc = (urlsplit(effective_settings_url).hostname or "").casefold()
+        if s_host_loc in {"api.openai.com", "generativelanguage.googleapis.com", "api.anthropic.com"}:
+            effective_settings_url = ""
+    raw_url = env_url or effective_settings_url or _DEFAULTS[primary]
     base_url = _validated_provider_base_url(raw_url)
     if not base_url:
         return []
-    key = os.environ.get("SOLARPV_VLM_API_KEY", "").strip() or settings_key
+
+    providers_out: list[Provider] = []
+    key = _resolve_vlm_cloud_key(primary, settings_key, vlm_sec)
     if not key:
         host = (urlsplit(base_url).hostname or "").casefold()
         if primary == "local" or host in {"localhost", "127.0.0.1", "::1"}:
             key = "local-no-key-required"
-        else:
-            return []
-    return [Provider(primary, key, model, base_url)]
+    if key:
+        providers_out.append(Provider(primary, key, model, base_url))
+
+    # HR-199-SET-02: In hybrid mode (Local Primary -> Cloud Fallback), append the configured cloud fallback provider.
+    if backend_mode == "hybrid":
+        fb_prov = (
+            os.environ.get("SOLARPV_VLM_CLOUD_FALLBACK_PROVIDER", "").strip().casefold()
+            or str(vlm_sec.get("CloudFallbackProvider", "gemini") or "gemini").strip().casefold()
+        )
+        fb_model = (
+            os.environ.get("SOLARPV_VLM_CLOUD_FALLBACK_MODEL", "").strip()
+            or str(vlm_sec.get("CloudFallbackModel", "gemini-2.5-flash") or "gemini-2.5-flash").strip()
+        )
+        if fb_prov in {"gemini", "openai", "anthropic"} and fb_model:
+            fb_key = _resolve_vlm_cloud_key(fb_prov, settings_key, vlm_sec)
+            fb_url = _validated_provider_base_url(_DEFAULTS[fb_prov])
+            if fb_key and fb_url and not any(p.name == fb_prov and p.model == fb_model for p in providers_out):
+                providers_out.append(Provider(fb_prov, fb_key, fb_model, fb_url))
+    return providers_out
 
 
 def configured_vlm_only_providers() -> list[Provider]:
@@ -196,7 +364,7 @@ def configured_providers(*, target: str = "copilot") -> list[Provider]:
     norm_target = str(target or "copilot").strip().casefold()
     if norm_target in {"vlm", "vlm_strict"}:
         return configured_vlm_only_providers()
-    settings_provider, settings_model, settings_key = _settings_fallback("AI_COPILOT")
+    settings_provider, settings_model, settings_key, settings_url = _settings_fallback_with_url("AI_COPILOT")
     env_primary = os.environ.get("SOLARPV_AI_PROVIDER", "").strip().casefold()
     primary = env_primary or settings_provider or "openai"
     if primary not in _DEFAULTS:
@@ -217,7 +385,11 @@ def configured_providers(*, target: str = "copilot") -> list[Provider]:
             model = model or os.environ.get("SOLARPV_AI_MODEL", "").strip() or settings_model
         base_url = os.environ.get(prefix + "_BASE_URL", "").strip()
         if name == primary:
-            base_url = base_url or os.environ.get("SOLARPV_AI_BASE_URL", "").strip()
+            env_ai_url = os.environ.get("SOLARPV_AI_BASE_URL", "").strip()
+            eff_set_url = settings_url
+            if not env_ai_url and eff_set_url and name in {"gemini", "openai", "anthropic"} and _is_loopback_url_string(eff_set_url):
+                eff_set_url = ""
+            base_url = base_url or env_ai_url or eff_set_url
         base_url = _validated_provider_base_url(base_url or _DEFAULTS[name])
         if not base_url:
             continue
@@ -234,6 +406,7 @@ def configured_providers(*, target: str = "copilot") -> list[Provider]:
 
 
 def provider_names(*, target: str = "copilot") -> list[str]:
+    """Execute provider names."""
     return [provider.name for provider in configured_providers(target=target)]
 
 

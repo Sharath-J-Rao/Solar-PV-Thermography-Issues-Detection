@@ -74,11 +74,13 @@ def _canonical_json(value: Any) -> bytes:
 
 
 def stable_hash(value: Any) -> str:
+    """Execute stable hash."""
     return sha256(_canonical_json(value)).hexdigest()
 
 
 @dataclass(frozen=True)
 class ClassMap:
+    """Encapsulates class map state and operations."""
     schema_version: str
     profile: str
     class_by_id: dict[int, dict[str, Any]]
@@ -87,24 +89,55 @@ class ClassMap:
     hash: str
 
     def model_class(self, index: int) -> dict[str, Any]:
+        """Execute model class on ``ClassMap``."""
         try:
             return self.model_by_index[int(index)]
         except (KeyError, TypeError, ValueError) as exc:
             raise ConfigError(f"Unknown model class index: {index}") from exc
 
     def class_by_stable_id(self, class_id: int) -> dict[str, Any]:
+        """Execute class by stable id on ``ClassMap``."""
         try:
             return self.class_by_id[int(class_id)]
         except (KeyError, TypeError, ValueError) as exc:
             raise ConfigError(f"Unknown Solar PV pattern class ID: {class_id}") from exc
 
 
-def _load_class_map_uncached(path: Path, *, canonical: bool = True) -> ClassMap:
-    """Parse and validate the canonical taxonomy from disk."""
-    try:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ConfigError(f"Cannot read canonical class taxonomy {path}: {exc}") from exc
+_V1_INDEX_33_ENTRY: dict[str, Any] = {
+    "class_id": 318,
+    "model_index": 33,
+    "name": "clip_boundary",
+    "display_name": "Clip Boundary",
+    "group": "issues",
+    "color": "#c1c9a1",
+    "default": False,
+}
+_V1_CLASS_ID_POLICY = (
+    "Stable QC-config class IDs; model indices follow ascending class_id. "
+    "Names and indices must match exactly across annotation, dataset YAML, training, checkpoint and inference."
+)
+
+
+def derive_v1_taxonomy_doc(v2_data: dict[str, Any]) -> dict[str, Any]:
+    """Derive the canonical legacy v1 taxonomy document in-code from a v2 taxonomy document (index-33 override)."""
+    derived = json.loads(json.dumps(v2_data))
+    derived["schema_version"] = "3.0.0"
+    derived["profile"] = "solar_pv_qc_full_taxonomy_v1"
+    derived["class_id_policy"] = _V1_CLASS_ID_POLICY
+    classes = list(derived.get("classes") or [])
+    if len(classes) > 33:
+        classes[33] = dict(_V1_INDEX_33_ENTRY)
+    derived["classes"] = classes
+    return derived
+
+
+def _parse_class_map_data(
+    data: dict[str, Any],
+    *,
+    path: Path | None = None,
+    canonical: bool = True,
+) -> ClassMap:
+    """Validate and construct a ClassMap from an already-parsed taxonomy dict."""
     try:
         classes = data["classes"]
         expected = int(data["num_detector_classes"])
@@ -146,7 +179,14 @@ def _load_class_map_uncached(path: Path, *, canonical: bool = True) -> ClassMap:
     ordered_ids = [int(by_index[index]["class_id"]) for index in range(expected)]
     if canonical:
         if profile == "solar_pv_qc_full_taxonomy_v2":
-            legacy = _load_class_map_uncached(path.with_name("classes_v1.json"), canonical=False)
+            legacy_file = path.with_name("classes_v1.json") if path is not None else None
+            if legacy_file is not None and legacy_file.is_file():
+                legacy = _load_class_map_uncached(legacy_file, canonical=False)
+            else:
+                legacy = _parse_class_map_data(derive_v1_taxonomy_doc(data), path=None, canonical=False)
+                v1_ids = [int(legacy.model_by_index[idx]["class_id"]) for idx in range(expected)]
+                if v1_ids != sorted(v1_ids):
+                    raise ConfigError("Thermal v2 must preserve all legacy class entries except index 33")
             if legacy.profile != "solar_pv_qc_full_taxonomy_v1":
                 raise ConfigError("Archived thermal taxonomy has an invalid profile")
             if (legacy.model_by_index[33]["class_id"] != 318
@@ -157,6 +197,28 @@ def _load_class_map_uncached(path: Path, *, canonical: bool = True) -> ClassMap:
         elif ordered_ids != sorted(ordered_ids):
             raise ConfigError("Canonical model indices must follow ascending stable class_id order")
     return ClassMap(schema_version, profile, by_id, by_index, names, stable_hash(data))
+
+
+def _load_class_map_uncached(path: Path, *, canonical: bool = True) -> ClassMap:
+    """Parse and validate the canonical taxonomy from disk."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ConfigError(f"Cannot read canonical class taxonomy {path}: {exc}") from exc
+    return _parse_class_map_data(data, path=path, canonical=canonical)
+
+
+def load_legacy_v1_class_map(v2_path: str | Path = DEFAULT_CLASSES_PATH) -> ClassMap:
+    """Load the legacy v1 class map from disk if present, otherwise derive it in-code from `classes.json`."""
+    resolved = Path(v2_path).expanduser().resolve()
+    v1_file = resolved.with_name("classes_v1.json")
+    if v1_file.is_file():
+        return _load_class_map_uncached(v1_file, canonical=False)
+    try:
+        v2_data = json.loads(resolved.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ConfigError(f"Cannot derive v1 taxonomy from {resolved}: {exc}") from exc
+    return _parse_class_map_data(derive_v1_taxonomy_doc(v2_data), path=None, canonical=False)
 
 
 @lru_cache(maxsize=4)
@@ -197,6 +259,7 @@ def load_model_class_map(path: str | Path) -> ClassMap:
 
 
 def load_json_config(path: str | Path) -> dict[str, Any]:
+    """Execute load json config."""
     path = Path(path)
     try:
         value = json.loads(path.read_text(encoding="utf-8"))

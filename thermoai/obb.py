@@ -15,6 +15,7 @@ except ImportError:  # pragma: no cover - optional on older Shapely builds
 
 
 class OBBError(ValueError):
+    """Domain exception raised for obberror failures."""
     pass
 
 
@@ -55,7 +56,9 @@ def polygon_to_xywha(points: Iterable[Iterable[float]]) -> tuple[float, float, f
     poly = Polygon(pts)
     if not poly.is_valid or poly.area <= 0:
         raise OBBError("Polygon is invalid or has zero area")
-    coords = np.asarray(poly.exterior.coords[:-1], dtype=float)
+    hull = poly.convex_hull
+    hull_ring = hull.exterior if getattr(hull, "geom_type", "") == "Polygon" else poly.exterior
+    coords = np.asarray(hull_ring.coords[:-1], dtype=float)
     best = None
     best_area = float("inf")
     for i in range(len(coords)):
@@ -231,6 +234,7 @@ def _spatial_candidates(tree: Any, identity_to_indices: dict[int, list[int]],
 
 
 def polygon_iou(a: Iterable[Iterable[float]], b: Iterable[Iterable[float]]) -> float:
+    """Execute polygon iou."""
     pa, pb = _valid_polygon(a), _valid_polygon(b)
     if pa is None or pb is None:
         return 0.0
@@ -238,6 +242,7 @@ def polygon_iou(a: Iterable[Iterable[float]], b: Iterable[Iterable[float]]) -> f
 
 
 def clip_polygon(points: Iterable[Iterable[float]], width: int, height: int) -> np.ndarray:
+    """Execute clip polygon."""
     if width <= 0 or height <= 0:
         raise OBBError("Image dimensions must be positive")
     poly = Polygon(np.asarray(list(points), dtype=float))
@@ -251,6 +256,7 @@ def clip_polygon(points: Iterable[Iterable[float]], width: int, height: int) -> 
 
 @dataclass(frozen=True)
 class OBBDetection:
+    """Encapsulates obbdetection state and operations."""
     polygon: tuple[tuple[float, float], ...]
     confidence: float
     class_index: int
@@ -449,7 +455,8 @@ def deduplicate_detections(
     for candidate_index in order:
         candidate = items[candidate_index]
         candidate_poly = polygons[candidate_index]
-        assert candidate_poly is not None
+        if candidate_poly is None:
+            continue
         nearby = _spatial_candidates(tree, identity_map, wkb_map, tree_indices, candidate_poly, len(items))
         duplicate = False
         # STRtree returns only intersecting bounding boxes. Intersect that set
@@ -459,7 +466,8 @@ def deduplicate_detections(
             if class_aware and candidate.class_index != other.class_index:
                 continue
             other_poly = polygons[other_index]
-            assert other_poly is not None
+            if other_poly is None:
+                continue
             if _polygon_iou_cached(candidate_poly, other_poly) > iou_threshold:
                 duplicate = True
                 break
@@ -584,7 +592,8 @@ def deduplicate_tile_detections(
         candidate = valid_items[candidate_index]
         candidate_poly = polygons[candidate_index]
         candidate_meta = metadata[candidate_index]
-        assert candidate_poly is not None and candidate_meta is not None
+        if candidate_poly is None or candidate_meta is None:
+            continue
         cx, cy, scale = candidate_meta
         nearby = _spatial_candidates(tree, identity_map, wkb_map, tree_indices, candidate_poly, len(valid_items))
         duplicate_position = None

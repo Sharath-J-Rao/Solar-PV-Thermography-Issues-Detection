@@ -91,15 +91,31 @@ def _cfg(name: str, home: Path | None = None, default: str = "") -> str:
     return stored if stored not in (None, "") else default
 
 
+def _email_module_explicitly_disabled(home: Path | None) -> bool:
+    if home is None:
+        return False
+    try:
+        from .connectors.registry import get_connector_registry_for_app_home
+        reg = get_connector_registry_for_app_home(Path(home))
+        return not reg.is_enabled("email_delivery")
+    except Exception:
+        return False
+
+
 def enabled(home: Path | None = None) -> bool:
+    """Execute enabled."""
+    if _email_module_explicitly_disabled(home):
+        return False
     return _cfg("SOLARPV_EMAIL_ENABLED", home, "0") == "1"
 
 
 def auto_enabled(home: Path | None = None) -> bool:
+    """Execute auto enabled."""
     return _cfg("SOLARPV_EMAIL_AUTO", home, "0") == "1"
 
 
 def failure_notifications_enabled(home: Path | None = None) -> bool:
+    """Execute failure notifications enabled."""
     return _cfg("SOLARPV_EMAIL_FAILURE", home, "0") == "1"
 
 
@@ -112,14 +128,14 @@ def _clean_header_token(value: str, label: str) -> str:
 
 @contextmanager
 def connect(home: Path):
+    """Execute connect."""
     from .filesystem import is_link_or_reparse_point
     path = home / "email_outbox.sqlite3"
     reject_linked_path_components(home, path, label="Email outbox")
     if is_link_or_reparse_point(path) or (path.exists() and not is_regular_nonsymlink_file(path)):
         raise ValueError("Email outbox database must be a regular, non-linked file.")
-    db = sqlite3.connect(path, timeout=10)
-    db.execute("PRAGMA busy_timeout=10000")
-    db.execute("PRAGMA journal_mode=WAL")
+    from .core.sqlite import open_tuned_sqlite
+    db = open_tuned_sqlite(path, busy_timeout_ms=30000, wal=True, row_factory=None)
     db.execute("CREATE TABLE IF NOT EXISTS deliveries (id TEXT PRIMARY KEY, job_id TEXT NOT NULL, payload BLOB, state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_at REAL NOT NULL, error TEXT)")
     db.execute("CREATE INDEX IF NOT EXISTS idx_deliveries_due ON deliveries(state, next_at)")
     if os.name != "nt":
@@ -253,6 +269,7 @@ def enqueue(
     store: Any | None = None,
     run_id: str | None = None,
 ) -> str:
+    """Execute enqueue."""
     from .export import build_inference_geojson
     primary = [a for a in result.get("assets", []) if not a.get("detail_only")]
     assets = [a for a in primary if a.get("coordinate_space") == "georeferenced"]
@@ -286,6 +303,42 @@ def enqueue(
     ):
         zip_path = _resolve_result_image_zip(home, result, project_id=project_id)
         if zip_path is None:
+            # Build Option-3 annotated-images .zip strictly on demand when email delivery specifically requests it.
+            img_assets = result.get("image_detection_assets")
+            src_root_val = result.get("image_zip_source_root")
+            proj_eff = str(project_id or (result.get("image_zip_metadata") or {}).get("project_id") or "").strip()
+            if (not isinstance(img_assets, list) or not img_assets) and result.get("image_detection_evidence_ref") and proj_eff:
+                try:
+                    from .inference_evidence import read_image_detection_evidence
+                    img_assets = read_image_detection_evidence(
+                        Path(home).expanduser(), proj_eff, job_id, str(result["image_detection_evidence_ref"])
+                    )
+                except Exception:
+                    logging.getLogger(__name__).debug("On-demand email ZIP evidence read skipped", exc_info=True)
+            if isinstance(img_assets, list) and img_assets and src_root_val and proj_eff and Path(proj_eff).name == proj_eff:
+                try:
+                    from .config import load_class_map
+                    from .export import create_image_detection_zip
+                    meta_z = dict(result.get("image_zip_metadata") or {})
+                    safe_root_nm = str(meta_z.get("archive_root_name") or f"{job_id[:12]}_images")
+                    exp_dir = Path(home).expanduser() / "projects" / proj_eff / "exports"
+                    exp_dir.mkdir(parents=True, exist_ok=True)
+                    built_zip = exp_dir / f"{safe_root_nm}_{job_id[:8]}_email_ondemand.zip"
+                    create_image_detection_zip(
+                        img_assets,
+                        source_root=Path(str(src_root_val)).expanduser(),
+                        anomaly_output_folder=(result.get("raw_manifest") or {}).get("anomaly_output_folder"),
+                        output_path=built_zip,
+                        archive_root_name=safe_root_nm,
+                        metadata=meta_z,
+                        class_map=load_class_map(),
+                        allowed_anomaly_output_root=Path(home).expanduser() / "projects" / proj_eff / "anomaly_images",
+                    )
+                    if is_regular_nonsymlink_file(built_zip):
+                        zip_path = built_zip
+                except Exception:
+                    logging.getLogger(__name__).debug("On-demand email Option-3 ZIP generation failed", exc_info=True)
+        if zip_path is None:
             raise ValueError("Option 3 annotated images ZIP is missing.")
         with open_regular_file_verified(zip_path) as z_stream:
             if os.fstat(z_stream.fileno()).st_size > limit:
@@ -302,14 +355,17 @@ def enqueue(
 
 
 def provider(home: Path | None = None) -> str:
+    """Execute provider."""
     return _cfg("SOLARPV_EMAIL_PROVIDER", home, "gmail").strip().lower()
 
 
 def recipients(name: str, home: Path | None = None) -> list[str]:
+    """Execute recipients."""
     return list(dict.fromkeys(x.strip() for x in _cfg(name, home, "").replace(";", ",").split(",") if x.strip()))
 
 
 def configured(home: Path | None = None) -> bool:
+    """Execute configured."""
     mode = provider(home)
     return bool(recipients("SOLARPV_EMAIL_TO", home) and (
         (_cfg("SOLARPV_EMAIL_FROM", home) and _cfg("SOLARPV_EMAIL_API_KEY", home))
@@ -320,6 +376,7 @@ def configured(home: Path | None = None) -> bool:
 
 
 def gmail_oauth_configured(home: Path | None = None) -> bool:
+    """Execute gmail oauth configured."""
     return all(_cfg("SOLARPV_GMAIL_" + field, home) for field in
                ("CLIENT_ID", "CLIENT_SECRET", "REFRESH_TOKEN"))
 
@@ -389,6 +446,7 @@ def exchange_gmail_oauth_code(
 
 def gmail_access_token(home: Path | None = None) -> str:
     # Refresh only against Google's fixed HTTPS token endpoint.
+    """Execute gmail access token."""
     import urllib.parse
     data = urllib.parse.urlencode({
         "client_id": _cfg("SOLARPV_GMAIL_CLIENT_ID", home),
@@ -410,6 +468,7 @@ def gmail_access_token(home: Path | None = None) -> str:
 
 def enqueue_failure(home: Path, job_id: str) -> str:
     # A non-null empty payload distinguishes failure notices from test messages.
+    """Execute enqueue failure."""
     key = "failure-" + job_id
     with connect(home) as db:
         db.execute("INSERT OR IGNORE INTO deliveries(id,job_id,payload,state,next_at) VALUES(?,?,?,'queued',?)",
@@ -454,6 +513,7 @@ class PartialDeliveryError(UncertainDeliveryError):
 
 
 def send(payload: bytes | None, job_id: str, key: str, *, home: Path | None = None) -> None:
+    """Execute send."""
     stored_cfg = load_email_config(home)
 
     def _local_cfg(name: str, default: str = "") -> str:
@@ -598,6 +658,7 @@ def send(payload: bytes | None, job_id: str, key: str, *, home: Path | None = No
 
 
 def process_one(home: Path) -> None:
+    """Execute process one."""
     if not enabled(home):
         return
     with connect(home) as db:
@@ -621,11 +682,13 @@ def process_one(home: Path) -> None:
 
 
 def history(home: Path) -> list[dict[str, Any]]:
+    """Execute history."""
     with connect(home) as db:
         db.row_factory = sqlite3.Row
         return [dict(row) for row in db.execute("SELECT id,job_id,state,attempts,error FROM deliveries ORDER BY rowid DESC LIMIT 100")]
 
 
 def retry(home: Path, key: str) -> bool:
+    """Execute retry."""
     with connect(home) as db:
         return db.execute("UPDATE deliveries SET state='queued',attempts=0,next_at=?,error=NULL WHERE id=? AND state IN ('failed','uncertain') AND payload IS NOT NULL", (time.time(), key)).rowcount == 1

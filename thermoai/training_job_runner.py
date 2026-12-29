@@ -12,6 +12,7 @@ import shutil
 import os
 import tempfile
 from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager as _tjr_contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -23,14 +24,8 @@ from .store import StoreError
 
 def _write_run_metadata(path: Path, metadata: dict[str, Any]) -> None:
     """Publish a complete JSON snapshot without exposing partially written metadata."""
-    fd, name = tempfile.mkstemp(prefix=".run-metadata-", suffix=".tmp", dir=path.parent)
-    staged = Path(name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(metadata, handle, indent=2)
-        os.replace(staged, path)
-    finally:
-        staged.unlink(missing_ok=True)
+    from .core.filesystem import atomic_write_json
+    atomic_write_json(path, metadata, indent=2, ensure_ascii=True, trailing_newline=False, mode=0o644)
 
 
 def _is_cuda_training_device(device: Any, cuda_available: bool) -> bool:
@@ -78,6 +73,7 @@ def _checkpoint_deterministic_setting(resume_dir: Path | None) -> bool | None:
                     return m.group(1).lower() == "true"
             return None
     except Exception:
+        logging.getLogger(__name__).debug("Could not read deterministic flag from %s", args_path, exc_info=True)
         return None
 
 
@@ -86,9 +82,6 @@ def _effective_ignore_warmup(requested: int | None, metadata: dict[str, Any]) ->
     if value is not None and (type(value) is not int or not 0 <= value <= 200):
         raise ValueError("Saved ignore-mask warmup must be an integer from 0 to 200 or null")
     return value
-
-from contextlib import contextmanager as _tjr_contextmanager
-
 
 @_tjr_contextmanager
 def prevent_windows_sleep_during_training():
@@ -342,6 +335,490 @@ def _safe_copy2_retry(src: Path, dst: Path, *, retries: int = 5) -> None:
             _t_cp.sleep(0.08 * (attempt + 1))
 
 
+def _cleanup_virtual_dataset_cache_stage(
+    *,
+    auto_clear_dataset_cache: bool,
+    app_home: Path,
+    virtual_dataset_dir: Path | None,
+    preview_dataset_dir: Path | None,
+    store: Any,
+    project_id: str,
+    training_job_id: str,
+) -> dict[str, Any]:
+    """Remove only this request's preview and run-owned virtual datasets while preserving retryable sibling refs."""
+    if not auto_clear_dataset_cache:
+        return {"enabled": False, "cleared": False,
+                "reason": "Automatic dataset-cache cleanup is disabled in settings."}
+    cache_root = app_home / "cache" / "datasets"
+    cache_root.mkdir(parents=True, exist_ok=True)
+    cache_root = cache_root.resolve(strict=True)
+    targets = []
+    if virtual_dataset_dir is not None:
+        targets.append(("training", virtual_dataset_dir))
+    if preview_dataset_dir is not None and preview_dataset_dir != virtual_dataset_dir:
+        targets.append(("preview", preview_dataset_dir))
+    if not targets:
+        return {"enabled": True, "cleared": False,
+                "reason": "No generated virtual dataset cache was associated with this run."}
+    cleared: list[str] = []
+    missing: list[str] = []
+    errors: list[str] = []
+    preserved_for_other_jobs: list[str] = []
+    # A preview cache can be referenced by an older queued, interrupted,
+    # or restart-recovered request. Never remove a directory while another
+    # retryable job record still points into it. New requests are normalized
+    # to the original dataset parent, but this protects legacy records too.
+    referenced_by_other_jobs: set[Path] = set()
+    try:
+        if hasattr(store, "list_retryable_job_dataset_refs"):
+            other_jobs = store.list_retryable_job_dataset_refs(
+                project_id, exclude_job_id=training_job_id
+            )
+        else:
+            other_jobs = store.list_project_records(project_id, "jobs")
+    except Exception:
+        other_jobs = []
+        logging.exception("Could not inspect persisted jobs before dataset-cache cleanup; preserving caches")
+        # Fail closed: cleanup is deferred if reference inspection fails.
+        return {"enabled": True, "cleared": False,
+                "reason": "Cache cleanup deferred because other persisted job references could not be checked."}
+    for other_job in other_jobs:
+        if str(other_job.get("id") or other_job.get("job_id") or "") == training_job_id:
+            continue
+        if str(other_job.get("status") or "").casefold() not in {"queued", "running", "cancelling", "interrupted"}:
+            continue
+        request_data = other_job.get("request") if isinstance(other_job.get("request"), dict) else {}
+        progress_data = other_job.get("progress") if isinstance(other_job.get("progress"), dict) else {}
+        possible_refs = (
+            request_data.get("prepared_dataset_dir"),
+            request_data.get("data_yaml"),
+            progress_data.get("virtual_dataset_dir"),
+            progress_data.get("virtual_dataset_yaml"),
+        )
+        for raw_ref in possible_refs:
+            if not raw_ref:
+                continue
+            try:
+                reference = Path(str(raw_ref)).expanduser().resolve()
+            except (OSError, RuntimeError, ValueError):
+                logging.getLogger(__name__).debug("Skipped item after recoverable exception during dataset cache ref check", exc_info=True)
+                continue
+            ref_dir = reference.parent if reference.name.casefold() == "data.yaml" else reference
+            if ref_dir.parent == cache_root and ref_dir.name.startswith("virtual_merge_"):
+                referenced_by_other_jobs.add(ref_dir)
+    for label, raw_target in targets:
+        try:
+            target = resolve_within_root(
+                cache_root, raw_target, label=f"{label.title()} virtual dataset", must_exist=False
+            )
+        except PathBoundaryError as exc:
+            errors.append(f"{label}: {exc}")
+            continue
+        if target.parent != cache_root or not target.name.startswith("virtual_merge_"):
+            errors.append(f"{label}: path is not a direct generated virtual-merge child")
+            continue
+        if target in referenced_by_other_jobs:
+            preserved_for_other_jobs.append(str(target))
+            continue
+        if not target.exists():
+            missing.append(str(target))
+            continue
+        try:
+            shutil.rmtree(target)
+            cleared.append(str(target))
+        except OSError as cleanup_error:
+            errors.append(f"{label}: {cleanup_error}")
+    return {
+        "enabled": True,
+        "cleared": bool(cleared),
+        "paths": cleared,
+        "missing_paths": missing,
+        "preserved_for_other_jobs": preserved_for_other_jobs,
+        "reason": "; ".join(errors) if errors else None,
+    }
+
+
+def _persist_training_dataset_lineage_stage(
+    *,
+    app_home: Path,
+    store: Any,
+    project_id: str,
+    training_run_id: str,
+    lineage_source_records: list[dict[str, Any]],
+    dataset_class_map: Any,
+    virtual_dataset_manifest: dict[str, Any] | None,
+    connection: Any = None,
+) -> dict[str, Any]:
+    """Link verified source folders, reviewed corrections and negative samples to this training run."""
+    linked_sources = 0
+    linked_reviewed = 0
+    linked_negatives = 0
+    source_metadata: list[dict[str, Any]] = []
+    review_root = (app_home / "reviewed_missed_issues" / project_id).resolve()
+    tp_root = (app_home / "reviewed_confirmed_positives" / project_id).resolve()
+    replay_cache_root = (app_home / "cache" / "datasets").resolve()
+    for source_record in lineage_source_records:
+        source_dir = Path(str(source_record.get("dataset") or "")).expanduser().resolve()
+        source_yaml = Path(str(source_record.get("yaml") or "")).expanduser().resolve()
+        if replay_cache_root in source_dir.parents and source_dir.name.startswith(("replay_", "mix_")):
+            continue
+        in_tp_root = source_dir == tp_root or tp_root in source_dir.parents
+        in_review_root = source_dir == review_root or review_root in source_dir.parents
+        if source_record.get("confirmed_positive_feedback") or in_tp_root:
+            # Aggregate all confirmed-positive feedback samples under one project-level dataset record (BUG-01).
+            existing_tp = next((item for item in store.list_project_records(project_id, "datasets", connection=connection)
+                                if Path(str(item.get("path") or "")).resolve() == tp_root), None)
+            tp_dataset_id = (str(existing_tp["id"]) if existing_tp else store.register_dataset(
+                project_id, "Reviewed Confirmed Positives", tp_root,
+                connection=connection,
+                taxonomy_profile=dataset_class_map.profile,
+                summary={"kind": "reviewed_confirmed_positives", "training_only": True},
+            ))
+            store.link_run_dataset(
+                training_run_id, tp_dataset_id, role="reviewed_confirmed_positives",
+                connection=connection,
+                metadata={"training_only": True, "source_dataset": str(source_dir),
+                          "source_yaml": str(source_yaml),
+                          "image_count": int(source_record.get("images", 0) or 0),
+                          "active_classes": list(source_record.get("active_classes") or [])},
+            )
+            linked_reviewed += 1
+        elif source_record.get("reviewed_missed_issues") or in_review_root:
+            # Reuse the existing project-level Reviewed Missed Issues record.
+            existing = next((item for item in store.list_project_records(project_id, "datasets", connection=connection)
+                             if Path(str(item.get("path") or "")).resolve() == review_root), None)
+            review_dataset_id = (str(existing["id"]) if existing else store.register_dataset(
+                project_id, "Reviewed Missed Issues", review_root,
+                connection=connection,
+                taxonomy_profile=dataset_class_map.profile,
+                summary={"kind": "reviewed_missed_issues", "training_only": True},
+            ))
+            store.link_run_dataset(
+                training_run_id, review_dataset_id, role="reviewed_missed_issues",
+                connection=connection,
+                metadata={"training_only": True, "source_dataset": str(source_dir),
+                          "source_yaml": str(source_yaml),
+                          "image_count": int(source_record.get("images", 0) or 0),
+                          "active_classes": list(source_record.get("active_classes") or [])},
+            )
+            linked_reviewed += 1
+        else:
+            source_dataset_id = store.register_dataset(
+                project_id, source_dir.name or "Training source dataset", source_dir,
+                connection=connection,
+                taxonomy_profile=dataset_class_map.profile,
+                summary={"source_yaml": str(source_yaml),
+                         "training_only": bool(source_record.get("training_only", False)),
+                         "split": source_record.get("split"),
+                         "active_classes": list(source_record.get("active_classes") or []),
+                         "image_count": int(source_record.get("images", 0) or 0)},
+            )
+            store.link_run_dataset(
+                training_run_id, source_dataset_id, role="source",
+                connection=connection,
+                metadata={"source_yaml": str(source_yaml), "split": source_record.get("split"),
+                          "active_classes": list(source_record.get("active_classes") or []),
+                          "image_count": int(source_record.get("images", 0) or 0)},
+            )
+            linked_sources += 1
+        source_metadata.append({"dataset": str(source_dir), "yaml": str(source_yaml),
+                                "reviewed_missed_issues": bool(source_record.get("reviewed_missed_issues")),
+                                "split": source_record.get("split")})
+
+    if virtual_dataset_manifest:
+        for negative_source in virtual_dataset_manifest.get("negative_sources") or []:
+            if not isinstance(negative_source, dict) or not negative_source.get("folder"):
+                continue
+            negative_dir = Path(str(negative_source["folder"])).expanduser().resolve()
+            if not negative_dir.is_dir():
+                continue
+            negative_dataset_id = store.register_dataset(
+                project_id, negative_dir.name or "Negative Samples", negative_dir,
+                connection=connection,
+                taxonomy_profile=dataset_class_map.profile,
+                summary={"kind": "negative_samples", "category": negative_source.get("category"),
+                         "image_count": int(negative_source.get("images", 0) or 0)},
+            )
+            store.link_run_dataset(
+                training_run_id, negative_dataset_id, role="negative_samples",
+                connection=connection,
+                metadata={"category": negative_source.get("category"),
+                          "image_count": int(negative_source.get("images", 0) or 0)},
+            )
+            linked_negatives += 1
+    return {"source_datasets_linked": linked_sources,
+            "reviewed_missed_issue_sources_linked": linked_reviewed,
+            "negative_sample_sources_linked": linked_negatives,
+            "sources": source_metadata}
+
+
+def _finalize_early_cancellation_stage(
+    *,
+    store: Any,
+    training_job_id: str,
+    training_run_id: str,
+    project_id: str,
+    run_name: str | None,
+    run_dir: Path | None,
+    started_utc: str | None,
+    update_training_snapshot: Callable[..., None],
+    cleanup_cache_fn: Callable[[], dict[str, Any]],
+) -> dict[str, Any]:
+    """Persist and finalize a training job cancelled before the model training loop starts."""
+    ended_early = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    cancelled_result: dict[str, Any] = {
+        "status": "cancelled",
+        "run_name": run_name or None,
+        "run_dir": str(run_dir.resolve()) if run_dir is not None else None,
+        "cancellation_requested": True,
+    }
+    try:
+        store.update_job(
+            training_job_id,
+            status="cancelled",
+            phase="cancelled",
+            message="Training cancelled safely before training loop started.",
+            result=cancelled_result,
+        )
+    except Exception:
+        logging.exception("Could not persist early cancelled training job %s", training_job_id)
+    update_training_snapshot(
+        status="cancelled",
+        message="Training cancelled safely before training loop started.",
+        run_name=run_name or None,
+        run_dir=str(run_dir.resolve()) if run_dir is not None else None,
+        ended_utc=ended_early,
+        error=None,
+    )
+    cache_cleanup = cleanup_cache_fn()
+    cancelled_result["cache_cleanup"] = cache_cleanup
+    return {
+        **cancelled_result,
+        "job_id": training_job_id,
+        "run_id": training_run_id,
+        "project_id": project_id,
+        "started_utc": started_utc,
+        "ended_utc": ended_early,
+    }
+
+
+def _publish_training_pause_state_stage(
+    state: str,
+    *,
+    store: Any,
+    training_job_id: str,
+    update_training_snapshot: Callable[..., None],
+) -> None:
+    """Persist cooperative pause acknowledgement from the training worker process."""
+    try:
+        current_job = store.get_job_status(training_job_id)
+        if not current_job or current_job.get("status") not in {"queued", "running"}:
+            return
+        progress = dict(current_job.get("progress") or {})
+        progress.update({
+            "pause_state": state,
+            "pause_updated_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        })
+        if state == "paused":
+            phase, message = "paused", "Training is paused safely between batches."
+        elif state == "running":
+            phase, message = "training", "Training resumed after the pause request."
+        elif state == "cancelling":
+            phase, message = "cancelling", "Cancellation requested while training was paused."
+        else:
+            phase, message = "training_control_error", "A training control signal became unsafe; stopping this run."
+        store.update_job(training_job_id, phase=phase, message=message, progress=progress)
+        update_training_snapshot(status=("paused" if state == "paused" else "running"),
+                                 pause_state=state)
+    except Exception:
+        logging.exception("Could not persist training pause state %s for %s", state, training_job_id)
+
+
+def _handle_training_cancellation_stage(
+    *,
+    app_home: Path,
+    store: Any,
+    training_job_id: str,
+    training_run_id: str,
+    project_id: str,
+    run_name: str,
+    run_dir: Path,
+    started_utc: str | None,
+    initial_metadata: dict[str, Any],
+    dataset_record_path: str,
+    data_yaml: Path,
+    dataset_class_map: Any,
+    dataset_summary: dict[str, Any],
+    split_strategy_used: str,
+    adapter: Any,
+    read_run_metrics_fn: Callable[[Path], Any],
+    persist_lineage_fn: Callable[[Any], dict[str, Any]],
+    cleanup_cache_fn: Callable[[], dict[str, Any]],
+    update_training_snapshot: Callable[..., None],
+) -> dict[str, Any]:
+    """Finalize metadata, SQLite lineage, alerts, DataLoader teardown, and cache cleanup on training cancellation."""
+    ended_utc = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    try:
+        partial_metrics = read_run_metrics_fn(run_dir)
+    except Exception:
+        partial_metrics = None
+    cancelled_metadata = {**initial_metadata, "ended_utc": ended_utc, "status": "cancelled",
+                          "cancellation_requested": True, "partial_metrics_available": bool(partial_metrics)}
+    _write_run_metadata(run_dir / "run_metadata.json", cancelled_metadata)
+    with store.transaction() as connection:
+        dataset_id = store.register_dataset(
+            project_id, Path(dataset_record_path).name or "Training dataset",
+            dataset_record_path, connection=connection, taxonomy_profile=dataset_class_map.profile,
+            summary={**dataset_summary, "class_count": len(dataset_class_map.model_by_index),
+                     "class_map_hash": dataset_class_map.hash, "split_strategy": split_strategy_used},
+        )
+        store.link_run_dataset(training_run_id, dataset_id, role="training",
+                               connection=connection,
+                               metadata={"split_strategy": split_strategy_used,
+                                         "cancelled": True, "data_yaml": str(data_yaml)})
+        dataset_lineage = persist_lineage_fn(connection)
+        cancelled_result = {"status": "cancelled", "run_name": run_name,
+                            "run_dir": str(run_dir.resolve()), "dataset_id": dataset_id,
+                            "partial_metrics": partial_metrics,
+                            "dataset_lineage": dataset_lineage,
+                            "cancellation_requested": True}
+        store.update_job(training_job_id, status="cancelled", phase="cancelled",
+                         message="Training stopped at a safe batch/epoch boundary.",
+                         result=cancelled_result, connection=connection)
+    # HR-96-SNAPSHOT-BEFORE-CLEANUP: Publish terminal cancelled snapshot & alert BEFORE DataLoader/cache teardown.
+    update_training_snapshot(
+        status="cancelled", message="Training stopped at a safe batch/epoch boundary.",
+        run_name=run_name, run_dir=str(run_dir.resolve()),
+        ended_utc=ended_utc, metrics=partial_metrics, error=None,
+    )
+    try:
+        from . import email_delivery as _mail
+        if _mail.enabled(app_home) and _mail.configured(app_home):
+            _mail.enqueue_run_stopped(
+                app_home, training_job_id, kind="training", status="cancelled",
+                run_name=str(run_name or ""), message="Training stopped at a safe batch/epoch boundary.",
+            )
+    except Exception:
+        logging.getLogger(__name__).debug("Run-stopped email alert skipped on cancel", exc_info=True)
+    if adapter is not None and getattr(adapter, "model", None) is not None:
+        _teardown_trainer_dataloaders_nonblocking(getattr(adapter.model, "trainer", None))
+    cache_cleanup = cleanup_cache_fn()
+    cancelled_result["cache_cleanup"] = cache_cleanup
+    update_training_snapshot(
+        status="cancelled", message="Training stopped at a safe batch/epoch boundary.",
+        run_name=run_name, run_dir=str(run_dir.resolve()),
+        ended_utc=ended_utc, metrics=partial_metrics,
+        cache_cleanup=cache_cleanup, error=None,
+    )
+    return {**cancelled_result, "job_id": training_job_id, "run_id": training_run_id,
+            "project_id": project_id, "started_utc": started_utc,
+            "ended_utc": ended_utc}
+
+
+def _run_training_stage_with_overnight_recovery(
+    *,
+    adapter: Any,
+    runs_dir: Path,
+    run_dir: Path,
+    batch: int,
+    effective_workers: int,
+    effective_amp: bool,
+    effective_val_period: int,
+    strict_variant: bool,
+    worker_context: dict[str, Any],
+    abort_if_cancelled: Callable[[str], None],
+    publish_training_pause_state: Callable[[str], None],
+    stage_yaml: Path,
+    stage_epochs: int,
+    stage_name: str,
+    stage_dir_path: Path,
+    stage_weights: Path | None,
+    stage_overrides: dict[str, Any],
+    allow_legacy: bool,
+    stage_info_dict: dict[str, Any] | None = None,
+    rebuild_before_first: bool = True,
+) -> None:
+    """Execute one training stage with automatic overnight recovery from CUDA OOM and Windows DataLoader crashes."""
+    cur_batch = max(1, int(batch))
+    cur_workers = int(effective_workers)
+    cur_over = dict(stage_overrides)
+    cur_weights = stage_weights
+    max_retries = 2
+
+    for attempt in range(max_retries + 1):
+        abort_if_cancelled(f"stage {stage_name}")
+        resuming_stage = False
+        if attempt > 0:
+            last_ckpt = stage_dir_path / "weights" / "last.pt"
+            if last_ckpt.is_file() and last_ckpt.stat().st_size > 0:
+                cur_weights = last_ckpt
+                cur_over["resume"] = True
+                resuming_stage = True
+            else:
+                cur_over.pop("resume", None)
+        if rebuild_before_first or attempt > 0:
+            adapter.build_model(
+                weights=cur_weights,
+                allow_legacy_finetune=(allow_legacy and attempt == 0),
+                strict_variant=strict_variant,
+            )
+        try:
+            adapter.train(
+                stage_yaml,
+                epochs=stage_epochs,
+                batch=cur_batch,
+                project=str(runs_dir),
+                name=stage_name,
+                exist_ok=True,
+                **cur_over,
+                amp=effective_amp,
+                workers=cur_workers,
+                cancel_file=worker_context.get("cancel_file"),
+                pause_file=worker_context.get("pause_file"),
+                on_pause_state=publish_training_pause_state,
+                mirror_metrics_dir=run_dir,
+                val_period=effective_val_period,
+                stage_info=stage_info_dict,
+            )
+            return
+        except Exception as stage_exc:
+            if attempt >= max_retries:
+                raise
+            if _is_recoverable_cuda_oom(stage_exc) and cur_batch > 1:
+                next_batch = max(1, int(cur_batch * 2 // 3))
+                if next_batch >= cur_batch:
+                    next_batch = max(1, cur_batch - 1)
+                logging.getLogger(__name__).warning(
+                    "Overnight OOM recovery (%s): reducing batch %d -> %d and %s (attempt %d/%d).",
+                    type(stage_exc).__name__,
+                    cur_batch,
+                    next_batch,
+                    "resuming from last.pt" if (stage_dir_path / "weights" / "last.pt").is_file() else "restarting stage",
+                    attempt + 1,
+                    max_retries,
+                )
+                cur_batch = next_batch
+                _release_trainer_memory(adapter)
+                continue
+            if _is_recoverable_worker_crash(stage_exc) and (cur_workers > 0 or str(cur_over.get("cache", "")).lower() == "ram"):
+                logging.getLogger(__name__).warning(
+                    "Overnight worker/RAM recovery (%s): setting workers=0, cache=False and retrying (attempt %d/%d).",
+                    type(stage_exc).__name__,
+                    attempt + 1,
+                    max_retries,
+                )
+                cur_workers = 0
+                if isinstance(stage_exc, MemoryError) or "paging file" in str(stage_exc).lower():
+                    cur_over["cache"] = False
+                _release_trainer_memory(adapter)
+                continue
+            if resuming_stage:
+                cur_over.pop("resume", None)
+                _release_trainer_memory(adapter)
+                continue
+            raise
+
+
 def execute_training_job(
     request: Any,
     *,
@@ -358,6 +835,12 @@ def execute_training_job(
     update_training_snapshot = services.update_training_snapshot
     HTTPException = http_exception_cls  # API-compatible error contract without importing FastAPI
 
+    # Evict any cached multi-GB orthomosaic RAM buffer before launching PyTorch/CUDA training.
+    try:
+        from .inference import clear_cached_in_memory_orthomosaic
+        clear_cached_in_memory_orthomosaic()
+    except Exception:
+        logging.getLogger(__name__).debug("Pre-training orthomosaic RAM cache eviction skipped", exc_info=True)
     request = normalize_legacy_virtual_dataset_request(request)
     from .yolo26_obb import (
         YOLO26OBBAdapter,
@@ -400,199 +883,27 @@ def execute_training_job(
         raise HTTPException(status_code=500, detail=f"Could not attach to persistent training record: {exc}") from exc
 
     def cleanup_virtual_dataset_cache() -> dict[str, Any]:
-        """Remove only this request's preview and run-owned virtual datasets."""
-        if not auto_clear_dataset_cache:
-            return {"enabled": False, "cleared": False,
-                    "reason": "Automatic dataset-cache cleanup is disabled in settings."}
-        cache_root = app_home / "cache" / "datasets"
-        cache_root.mkdir(parents=True, exist_ok=True)
-        cache_root = cache_root.resolve(strict=True)
-        targets = []
-        if virtual_dataset_dir is not None:
-            targets.append(("training", virtual_dataset_dir))
-        if preview_dataset_dir is not None and preview_dataset_dir != virtual_dataset_dir:
-            targets.append(("preview", preview_dataset_dir))
-        if not targets:
-            return {"enabled": True, "cleared": False,
-                    "reason": "No generated virtual dataset cache was associated with this run."}
-        cleared: list[str] = []
-        missing: list[str] = []
-        errors: list[str] = []
-        preserved_for_other_jobs: list[str] = []
-        # A preview cache can be referenced by an older queued, interrupted,
-        # or restart-recovered request. Never remove a directory while another
-        # retryable job record still points into it. New requests are normalized
-        # to the original dataset parent, but this protects legacy records too.
-        referenced_by_other_jobs: set[Path] = set()
-        try:
-            if hasattr(store, "list_retryable_job_dataset_refs"):
-                other_jobs = store.list_retryable_job_dataset_refs(
-                    training_project["id"], exclude_job_id=training_job_id
-                )
-            else:
-                other_jobs = store.list_project_records(training_project["id"], "jobs")
-        except Exception:
-            other_jobs = []
-            logging.exception("Could not inspect persisted jobs before dataset-cache cleanup; preserving caches")
-            # Fail closed: cleanup is deferred if reference inspection fails.
-            return {"enabled": True, "cleared": False,
-                    "reason": "Cache cleanup deferred because other persisted job references could not be checked."}
-        for other_job in other_jobs:
-            if str(other_job.get("id") or other_job.get("job_id") or "") == training_job_id:
-                continue
-            if str(other_job.get("status") or "").casefold() not in {"queued", "running", "cancelling", "interrupted"}:
-                continue
-            request_data = other_job.get("request") if isinstance(other_job.get("request"), dict) else {}
-            progress_data = other_job.get("progress") if isinstance(other_job.get("progress"), dict) else {}
-            possible_refs = (
-                request_data.get("prepared_dataset_dir"),
-                request_data.get("data_yaml"),
-                progress_data.get("virtual_dataset_dir"),
-                progress_data.get("virtual_dataset_yaml"),
-            )
-            for raw_ref in possible_refs:
-                if not raw_ref:
-                    continue
-                try:
-                    reference = Path(str(raw_ref)).expanduser().resolve()
-                except (OSError, RuntimeError, ValueError):
-                    continue
-                ref_dir = reference.parent if reference.name.casefold() == "data.yaml" else reference
-                if ref_dir.parent == cache_root and ref_dir.name.startswith("virtual_merge_"):
-                    referenced_by_other_jobs.add(ref_dir)
-        for label, raw_target in targets:
-            try:
-                target = resolve_within_root(
-                    cache_root, raw_target, label=f"{label.title()} virtual dataset", must_exist=False
-                )
-            except PathBoundaryError as exc:
-                errors.append(f"{label}: {exc}")
-                continue
-            if target.parent != cache_root or not target.name.startswith("virtual_merge_"):
-                errors.append(f"{label}: path is not a direct generated virtual-merge child")
-                continue
-            if target in referenced_by_other_jobs:
-                preserved_for_other_jobs.append(str(target))
-                continue
-            if not target.exists():
-                missing.append(str(target))
-                continue
-            try:
-                shutil.rmtree(target)
-                cleared.append(str(target))
-            except OSError as cleanup_error:
-                errors.append(f"{label}: {cleanup_error}")
-        return {
-            "enabled": True,
-            "cleared": bool(cleared),
-            "paths": cleared,
-            "missing_paths": missing,
-            "preserved_for_other_jobs": preserved_for_other_jobs,
-            "reason": "; ".join(errors) if errors else None,
-        }
+        return _cleanup_virtual_dataset_cache_stage(
+            auto_clear_dataset_cache=auto_clear_dataset_cache,
+            app_home=app_home,
+            virtual_dataset_dir=virtual_dataset_dir,
+            preview_dataset_dir=preview_dataset_dir,
+            store=store,
+            project_id=training_project["id"],
+            training_job_id=training_job_id,
+        )
 
     def persist_training_dataset_lineage(connection=None) -> dict[str, Any]:
-        """Link verified source folders, reviewed corrections and negative samples to this run."""
-        linked_sources = 0
-        linked_reviewed = 0
-        linked_negatives = 0
-        source_metadata: list[dict[str, Any]] = []
-        review_root = (app_home / "reviewed_missed_issues" / training_project["id"]).resolve()
-        tp_root = (app_home / "reviewed_confirmed_positives" / training_project["id"]).resolve()
-        replay_cache_root = (app_home / "cache" / "datasets").resolve()
-        for source_record in lineage_source_records:
-            source_dir = Path(str(source_record.get("dataset") or "")).expanduser().resolve()
-            source_yaml = Path(str(source_record.get("yaml") or "")).expanduser().resolve()
-            if replay_cache_root in source_dir.parents and source_dir.name.startswith(("replay_", "mix_")):
-                continue
-            in_tp_root = source_dir == tp_root or tp_root in source_dir.parents
-            in_review_root = source_dir == review_root or review_root in source_dir.parents
-            if source_record.get("confirmed_positive_feedback") or in_tp_root:
-                # Aggregate all confirmed-positive feedback samples under one project-level dataset record (BUG-01).
-                existing_tp = next((item for item in store.list_project_records(training_project["id"], "datasets", connection=connection)
-                                    if Path(str(item.get("path") or "")).resolve() == tp_root), None)
-                tp_dataset_id = (str(existing_tp["id"]) if existing_tp else store.register_dataset(
-                    training_project["id"], "Reviewed Confirmed Positives", tp_root,
-                    connection=connection,
-                    taxonomy_profile=dataset_class_map.profile,
-                    summary={"kind": "reviewed_confirmed_positives", "training_only": True},
-                ))
-                store.link_run_dataset(
-                    training_run_id, tp_dataset_id, role="reviewed_confirmed_positives",
-                    connection=connection,
-                    metadata={"training_only": True, "source_dataset": str(source_dir),
-                              "source_yaml": str(source_yaml),
-                              "image_count": int(source_record.get("images", 0) or 0),
-                              "active_classes": list(source_record.get("active_classes") or [])},
-                )
-                linked_reviewed += 1
-            elif source_record.get("reviewed_missed_issues") or in_review_root:
-                # Reuse the existing project-level Reviewed Missed Issues record.
-                existing = next((item for item in store.list_project_records(training_project["id"], "datasets", connection=connection)
-                                 if Path(str(item.get("path") or "")).resolve() == review_root), None)
-                review_dataset_id = (str(existing["id"]) if existing else store.register_dataset(
-                    training_project["id"], "Reviewed Missed Issues", review_root,
-                    connection=connection,
-                    taxonomy_profile=dataset_class_map.profile,
-                    summary={"kind": "reviewed_missed_issues", "training_only": True},
-                ))
-                store.link_run_dataset(
-                    training_run_id, review_dataset_id, role="reviewed_missed_issues",
-                    connection=connection,
-                    metadata={"training_only": True, "source_dataset": str(source_dir),
-                              "source_yaml": str(source_yaml),
-                              "image_count": int(source_record.get("images", 0) or 0),
-                              "active_classes": list(source_record.get("active_classes") or [])},
-                )
-                linked_reviewed += 1
-            else:
-                source_dataset_id = store.register_dataset(
-                    training_project["id"], source_dir.name or "Training source dataset", source_dir,
-                    connection=connection,
-                    taxonomy_profile=dataset_class_map.profile,
-                    summary={"source_yaml": str(source_yaml),
-                             "training_only": bool(source_record.get("training_only", False)),
-                             "split": source_record.get("split"),
-                             "active_classes": list(source_record.get("active_classes") or []),
-                             "image_count": int(source_record.get("images", 0) or 0)},
-                )
-                store.link_run_dataset(
-                    training_run_id, source_dataset_id, role="source",
-                    connection=connection,
-                    metadata={"source_yaml": str(source_yaml), "split": source_record.get("split"),
-                              "active_classes": list(source_record.get("active_classes") or []),
-                              "image_count": int(source_record.get("images", 0) or 0)},
-                )
-                linked_sources += 1
-            source_metadata.append({"dataset": str(source_dir), "yaml": str(source_yaml),
-                                    "reviewed_missed_issues": bool(source_record.get("reviewed_missed_issues")),
-                                    "split": source_record.get("split")})
-
-        if virtual_dataset_manifest:
-            for negative_source in virtual_dataset_manifest.get("negative_sources") or []:
-                if not isinstance(negative_source, dict) or not negative_source.get("folder"):
-                    continue
-                negative_dir = Path(str(negative_source["folder"])).expanduser().resolve()
-                if not negative_dir.is_dir():
-                    continue
-                negative_dataset_id = store.register_dataset(
-                    training_project["id"], negative_dir.name or "Negative Samples", negative_dir,
-                    connection=connection,
-                    taxonomy_profile=dataset_class_map.profile,
-                    summary={"kind": "negative_samples", "category": negative_source.get("category"),
-                             "image_count": int(negative_source.get("images", 0) or 0)},
-                )
-                store.link_run_dataset(
-                    training_run_id, negative_dataset_id, role="negative_samples",
-                    connection=connection,
-                    metadata={"category": negative_source.get("category"),
-                              "image_count": int(negative_source.get("images", 0) or 0)},
-                )
-                linked_negatives += 1
-        return {"source_datasets_linked": linked_sources,
-                "reviewed_missed_issue_sources_linked": linked_reviewed,
-                "negative_sample_sources_linked": linked_negatives,
-                "sources": source_metadata}
+        return _persist_training_dataset_lineage_stage(
+            app_home=app_home,
+            store=store,
+            project_id=training_project["id"],
+            training_run_id=training_run_id,
+            lineage_source_records=lineage_source_records,
+            dataset_class_map=dataset_class_map,
+            virtual_dataset_manifest=virtual_dataset_manifest,
+            connection=connection,
+        )
 
     from .training_control import TrainingCancelled, is_training_cancel_requested
 
@@ -602,41 +913,17 @@ def execute_training_job(
             raise TrainingCancelled(f"Training cancelled during {stage_label}.")
 
     def _finalize_early_cancellation() -> dict[str, Any]:
-        ended_early = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        cancelled_result: dict[str, Any] = {
-            "status": "cancelled",
-            "run_name": run_name or None,
-            "run_dir": str(run_dir.resolve()) if run_dir is not None else None,
-            "cancellation_requested": True,
-        }
-        try:
-            store.update_job(
-                training_job_id,
-                status="cancelled",
-                phase="cancelled",
-                message="Training cancelled safely before training loop started.",
-                result=cancelled_result,
-            )
-        except Exception:
-            logging.exception("Could not persist early cancelled training job %s", training_job_id)
-        update_training_snapshot(
-            status="cancelled",
-            message="Training cancelled safely before training loop started.",
-            run_name=run_name or None,
-            run_dir=str(run_dir.resolve()) if run_dir is not None else None,
-            ended_utc=ended_early,
-            error=None,
+        return _finalize_early_cancellation_stage(
+            store=store,
+            training_job_id=training_job_id,
+            training_run_id=training_run_id,
+            project_id=training_project["id"],
+            run_name=run_name,
+            run_dir=run_dir,
+            started_utc=started_utc,
+            update_training_snapshot=update_training_snapshot,
+            cleanup_cache_fn=cleanup_virtual_dataset_cache,
         )
-        cache_cleanup = cleanup_virtual_dataset_cache()
-        cancelled_result["cache_cleanup"] = cache_cleanup
-        return {
-            **cancelled_result,
-            "job_id": training_job_id,
-            "run_id": training_run_id,
-            "project_id": training_project["id"],
-            "started_utc": started_utc,
-            "ended_utc": ended_early,
-        }
 
     is_seq_request = bool(getattr(request, "sequential_class_finetuning", False))
     update_training_snapshot(status="preparing", run_name=None, run_dir=None, metrics=None,
@@ -648,12 +935,13 @@ def execute_training_job(
         # virtual_merge data.yaml. Older clients may still submit only the cached
         # YAML. If that cache has expired, reconstruct the parent from the source
         # records in the server-generated preparation summary and build a fresh merge.
-        dataset_parent_value = str(request.dataset_parent or "").strip() or None
+        feedback_only = bool(getattr(request, "feedback_only_training", False))
+        dataset_parent_value = None if feedback_only else (str(request.dataset_parent or "").strip() or None)
         data_yaml_value = str(request.data_yaml or "").strip() or None
         dataset_summary = request.prepared_dataset_summary or {}
         if dataset_parent_value and data_yaml_value:
             raise ValueError("Provide either the real dataset parent folder or a standalone data.yaml, not both")
-        if not dataset_parent_value and not data_yaml_value:
+        if not dataset_parent_value and not data_yaml_value and not feedback_only:
             raise ValueError("Select the real source dataset parent folder and click Scan & prepare before training")
         if not dataset_parent_value and data_yaml_value:
             candidate_yaml = Path(data_yaml_value).expanduser().resolve()
@@ -700,22 +988,23 @@ def execute_training_job(
                     raise SettingsError(f"Unknown training setting: {key}")
                 saved[canon_key] = coerce(_tr_fields[canon_key], value)
 
-        if dataset_parent_value:
-            selected_parent = Path(dataset_parent_value).expanduser().resolve()
-            cache_parent = (app_home / "cache" / "datasets").resolve()
-            is_cache_path = False
-            try:
-                selected_parent.relative_to(cache_parent)
-                is_cache_path = True
-            except ValueError:
-                logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 393")
-            if is_cache_path or selected_parent.name.casefold().startswith("virtual_merge_"):
-                raise TrainingDataError(
-                    "A temporary virtual_merge cache folder was selected as the dataset source. "
-                    "Select the original Datasets parent folder (for example, Training Data\\Datasets) instead; "
-                    "the app will generate a fresh virtual merge for this run."
-                )
-            dataset_parent_value = str(selected_parent)
+        if dataset_parent_value or feedback_only:
+            if dataset_parent_value:
+                selected_parent = Path(dataset_parent_value).expanduser().resolve()
+                cache_parent = (app_home / "cache" / "datasets").resolve()
+                is_cache_path = False
+                try:
+                    selected_parent.relative_to(cache_parent)
+                    is_cache_path = True
+                except ValueError:
+                    logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 393")
+                if is_cache_path or selected_parent.name.casefold().startswith("virtual_merge_"):
+                    raise TrainingDataError(
+                        "A temporary virtual_merge cache folder was selected as the dataset source. "
+                        "Select the original Datasets parent folder (for example, Training Data\\Datasets) instead; "
+                        "the app will generate a fresh virtual merge for this run."
+                    )
+                dataset_parent_value = str(selected_parent)
             # The UI preview is disposable. Validate its path only for cleanup;
             # training always receives a fresh run-owned virtual dataset.
             if request.prepared_dataset_dir:
@@ -733,14 +1022,17 @@ def execute_training_job(
                 except PathBoundaryError as exc:
                     raise TrainingDataError("Prepared preview dataset path is invalid or outside the application cache") from exc
             include_reviewed = bool(
-                request.include_reviewed_missed_issues
+                feedback_only
+                or request.include_reviewed_missed_issues
                 or dataset_summary.get("reviewed_missed_issues_included", False)
             )
             review_yamls = []
             if include_reviewed:
-                from .annotation import list_review_dataset_yamls
+                from .annotation import deduplicate_reviewed_feedback_keep_latest, list_review_dataset_yamls
                 review_root = app_home / "reviewed_missed_issues" / training_project["id"]
                 tp_root = app_home / "reviewed_confirmed_positives" / training_project["id"]
+                deduplicate_reviewed_feedback_keep_latest(review_root)
+                deduplicate_reviewed_feedback_keep_latest(tp_root)
                 review_yamls = list_review_dataset_yamls(review_root) + list_review_dataset_yamls(tp_root)
                 if not review_yamls:
                     raise TrainingDataError(
@@ -779,7 +1071,7 @@ def execute_training_job(
                 )
                 seen_cand_p: set[Path] = set()
                 primary_cand_count = 0
-                scan_roots: list[tuple[Path, bool]] = [(Path(dataset_parent_value), False)]
+                scan_roots: list[tuple[Path, bool]] = [(Path(dataset_parent_value), False)] if dataset_parent_value else []
                 if request.validation_dataset_dir and str(request.validation_dataset_dir).strip():
                     val_r = Path(str(request.validation_dataset_dir)).expanduser()
                     if not val_r.is_dir():
@@ -906,10 +1198,10 @@ def execute_training_job(
                     mix_src_root = raw_mix_path.resolve(strict=True)
                     if not mix_src_root.is_dir():
                         raise TrainingDataError(f"Replay source folder does not exist: {mix_src_root}")
-                    primary_root = Path(dataset_parent_value).resolve()
+                    primary_root = Path(dataset_parent_value).resolve() if dataset_parent_value else (app_home / "cache" / "datasets" / "_harvested_feedback_only").resolve()
                     if mix_src_root != primary_root:
                         excluded_paths: set[Path] = {p.resolve() for p in candidate_imgs}
-                        for primary_y in discover_dataset_yamls(primary_root):
+                        for primary_y in (discover_dataset_yamls(primary_root) if primary_root.is_dir() else []):
                             for sp_key in ("train", "val"):
                                 excluded_paths.update(p.resolve() for p in _read_split_image_paths(primary_y, sp_key))
                         if request.validation_dataset_dir:
@@ -954,6 +1246,7 @@ def execute_training_job(
                                 try:
                                     im_sha = _img_short_sha(resolved_im)
                                 except OSError:
+                                    logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/training_job_runner.py:963", exc_info=True)
                                     continue
                                 if im_sha in active_hashes:
                                     continue
@@ -1025,7 +1318,11 @@ def execute_training_job(
                             and (datetime.now(timezone.utc).timestamp() - _cand_mf.stat().st_mtime) <= 600.0
                         ):
                             _mf_doc = json.loads(_cand_mf.read_text(encoding="utf-8"))
-                            _want_parent = str(Path(str(dataset_parent_value)).expanduser().resolve()).casefold()
+                            _want_parent = (
+                                str(Path(str(dataset_parent_value)).expanduser().resolve()).casefold()
+                                if dataset_parent_value
+                                else str((app_home / "cache" / "datasets" / "_harvested_feedback_only").resolve()).casefold()
+                            )
                             _want_val_dir = (
                                 str(Path(str(request.validation_dataset_dir)).expanduser().resolve()).casefold()
                                 if (request.split_strategy == "testing_dataset" and request.validation_dataset_dir)
@@ -1045,6 +1342,7 @@ def execute_training_job(
                                 and _got_val_dir == _want_val_dir
                                 and bool(_mf_doc.get("include_grayscale_mirrors", False)) == bool(getattr(request, "include_grayscale_mirrors", False))
                                 and _mf_rev_included == bool(review_yamls)
+                                and bool(_mf_doc.get("feedback_only_training", False)) == feedback_only
                                 # HR-91-TRAIN-FAST-START: Verify exact negative-sample inventory hash (paths, mtimes, sizes, scopes, weights)
                                 # so fresh Scan & Prepare results are safely reused even with registered negatives.
                                 and (
@@ -1056,7 +1354,7 @@ def execute_training_job(
                                 )
                             ):
                                 prepared = {
-                                    "source_parent": str(Path(str(dataset_parent_value)).expanduser().resolve()),
+                                    "source_parent": str(Path(str(dataset_parent_value)).expanduser().resolve()) if dataset_parent_value else str((app_home / "cache" / "datasets" / "_harvested_feedback_only").resolve()),
                                     "dataset_dir": str(_cand_dir),
                                     "data_yaml": str(_cand_yaml.resolve()),
                                     "train_list": str((_cand_dir / "train.txt").resolve()),
@@ -1094,6 +1392,7 @@ def execute_training_job(
                         negative_samples=neg_images_now,
                         training_only_yamls=[*review_yamls, *replay_yamls, *mix_yamls],
                         include_grayscale_mirrors=bool(getattr(request, "include_grayscale_mirrors", False)),
+                        feedback_only_training=feedback_only,
                     )
             finally:
                 shutil.rmtree(mix_stage_dir, ignore_errors=True)
@@ -1111,7 +1410,8 @@ def execute_training_job(
             current_job = store.get_job(training_job_id) or {}
             job_progress = dict(current_job.get("progress") or {})
             job_progress.update({
-                "dataset_source_parent": str(dataset_parent_value),
+                "dataset_source_parent": str(dataset_parent_value or ""),
+                "feedback_only_training": feedback_only,
                 "validation_dataset_dir": str(request.validation_dataset_dir) if request.validation_dataset_dir else None,
                 "virtual_dataset_dir": str(virtual_dataset_dir),
                 "virtual_dataset_yaml": str(data_yaml),
@@ -1383,8 +1683,16 @@ def execute_training_job(
                 over["hsv_s"] = 0.0
                 over["degrees"] = 0.0
                 over["flipud"] = 0.0
-            # Match Ultralytics build_optimizer() rule (`self.args.warmup_bias_lr = 0.0 # no higher than 0.01 for Adam`)
+            # RAD-03: Never pass optimizer="auto" when fine-tuning warm domain weights (avoids Epoch-2 LR shock).
             _opt_low = str(over.get("optimizer", saved.get("Optimizer", "auto")) or "auto").strip().lower()
+            if saved.get("FineTune") and weights and _opt_low == "auto":
+                logging.getLogger(__name__).info(
+                    "RAD-03: Translating optimizer='auto' to explicit 'AdamW' for warm fine-tune checkpoint %s.",
+                    weights,
+                )
+                over["optimizer"] = "AdamW"
+                _opt_low = "adamw"
+            # Match Ultralytics build_optimizer() rule (`self.args.warmup_bias_lr = 0.0 # no higher than 0.01 for Adam`)
             if _opt_low in {"adam", "adamw", "nadam", "radam", "auto"}:
                 _cur_wb = float(over.get("warmup_bias_lr", saved.get("Warmup_Bias_LR", 0.1)) or 0.0)
                 if _cur_wb > 0.01:
@@ -1449,6 +1757,8 @@ def execute_training_job(
             hotspot_mining=mine_hotspot,
             incomplete_label_ignore=eff_inc,
             incomplete_label_warmup_epochs=eff_warmup,
+            incomplete_ignore_thresh=max(0.20, min(0.90, float(saved.get("IncompleteIgnoreThresh", 0.35) or 0.35))),
+            cls_pos_weight=max(0.5, min(4.0, float(saved.get("Cls_PW", 1.45) or 1.45))),
             freeze_bn_stats=eff_freeze_bn,
             one_cycle_lr=eff_one_cycle_lr,
             one_cycle_pct_start=eff_one_cycle_pct,
@@ -1471,8 +1781,8 @@ def execute_training_job(
         if weights is not None:
             checkpoint_names = adapter.class_names
             if checkpoint_names != dataset_class_names:
-                from .config import DEFAULT_CLASSES_PATH, load_class_map, canonical_class_entries
-                legacy_map = load_class_map(DEFAULT_CLASSES_PATH.with_name("classes_v1.json"))
+                from .config import DEFAULT_CLASSES_PATH, load_class_map, load_legacy_v1_class_map, canonical_class_entries
+                legacy_map = load_legacy_v1_class_map()
                 legacy_names = [legacy_map.model_by_index[i]["name"] for i in range(len(legacy_map.model_by_index))]
                 current_names = [item["name"] for item in canonical_class_entries()]
                 if list(checkpoint_names) != legacy_names or list(dataset_class_names) != current_names:
@@ -1701,88 +2011,35 @@ def execute_training_job(
             auto_clear_dataset_cache=auto_clear_dataset_cache, cache_cleanup=None,
         )
         def publish_training_pause_state(state: str) -> None:
-            """Persist cooperative pause acknowledgement from the worker process."""
-            try:
-                current_job = store.get_job_status(training_job_id)
-                if not current_job or current_job.get("status") not in {"queued", "running"}:
-                    return
-                progress = dict(current_job.get("progress") or {})
-                progress.update({
-                    "pause_state": state,
-                    "pause_updated_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                })
-                if state == "paused":
-                    phase, message = "paused", "Training is paused safely between batches."
-                elif state == "running":
-                    phase, message = "training", "Training resumed after the pause request."
-                elif state == "cancelling":
-                    phase, message = "cancelling", "Cancellation requested while training was paused."
-                else:
-                    phase, message = "training_control_error", "A training control signal became unsafe; stopping this run."
-                store.update_job(training_job_id, phase=phase, message=message, progress=progress)
-                update_training_snapshot(status=("paused" if state == "paused" else "running"),
-                                         pause_state=state)
-            except Exception:
-                logging.exception("Could not persist training pause state %s for %s", state, training_job_id)
+            _publish_training_pause_state_stage(
+                state,
+                store=store,
+                training_job_id=training_job_id,
+                update_training_snapshot=update_training_snapshot,
+            )
 
         def _handle_cancellation() -> dict[str, Any]:
-            ended_utc = datetime.now(timezone.utc).isoformat(timespec="seconds")
-            try:
-                partial_metrics = read_run_metrics(run_dir)
-            except Exception:
-                partial_metrics = None
-            cancelled_metadata = {**initial_metadata, "ended_utc": ended_utc, "status": "cancelled",
-                                  "cancellation_requested": True, "partial_metrics_available": bool(partial_metrics)}
-            _write_run_metadata(run_dir / "run_metadata.json", cancelled_metadata)
-            dataset_record_path = request.dataset_parent or str(data_yaml)
-            with store.transaction() as connection:
-                dataset_id = store.register_dataset(
-                    training_project["id"], Path(dataset_record_path).name or "Training dataset",
-                    dataset_record_path, connection=connection, taxonomy_profile=dataset_class_map.profile,
-                    summary={**dataset_summary, "class_count": len(dataset_class_map.model_by_index),
-                             "class_map_hash": dataset_class_map.hash, "split_strategy": split_strategy_used},
-                )
-                store.link_run_dataset(training_run_id, dataset_id, role="training",
-                                       connection=connection,
-                                       metadata={"split_strategy": split_strategy_used,
-                                                 "cancelled": True, "data_yaml": str(data_yaml)})
-                dataset_lineage = persist_training_dataset_lineage(connection)
-                cancelled_result = {"status": "cancelled", "run_name": run_name,
-                                    "run_dir": str(run_dir.resolve()), "dataset_id": dataset_id,
-                                    "partial_metrics": partial_metrics,
-                                    "dataset_lineage": dataset_lineage,
-                                    "cancellation_requested": True}
-                store.update_job(training_job_id, status="cancelled", phase="cancelled",
-                                 message="Training stopped at a safe batch/epoch boundary.",
-                                 result=cancelled_result, connection=connection)
-            # HR-96-SNAPSHOT-BEFORE-CLEANUP: Publish terminal cancelled snapshot & alert BEFORE DataLoader/cache teardown.
-            update_training_snapshot(
-                status="cancelled", message="Training stopped at a safe batch/epoch boundary.",
-                run_name=run_name, run_dir=str(run_dir.resolve()),
-                ended_utc=ended_utc, metrics=partial_metrics, error=None,
+            return _handle_training_cancellation_stage(
+                app_home=app_home,
+                store=store,
+                training_job_id=training_job_id,
+                training_run_id=training_run_id,
+                project_id=training_project["id"],
+                run_name=run_name,
+                run_dir=run_dir,
+                started_utc=started_utc,
+                initial_metadata=initial_metadata,
+                dataset_record_path=request.dataset_parent or str(data_yaml),
+                data_yaml=data_yaml,
+                dataset_class_map=dataset_class_map,
+                dataset_summary=dataset_summary,
+                split_strategy_used=split_strategy_used,
+                adapter=adapter,
+                read_run_metrics_fn=read_run_metrics,
+                persist_lineage_fn=persist_training_dataset_lineage,
+                cleanup_cache_fn=cleanup_virtual_dataset_cache,
+                update_training_snapshot=update_training_snapshot,
             )
-            try:
-                from . import email_delivery as _mail
-                if _mail.enabled(app_home) and _mail.configured(app_home):
-                    _mail.enqueue_run_stopped(
-                        app_home, training_job_id, kind="training", status="cancelled",
-                        run_name=str(run_name or ""), message="Training stopped at a safe batch/epoch boundary.",
-                    )
-            except Exception:
-                logging.getLogger(__name__).debug("Run-stopped email alert skipped on cancel", exc_info=True)
-            if adapter is not None and getattr(adapter, "model", None) is not None:
-                _teardown_trainer_dataloaders_nonblocking(getattr(adapter.model, "trainer", None))
-            cache_cleanup = cleanup_virtual_dataset_cache()
-            cancelled_result["cache_cleanup"] = cache_cleanup
-            update_training_snapshot(
-                status="cancelled", message="Training stopped at a safe batch/epoch boundary.",
-                run_name=run_name, run_dir=str(run_dir.resolve()),
-                ended_utc=ended_utc, metrics=partial_metrics,
-                cache_cleanup=cache_cleanup, error=None,
-            )
-            return {**cancelled_result, "job_id": training_job_id, "run_id": training_run_id,
-                    "project_id": training_project["id"], "started_utc": started_utc,
-                    "ended_utc": ended_utc}
 
         def _run_stage_with_overnight_recovery(
             *,
@@ -1796,85 +2053,28 @@ def execute_training_job(
             stage_info_dict: dict[str, Any] | None = None,
             rebuild_before_first: bool = True,
         ) -> None:
-            """Execute one training stage with automatic overnight recovery from CUDA OOM and Windows DataLoader crashes."""
-            cur_batch = max(1, int(batch))
-            cur_workers = int(effective_workers)
-            cur_over = dict(stage_overrides)
-            cur_weights = stage_weights
-            max_retries = 2
-
-            for attempt in range(max_retries + 1):
-                _abort_if_cancelled(f"stage {stage_name}")
-                resuming_stage = False
-                if attempt > 0:
-                    last_ckpt = stage_dir_path / "weights" / "last.pt"
-                    if last_ckpt.is_file() and last_ckpt.stat().st_size > 0:
-                        cur_weights = last_ckpt
-                        cur_over["resume"] = True
-                        resuming_stage = True
-                    else:
-                        cur_over.pop("resume", None)
-                if rebuild_before_first or attempt > 0:
-                    adapter.build_model(
-                        weights=cur_weights,
-                        allow_legacy_finetune=(allow_legacy and attempt == 0),
-                        strict_variant=bool(request.variant),
-                    )
-                try:
-                    adapter.train(
-                        stage_yaml,
-                        epochs=stage_epochs,
-                        batch=cur_batch,
-                        project=str(runs_dir),
-                        name=stage_name,
-                        exist_ok=True,
-                        **cur_over,
-                        amp=effective_amp,
-                        workers=cur_workers,
-                        cancel_file=worker_context.get("cancel_file"),
-                        pause_file=worker_context.get("pause_file"),
-                        on_pause_state=publish_training_pause_state,
-                        mirror_metrics_dir=run_dir,
-                        val_period=effective_val_period,
-                        stage_info=stage_info_dict,
-                    )
-                    return
-                except Exception as stage_exc:
-                    if attempt >= max_retries:
-                        raise
-                    if _is_recoverable_cuda_oom(stage_exc) and cur_batch > 1:
-                        next_batch = max(1, int(cur_batch * 2 // 3))
-                        if next_batch >= cur_batch:
-                            next_batch = max(1, cur_batch - 1)
-                        logging.getLogger(__name__).warning(
-                            "Overnight OOM recovery (%s): reducing batch %d -> %d and %s (attempt %d/%d).",
-                            type(stage_exc).__name__,
-                            cur_batch,
-                            next_batch,
-                            "resuming from last.pt" if (stage_dir_path / "weights" / "last.pt").is_file() else "restarting stage",
-                            attempt + 1,
-                            max_retries,
-                        )
-                        cur_batch = next_batch
-                        _release_trainer_memory(adapter)
-                        continue
-                    if _is_recoverable_worker_crash(stage_exc) and (cur_workers > 0 or str(cur_over.get("cache", "")).lower() == "ram"):
-                        logging.getLogger(__name__).warning(
-                            "Overnight worker/RAM recovery (%s): setting workers=0, cache=False and retrying (attempt %d/%d).",
-                            type(stage_exc).__name__,
-                            attempt + 1,
-                            max_retries,
-                        )
-                        cur_workers = 0
-                        if isinstance(stage_exc, MemoryError) or "paging file" in str(stage_exc).lower():
-                            cur_over["cache"] = False
-                        _release_trainer_memory(adapter)
-                        continue
-                    if resuming_stage:
-                        cur_over.pop("resume", None)
-                        _release_trainer_memory(adapter)
-                        continue
-                    raise
+            _run_training_stage_with_overnight_recovery(
+                adapter=adapter,
+                runs_dir=runs_dir,
+                run_dir=run_dir,
+                batch=batch,
+                effective_workers=effective_workers,
+                effective_amp=effective_amp,
+                effective_val_period=effective_val_period,
+                strict_variant=bool(request.variant),
+                worker_context=worker_context,
+                abort_if_cancelled=_abort_if_cancelled,
+                publish_training_pause_state=publish_training_pause_state,
+                stage_yaml=stage_yaml,
+                stage_epochs=stage_epochs,
+                stage_name=stage_name,
+                stage_dir_path=stage_dir_path,
+                stage_weights=stage_weights,
+                stage_overrides=stage_overrides,
+                allow_legacy=allow_legacy,
+                stage_info_dict=stage_info_dict,
+                rebuild_before_first=rebuild_before_first,
+            )
 
         seq_class_enabled = bool(getattr(request, "sequential_class_finetuning", False))
         seq_tech_order = str(getattr(request, "sequential_tech_order", "none") or "none").strip().casefold()
@@ -2210,7 +2410,8 @@ def execute_training_job(
         staged_model = Path(staged_name)
         try:
             shutil.copy2(selected_weights, staged_model)
-            os.replace(staged_model, model_target)
+            from .core.filesystem import atomic_replace_with_retry
+            atomic_replace_with_retry(staged_model, model_target)
         finally:
             staged_model.unlink(missing_ok=True)
         model_copy = str(model_target.resolve())
@@ -2295,6 +2496,21 @@ def execute_training_job(
             run_name=run_name, run_dir=str(run_dir.resolve()),
             ended_utc=ended_utc, metrics=metrics, cache_cleanup=cache_cleanup, error=None,
         )
+        try:
+            from .connectors.registry import get_connector_registry_for_app_home
+            get_connector_registry_for_app_home(app_home).dispatch_event(
+                "training.completed",
+                {
+                    "job_id": str(training_job_id),
+                    "run_id": str(training_run_id),
+                    "project_id": str(training_project["id"]),
+                    "run_name": str(run_name or ""),
+                    "model_id": model_id,
+                    "epochs": int(epochs),
+                },
+            )
+        except Exception:
+            logging.getLogger(__name__).debug("Connector training.completed dispatch skipped", exc_info=True)
         _release_trainer_memory(adapter)
         return {
             "status": "completed",

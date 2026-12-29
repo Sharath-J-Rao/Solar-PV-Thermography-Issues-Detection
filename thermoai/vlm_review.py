@@ -33,6 +33,7 @@ class VLMReviewError(ValueError):
 
 @dataclass(frozen=True)
 class CropBounds:
+    """Encapsulates crop bounds state and operations."""
     left: int
     top: int
     right: int
@@ -42,14 +43,17 @@ class CropBounds:
 
     @property
     def width(self) -> int:
+        """Execute width on ``CropBounds``."""
         return self.right - self.left
 
     @property
     def height(self) -> int:
+        """Execute height on ``CropBounds``."""
         return self.bottom - self.top
 
     @property
     def effective_window(self) -> tuple[int, int, int, int]:
+        """Execute effective window on ``CropBounds``."""
         return self.render_bounds if self.render_bounds is not None else (self.left, self.top, self.right, self.bottom)
 
 
@@ -711,7 +715,9 @@ def analyze_detection_patterns(
     if provider is not None:
         caller = provider
     else:
-        caller = lambda msgs, **kw: default_chat(msgs, target="vlm", **kw)
+        def _default_vlm_caller(msgs: Any, **kw: Any) -> Any:
+            return default_chat(msgs, target="vlm", **kw)
+        caller = _default_vlm_caller
     raw_findings: list[dict[str, Any]] = []
     system = {"role": "system", "content": (
         "You are a careful vision-language reviewer for solar PV thermal inspection. Analyse only the "
@@ -919,10 +925,8 @@ class VLMReviewLedger:
     def _connect(self):
         if is_link_or_reparse_point(self.path) or (self.path.exists() and not is_regular_nonsymlink_file(self.path)):
             raise RuntimeError("VLM proposal ledger path changed to a linked or non-regular file.")
-        conn = sqlite3.connect(self.path, timeout=10.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout=10000")
-        conn.execute("PRAGMA foreign_keys=ON")
+        from .core.sqlite import open_tuned_sqlite
+        conn = open_tuned_sqlite(self.path, busy_timeout_ms=30000, wal=True, foreign_keys=True, row_factory=sqlite3.Row)
         try:
             yield conn
             if conn.in_transaction:
@@ -935,6 +939,7 @@ class VLMReviewLedger:
             conn.close()
 
     def create(self, *, conversation_id: str, job_id: str, changes: list[dict[str, Any]]) -> str | None:
+        """Execute create on ``VLMReviewLedger``."""
         canonical_conv = self._canonical_conversation_id(conversation_id)
         if not job_id or not isinstance(changes, list) or not changes:
             return None
@@ -1119,6 +1124,7 @@ class VLMReviewLedger:
     get_pattern_with_examples = get_pattern
 
     def consume(self, *, conversation_id: str, job_id: str, proposal_id: str, changes: list[dict[str, Any]]) -> None:
+        """Execute consume on ``VLMReviewLedger``."""
         self.validate(proposal_id, conversation_id=conversation_id, job_id=job_id, changes=changes, consume=True)
 
     def delete_pattern(self, project_id: str, pattern_id: str) -> bool:
@@ -1138,6 +1144,7 @@ class VLMReviewLedger:
 
     def validate(self, proposal_id: str, *, conversation_id: str, job_id: str,
                  changes: list[dict[str, Any]], consume: bool = False) -> None:
+        """Execute validate on ``VLMReviewLedger``."""
         canonical_conv = self._canonical_conversation_id(conversation_id)
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
         with self._connect() as conn:

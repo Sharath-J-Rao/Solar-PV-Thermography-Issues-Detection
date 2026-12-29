@@ -1,21 +1,36 @@
-# PENDING_TASKS.md — HelioRise (`v2.9.68.10` / `cp0126`)
+# PENDING_TASKS.md — HelioRise (`v2.11.1.1` / `cp0257`)
 
-## Active Sequential Implementation Queue
+## Active CP255 Master Implementation Queue (`v2.11.1.1`)
 
-- **Strict MCP Parent-Folder Localization (`cp0126` / `HR-126`) is COMPLETE & OFFLINE-VERIFIED (`111/111` checks PASS, `0` failed)! Even when `Auto-approve all tools (full)` is enabled, all MCP filesystem & API access (`X-SolarPV-MCP-Client: 1`) is strictly localized to `PATHS.DataParentFolder` (+ configured SolarPV workspace `SOLARPV_HOME` and `app_root` source), blocking any outside host paths, `/api/v1/browse`, `PATHS.DataParentFolder` repointing outside the parent folder, and MCP policy self-escalation!**
+> **Completed in `cp0256`–`cp0257` (`v2.11.1.1`):**
+> - **`cp0256`:** Bundled CP255 revalidation & Plug-and-Play maps; fixed `AUD-06` (VLM hierarchy whitelist), `AUD-07` (strict VLM tech normalization), and `AUD-12` (Ollama Modelfile 41-class taxonomy prompt).
+> - **`cp0257` (`v2.11.1.1` + `CP255-P1-U2`):** Bumped version to `v2.11.1.1` across all 17 versioned files; implemented `thermoai/vlm_corpus_collector.py` (stable site/scan UUID resolver, multi-site dataset discovery, idempotent strictly positive-only incremental Batch-to-VLM collector, unlimited cursor-paged SQLite ingestion, leakage-free site-level splits), registered `site_vlm_collector` in `ConnectorRegistry`, and wired a non-blocking capture stage into `inference_job_runner.py`.
 
-1. **`HR-127-CONSECUTIVE-CLEAN-AUDIT-PASS-1` | Independent Whole-Codebase Clean Verification Sweep #1 (Priority 1)**
-   - **Scope:** Because `cp0126` closed the desktop MCP parent-folder escape vector, clean-pass counter resets to `0`. Execute an independent full sweep across launchers/Docker/routes/training/inference/exports/UI/MCP toward the 2-consecutive-clean-pass completion gate.
-   - **First action to resume:** Reply `continue` to run `HR-127` (`cp0127`).
+---
 
-2. **`HR-WS14-BOOT` & `HR-P1`–`HR-P4` | Target-Host Verification on Windows WS14 & 24 GB CUDA GPU (Priority 0 on Target Hardware)**
-   - **Blockers / Environment:** Offline Linux sandbox is CPU-only (2 GiB RAM), has no `node`, no Windows PowerShell, no NVIDIA CUDA GPU, and lacks preinstalled `pytest`/`fastapi`/`mcp`/`rasterio`/`onnxruntime`/`ultralytics`/`ruff`/`mypy`.
-   - **Acceptance Criteria:**
-     1. Extract `HelioRise_v2.9.68.10_cp0126.zip` on WS14, set `DataParentFolder` in **Settings → General & Paths**, lock **Auto-approve all tools (full)**, and click **Run Tests → Run All Tests** (`0` failed / `0` errors across full wheelhouse + `tests/test_mcp_server.py` 98 tools).
-     2. Run Ruff/Mypy/Node JS syntax checks and 24 GB CUDA GPU acceptance (`GPU / CUDA, Preflight & Training Acceptance`).
+### Priority 0 — User Decision Still Open (`tests/` Frozen Per Section 19)
+
+1. **`DECISION-03` (`AUD-01` vs Frozen `tests/test_v2_9_67_38:171`) | Legacy `VLMTrainingManager` Positive-Only Scope**
+   - **Status:** New `SiteVLMCorpusCollector` (`cp0257`) is strictly `positive_only=True` by default while legacy `VLMTrainingManager.prepare_workspace()` remains backward-compatible with frozen `test_v2_9_67_38:171`. Confirm keeping this split (recommended) or explicitly authorize updating `test_v2_9_67_38`.
+
+---
+
+### Priority 1 — Next Autonomous CP255 Implementation Units (Phase 1 -> Phase 2)
+
+2. **`CP255-P1-U3` (`cp0258` — `AUD-05`, `AUD-08`, `AUD-09`, `AUD-10`, `AUD-26`) | Pre-Consolidation Raw Class Capture, Automatic Local Site Memory & Shared Accelerator Queue for VLM Training**
+   - **First action to resume:** Reply `continue` for `cp0258`.
+3. **`CP255-P2` (`AUD-19`, Option 2 Nearest-Image/Raw-Pixel Markers/Radiometry, QGIS GeoJSON Quality Engine)**
+
+---
+
+### Priority 2 — Verification Sweeps & Target-Host Gates
+
+4. **`PEND-09` | Two Consecutive Post-Edit Independent Clean Verification Sweeps (`0/2` — Reset After `cp0257`)**
+5. **`PEND-08` (`HR-WS14-BOOT`, `HR-P1`–`HR-P4`, `M-04`, `M-12`) | Windows WS14 Full Pytest (`271` Suites), Live Browser 1700% Canvas Check, 24 GB CUDA GPU/YOLOE Recovery Recall & Official Linters**
+6. **`REV33-CANVAS-01` (Node/npm split frontend) & `REM-01a` (thin `.bat` wrappers).**
 
 ---
 
 ## Deferred Future-Version Tasks (Explicitly Excluded From This Build)
 
-- **`HR-98` (`HR-98-DEFER-VLM-MACRO-SCANNER`) | String / Tracker / Combiner-Box Offline VLM Macro Scanner — `DEFERRED (Future Version — Keep Out of This Build)`**
+- **`HR-98` (`HR-98-DEFER-VLM-MACRO-SCANNER`, alias `HR-130-DEFER-VLM-MACRO-SCANNER`) | String / Tracker / Combiner-Box Offline VLM Macro Scanner — `DEFERRED (Future Version — Keep Out of This Build)`**

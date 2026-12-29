@@ -21,6 +21,7 @@ MISSED_DIAGNOSTICS_JSONL_NAME = "missed_detections_diagnostics.jsonl"
 
 
 def missed_diagnostics_log_paths(app_home: Path) -> tuple[Path, Path]:
+    """Execute missed diagnostics log paths."""
     log_dir = Path(app_home) / "logs"
     return log_dir / MISSED_DIAGNOSTICS_LOG_NAME, log_dir / MISSED_DIAGNOSTICS_JSONL_NAME
 
@@ -236,8 +237,14 @@ def _optional_low_conf_model_probe(
         canvas[:ch, :cw] = patch_rgb[:ch, :cw]
 
         adapter = YOLO26OBBAdapter(YOLO26OBBConfig(imgsz=(side, side), device="cpu"))
-        adapter.load_Inference_model(wp) if hasattr(adapter, "load_Inference_model") else adapter.load(wp)
-        raw_preds = adapter.predict(canvas, conf=0.02, iou=0.60)
+        try:
+            adapter.build_model(wp, strict_variant=False)
+            raw_preds = adapter.predict(canvas, conf=0.02, iou=0.60)
+        finally:
+            try:
+                adapter.close()
+            except Exception:
+                logging.getLogger(__name__).debug("Low-conf probe adapter cleanup skipped", exc_info=True)
         wx0, wy0 = patch_origin
         norm_mod = normalize_module_type(module_type, allow_mixed=True)
         excluded_names = MODULE_TYPE_EXCLUDED_CLASS_NAMES.get(norm_mod, frozenset())
@@ -267,7 +274,8 @@ def _optional_low_conf_model_probe(
                 if best_hit is None or cand["probe_confidence"] > best_hit["probe_confidence"]:
                     best_hit = cand
         return best_hit
-    except Exception:
+    except Exception as exc:
+        logging.getLogger(__name__).warning("Optional low-confidence model probe failed for %s: %s", wp, exc, exc_info=True)
         return None
 
 
@@ -656,10 +664,10 @@ def check_issue_in_raw_images(
     eff_cal_path = str(calibration_path or req.get("calibration_path") or "").strip() or None
     eff_cal_crs = str(calibration_crs or req.get("calibration_crs") or "").strip() or None
 
-    near_paths: tuple[str, ...] = ()
+    _near_paths: tuple[str, ...] = ()
     near_markers: tuple[dict[str, Any], ...] = ()
     if registered_frames:
-        near_paths, near_markers = project_ortho_box_to_nearest_raw_frames(polygon, registered_frames, top_k=4)
+        _near_paths, near_markers = project_ortho_box_to_nearest_raw_frames(polygon, registered_frames, top_k=4)
         near_markers = tuple(m for m in near_markers if m.get("inside_frame") and m.get("image_path"))
 
     newly_registered_count = 0
@@ -726,7 +734,7 @@ def check_issue_in_raw_images(
                             newly_registered_count += 1
             if dynamic_regs:
                 registered_frames = registered_frames + dynamic_regs
-                near_paths, near_markers = project_ortho_box_to_nearest_raw_frames(polygon, registered_frames, top_k=4)
+                _near_paths, near_markers = project_ortho_box_to_nearest_raw_frames(polygon, registered_frames, top_k=4)
                 near_markers = tuple(m for m in near_markers if m.get("inside_frame") and m.get("image_path"))
 
     if not near_markers:

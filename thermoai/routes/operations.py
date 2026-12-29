@@ -10,6 +10,7 @@ from fastapi import APIRouter, HTTPException, Response
 
 def build_router(*, state: Any, store: Any, version: str, deploy_mode: str,
                  schema_version: str, recovered_jobs: int) -> APIRouter:
+    """Execute build router."""
     router = APIRouter(prefix="/api/v1", tags=["operations"])
 
     @router.get("/metrics", response_class=Response)

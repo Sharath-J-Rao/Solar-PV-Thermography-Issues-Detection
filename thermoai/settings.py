@@ -15,6 +15,7 @@ import os
 import logging
 import threading
 from pathlib import Path
+from .core.filesystem import atomic_replace_with_retry
 from typing import Any
 
 
@@ -23,6 +24,7 @@ class SettingsError(ValueError):
 
 
 def F(key, label, typ, default, hint="", **kw):
+    """Execute f."""
     return {"key": key, "label": label, "type": typ, "default": default, "hint": hint, **kw}
 
 
@@ -122,6 +124,10 @@ SCHEMA: list[dict[str, Any]] = [
                 F("Cache", "Cache", "select", "False", "Cache images to RAM/disk", options=["False", "True", "ram", "disk"]),
                 F("CopyPasteMode", "Copy-paste mode", "select", "flip", "Strategy when copy-paste > 0",
                   options=["flip", "mixup"], arg="copy_paste_mode"),
+                F("Cls_PW", "Positive class BCE weight", "float", 1.45,
+                  "Positive-anchor recall multiplier inside _MaskAwareBCE", min=0.5, max=4.0, wired=True),
+                F("IncompleteIgnoreThresh", "Incomplete-label ignore prob", "float", 0.35,
+                  "Sigmoid cutoff for ignoring unmarked positive-tile anchors", min=0.20, max=0.90, wired=True),
                 F("TrainDevice", "Train device", "select", "auto", "Overrides Device above when not 'auto'", options=_DEVICES),
             ]},
         ],
@@ -155,6 +161,21 @@ SCHEMA: list[dict[str, Any]] = [
                 F("FastBatchLightweightZip", "Fast batch lightweight ZIP export", "bool", True,
                   "Write GeoJSON, KML, CSV, and manifest immediately during Batch Folder runs without blocking the GPU queue on 500 crop JPEGs (full image ZIP builds automatically on download).",
                   wired=True),
+                F("AutoCreateExportZip", "Auto-create .zip export after detection", "bool", False,
+                  "Disabled by default so .zip archives are created strictly on demand when requested or downloaded (prevents accumulating old .zip files on disk).",
+                  wired=True),
+                F("AutoYoloePass2", "Auto-run YOLOE-26 Pass-2", "bool", True,
+                  "Automatically run full-orthomosaic YOLOE-26 visual-prompt Pass-2 + FP Gates A–C after Pass-1 YOLO26-OBB unless explicitly disabled per job or in Modules & Connectors.",
+                  wired=True),
+                F("YoloeAutoDownload", "Auto-download YOLOE-26 weights", "bool", True,
+                  "Automatically download missing official YOLOE-26 visual-prompt weights (yoloe-26s-seg.pt) into models/yoloe on first run.",
+                  wired=True),
+                F("YoloeWeights", "YOLOE-26 visual-prompt weights", "str", "yoloe-26s-seg.pt",
+                  "Default YOLOE-26 visual-prompt weights filename or local .pt path (*-seg.pt; prompt-free *-seg-pf.pt rejected).",
+                  wired=True),
+                F("YoloeMaxPromptsPerClass", "YOLOE-26 max prompts per class", "int", 5,
+                  "Number of spatially dispersed Pass-1 positive exemplars per class passed to YOLOE-26 Pass-2 (1–12).",
+                  min=1, max=12, wired=True),
             ]},
         ],
     },
@@ -163,13 +184,18 @@ SCHEMA: list[dict[str, Any]] = [
         "groups": [
             {"title": "Provider", "fields": [
                 F("Provider", "AI provider", "select", "openai",
-                  "Used by the built-in AI Advisor tab when no SOLARPV_AI_* environment variables are set.",
-                  options=["openai", "gemini", "anthropic"]),
+                  "Used by the built-in AI Advisor & Autonomous Copilot when no SOLARPV_AI_* environment variables are set.",
+                  options=["openai", "gemini", "anthropic", "local"], wired=True),
                 F("Model", "AI model", "str", "",
-                  'Model name for the selected provider (e.g. "gpt-4o-mini", "gemini-2.5-flash", "claude-sonnet-5").'),
+                  'Model name for the selected provider (e.g. "gpt-4o-mini", "gemini-2.5-flash", "claude-sonnet-4-20250514", or local Ollama model).',
+                  wired=True),
+                F("BaseUrl", "AI base URL (optional / custom gateway / local)", "str", "",
+                  "Optional custom OpenAI-compatible or local Ollama endpoint (e.g. http://127.0.0.1:11434/v1). Leave blank for default cloud endpoint.",
+                  wired=True),
                 F("ApiKey", "AI API key", "secret", "",
                   "Stored encrypted on disk in its own file, separate from this settings file -- never written here in "
-                  "plain text. Leave the mask unchanged to keep the current key; clear the field and save to remove it."),
+                  "plain text. Leave the mask unchanged to keep the current key; clear the field and save to remove it.",
+                  wired=True),
             ]},
             {"title": "MCP automation (Antigravity / IDE)", "fields": [
                 F("McpUnattendedLocalAutoApprove", "Allow unattended local MCP automation (AFK mode)", "bool", False,
@@ -201,17 +227,30 @@ SCHEMA: list[dict[str, Any]] = [
         "id": "VLM", "title": "Vision-Language Model (VLM — Qwen3-VL 24GB GPU Ready)", "accent": "#a855f7", "page": "settings",
         "groups": [
             {"title": "VLM provider & Qwen3-VL A/B comparison", "fields": [
+                F("BackendMode", "VLM backend mode", "select", "auto",
+                  "Unified VLM routing mode: 'auto' uses Provider below, 'local' forces local Ollama/vLLM, 'cloud' forces cloud API key (ignoring loopback BaseUrl), 'hybrid' tries Local Primary first and falls back to Cloud Fallback on error/timeout.",
+                  options=["auto", "local", "cloud", "hybrid"], wired=True),
                 F("Provider", "VLM provider", "select", "local",
                   "Dedicated Stage-2 vision auditor — strictly separate from AI Advisor. Choose 'local' for Ollama / vLLM / LM Studio (recommended on 24GB GPU: qwen3-vl:8b-instruct at ~8-12GB VRAM, or qwen3-vl:32b-instruct 4-bit sequential) or cloud vision APIs.",
-                  options=["openai", "gemini", "anthropic", "local"]),
+                  options=["openai", "gemini", "anthropic", "local"], wired=True),
                 F("Model", "Primary VLM model", "str", "",
-                  'Primary vision model (24GB GPU sweet spot: "qwen3-vl:8b-instruct" or "Qwen/Qwen3-VL-8B-Instruct"; 32B teacher: "qwen3-vl:32b-instruct" or "Qwen/Qwen3-VL-32B-Instruct").'),
+                  'Primary vision model (24GB GPU sweet spot: "qwen3-vl:8b-instruct" or "Qwen/Qwen3-VL-8B-Instruct"; cloud: "gemini-2.5-flash", "gpt-4o", "claude-sonnet-4-20250514").',
+                  wired=True),
                 F("CompareModel", "Comparison VLM model (8B vs 32B A/B test)", "str", "",
-                  'Optional secondary VLM model on the same endpoint (e.g. "qwen3-vl:32b-instruct" when primary is "qwen3-vl:8b-instruct") for 1-click side-by-side accuracy & latency comparison.'),
+                  'Optional secondary VLM model on the same endpoint (e.g. "qwen3-vl:32b-instruct" when primary is "qwen3-vl:8b-instruct") for 1-click side-by-side accuracy & latency comparison.',
+                  wired=True),
                 F("BaseUrl", "VLM base URL (optional / local)", "str", "",
-                  "Local or custom OpenAI-compatible endpoint (e.g. http://127.0.0.1:11434/v1 for Ollama, http://127.0.0.1:8000/v1 for vLLM, or https://... gateway). Leave blank for default."),
+                  "Local or custom OpenAI-compatible endpoint (e.g. http://127.0.0.1:11434/v1 for Ollama, http://127.0.0.1:8000/v1 for vLLM, or https://... gateway). Leave blank for default.",
+                  wired=True),
+                F("CloudFallbackProvider", "Hybrid cloud fallback provider", "select", "gemini",
+                  "Used automatically as secondary fallback when VLM BackendMode is set to 'hybrid' and the local VLM is offline or overloaded.",
+                  options=["gemini", "openai", "anthropic"], wired=True),
+                F("CloudFallbackModel", "Hybrid cloud fallback model", "str", "gemini-2.5-flash",
+                  'Cloud vision model used when BackendMode is "hybrid" (e.g. "gemini-2.5-flash", "gpt-4o", "claude-sonnet-4-20250514").',
+                  wired=True),
                 F("ApiKey", "VLM API key", "secret", "",
-                  "Stored encrypted on disk in its own SecretStore file, separate from user_settings.json and AI Advisor. Optional when Provider is 'local' on localhost/127.0.0.1."),
+                  "Stored encrypted on disk in its own SecretStore file, separate from user_settings.json and AI Advisor. Optional when Provider is 'local' on localhost/127.0.0.1.",
+                  wired=True),
             ]},
             {"title": "Qwen3-VL spatial grounding (bbox_2d) & dynamic resolution", "fields": [
                 F("EnableBBox2D", "Direct bounding-box output (bbox_2d 0–1000)", "bool", True,
@@ -221,6 +260,13 @@ SCHEMA: list[dict[str, Any]] = [
                 F("MaxPixels", "Dynamic visual pixel budget (max H×W)", "int", 1048576,
                   "Maximum pixel area (H×W) per crop/image sent to VLM (1048576 = ~1024×1024 equivalent at arbitrary aspect ratio; lower to 589824 if running 32B-4bit on 24GB VRAM).",
                   min=131072, max=4194304, wired=True),
+                F("AutoReviewEnabled", "Auto VLM Review before GeoJSON export", "bool", True,
+                  "Automatically run guarded Gate-D VLM verification on flagged detections before writing GeoJSON exports when a VLM provider is configured.", wired=True),
+                F("AutoGateMode", "Auto VLM gate mode", "select", "smart",
+                  "'smart' (default) checks Doubtful Queue (Pass-1 borderline 0.20–0.55 + YOLOE Pass-2) AND high-confidence Pass-1 confusion classes (diode_failure vs substring_short_circuit, hotspot, module_failure); 'doubtful_only' checks Doubtful Queue only to save quota; 'all' checks every detection.",
+                  options=["smart", "doubtful_only", "all"], wired=True),
+                F("FallbackToCopilotKey", "Reuse AI Advisor API key when dedicated VLM key is empty", "bool", False,
+                  "When enabled, cloud VLM calls can securely reuse the encrypted AI Co-Pilot API key if VLM.ApiKey is left blank.", wired=True),
             ]},
         ],
     },
@@ -324,6 +370,7 @@ FIELDS = _fields()
 
 
 def defaults() -> dict[str, dict[str, Any]]:
+    """Execute defaults."""
     return {sid: {k: f["default"] for k, f in fs.items()} for sid, fs in FIELDS.items()}
 
 
@@ -401,7 +448,7 @@ class SettingsStore:
             # Keep the damaged file for diagnosis and recover with safe defaults.
             backup = self.path.with_name(f"{self.path.name}.corrupt-{os.getpid()}")
             try:
-                os.replace(self.path, backup)
+                atomic_replace_with_retry(self.path, backup)
             except OSError:
                 logging.warning("Could not move corrupt settings file %s aside; defaults will be used.", self.path, exc_info=True)
             return data
@@ -409,7 +456,7 @@ class SettingsStore:
             # Preserve structurally invalid JSON (for example, a list at the root) for diagnosis.
             backup = self.path.with_name(f"{self.path.name}.invalid-{os.getpid()}")
             try:
-                os.replace(self.path, backup)
+                atomic_replace_with_retry(self.path, backup)
             except OSError:
                 logging.warning("Could not move structurally invalid settings file %s aside; defaults will be used.", self.path, exc_info=True)
             return data
@@ -424,10 +471,12 @@ class SettingsStore:
         return data
 
     def get(self) -> dict[str, dict[str, Any]]:
+        """Execute get on ``SettingsStore``."""
         with self._lock:
             return self._read()
 
     def update(self, patch: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        """Execute update on ``SettingsStore``."""
         with self._lock:
             data = self._read()
             clean: dict[str, dict[str, Any]] = {}
@@ -444,6 +493,7 @@ class SettingsStore:
             return data
 
     def reset(self, sections: list[str] | None = None) -> dict[str, dict[str, Any]]:
+        """Execute reset on ``SettingsStore``."""
         with self._lock:
             data = self._read()
             base = defaults()
@@ -469,7 +519,7 @@ class SettingsStore:
                 os.fsync(handle.fileno())
             if is_link_or_reparse_point(self.path):
                 raise SettingsError("Settings destination changed to a symbolic link before save.")
-            os.replace(tmp, self.path)
+            atomic_replace_with_retry(tmp, self.path)
         except OSError as exc:
             raise SettingsError(f"Could not save settings to {self.path}: {exc}") from exc
         finally:
@@ -480,6 +530,7 @@ class SettingsStore:
 
 
 def apply_preset(store: SettingsStore, name: str) -> dict[str, dict[str, Any]]:
+    """Execute apply preset."""
     if name not in PRESETS:
         raise SettingsError(f"Unknown preset: {name}")
     return store.update({"TRAINING": {"TimeLimit": 0.0, **PRESETS[name]}})

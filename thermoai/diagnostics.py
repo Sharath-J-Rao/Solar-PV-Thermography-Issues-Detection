@@ -141,7 +141,8 @@ def _database_diagnostics(database_path: Path) -> dict[str, Any]:
         # re-check after the read-only connection closes to detect a path swap.
         with open_regular_file_verified(database_path) as identity_stream:
             opened_identity = os.fstat(identity_stream.fileno())
-        connection = sqlite3.connect(database_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
+        from .core.sqlite import open_tuned_sqlite
+        connection = open_tuned_sqlite(database_path, busy_timeout_ms=30000, wal=False, read_only=True, row_factory=None)
         try:
             result["integrity"] = connection.execute("PRAGMA integrity_check").fetchone()[0]
             result["foreign_key_violations"] = len(connection.execute("PRAGMA foreign_key_check").fetchall())
@@ -290,7 +291,8 @@ def build_support_bundle(app_home: str | Path, database_path: str | Path, app_ve
                     archive.writestr(f"logs/{index:02d}-{path.name}.tail", _read_log_tail(path, home))
             if temporary_zip.stat().st_size > SUPPORT_MAX_BUNDLE_BYTES:
                 raise RuntimeError("Generated support bundle exceeds the 8 MiB safety limit.")
-            os.replace(temporary_zip, output_path)
+            from .core.filesystem import atomic_replace_with_retry
+            atomic_replace_with_retry(temporary_zip, output_path)
         finally:
             temporary_zip.unlink(missing_ok=True)
     finally:

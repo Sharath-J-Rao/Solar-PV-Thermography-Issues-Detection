@@ -1,0 +1,213 @@
+{
+  "schema_version": "1.1.0",
+  "description": "Curated thermal-only visual prompt bank and IEC 62446 / SenseHawk remediation metadata for YOLOE-26 Pass-2 & Gate-D VLM Review. Never use text prompts on thermal orthomosaics.",
+  "iec_62446_delta_t_severity3_c": 40.0,
+  "negative_prompt_classes": [
+    {
+      "name": "neg_ground_track",
+      "description": "Warm bare desert soil, vehicle tire ruts, rocks, and drainage trenches"
+    },
+    {
+      "name": "neg_scrub_shadow",
+      "description": "Scrub bushes, fence posts, and diffuse ground shadow boundaries"
+    },
+    {
+      "name": "neg_rack_glare",
+      "description": "Specular sunlight reflection off metal racking, torque tubes, and inverter roofs"
+    }
+  ],
+  "technologies": {
+    "crystalline_silicon": {
+      "priority_1": [
+        {
+          "class_name": "string_failure",
+          "label": "String Hot",
+          "remediation": "Inspect cabling, connectors, and fuses in string combiner box or inverter disconnect; check widespread shading."
+        },
+        {
+          "class_name": "module_failure",
+          "label": "Module Hot",
+          "remediation": "Check module open-circuit state, inverter operation, cabling, connectors, and fuses."
+        },
+        {
+          "class_name": "string_reverse_polarity",
+          "label": "String Short Circuit",
+          "remediation": "Inspect string wiring, combiner box, and inverter connections; confirm with qualified electrical tests."
+        },
+        {
+          "class_name": "tracker_malfunction",
+          "label": "Tracker Malfunction",
+          "remediation": "Check tracker motor and tracker controller communication."
+        },
+        {
+          "class_name": "missing_module",
+          "label": "Missing Module",
+          "remediation": "Install replacement module to restore string continuity and intended power output."
+        },
+        {
+          "class_name": "cracked_modules",
+          "label": "Cracked Module",
+          "remediation": "Visually inspect for glass/cell cracks and replace damaged module to prevent power loss and safety hazards."
+        }
+      ],
+      "priority_2": [
+        {
+          "class_name": "diode_failure",
+          "label": "Bypass Diode Active",
+          "remediation": "Check cables, connections, or replace diode/module (1/3, 2/3, or full module homogeneously heated)."
+        },
+        {
+          "class_name": "substring_short_circuit",
+          "label": "Substring Short Circuit",
+          "remediation": "Test bypass diodes under reverse bias; replace module if diode replacement is not possible."
+        },
+        {
+          "class_name": "potential_induced_degradation",
+          "label": "PID",
+          "remediation": "Evaluate DC negative grounding at inverter to prevent negative string voltages, or replace affected modules."
+        },
+        {
+          "class_name": "module_reverse_polarity",
+          "label": "Module Short-Circuit",
+          "remediation": "Check module and cabling; perform electrical measurements to confirm short and replace immediately (fire hazard)."
+        },
+        {
+          "class_name": "junction_box_hot",
+          "label": "Junction Box Hot",
+          "remediation": "Level-2 thermography review by PV specialist; observe high-voltage safety."
+        },
+        {
+          "class_name": "central_harness_hot",
+          "label": "Central Harness Hot",
+          "remediation": "Inspect and tighten connections at central harness on either side of tracker drive post; replace damaged harness to prevent fire."
+        },
+        {
+          "class_name": "central_busbar_hot",
+          "label": "Central Busbar Hot",
+          "remediation": "Perform electrical tests to pinpoint high resistance/current concentration along central busbar; replace module if needed."
+        },
+        {
+          "class_name": "hotspot",
+          "label": "Hotspot",
+          "remediation": "Perform field visual/thermal check for soiling, shading, or physical cell/module damage."
+        },
+        {
+          "class_name": "shade_induced_module_short_circuit",
+          "label": "Shade-Induced Hotspot",
+          "remediation": "Identify and remove the external shading/obstruction affecting the shaded half-cell module section."
+        },
+        {
+          "class_name": "to_be_investigated",
+          "label": "To be Investigated",
+          "remediation": "Conduct Level-2 on-site visual and electrical inspection of junction box and module midline."
+        }
+      ],
+      "priority_3": [
+        {
+          "class_name": "dirt",
+          "label": "Dirt",
+          "remediation": "Implement a regular cleaning schedule to remove dust, bird droppings, and surface debris."
+        },
+        {
+          "class_name": "shadow",
+          "label": "Shadow",
+          "remediation": "Identify shading obstruction and distinguish temporary shadows from persistent array shading."
+        },
+        {
+          "class_name": "vegetation",
+          "label": "Vegetation",
+          "remediation": "Implement regular vegetation management to trim or remove obstructing grass/plants."
+        }
+      ],
+      "prompts": []
+    },
+    "thin_film": {
+      "iec_classes": [
+        {
+          "class_name": "string_failure",
+          "label": "String Hot",
+          "severity": 2,
+          "remediation": "Check disconnected cable/wiring, blown fuse, or combiner/inverter disconnect (100% string power loss)."
+        },
+        {
+          "class_name": "module_failure",
+          "label": "Module Hot",
+          "severity": 2,
+          "remediation": "Inspect open-circuit module cabling, blown fuse, or damaged module (100% module power loss)."
+        },
+        {
+          "class_name": "tracker_malfunction",
+          "label": "Tracker Malfunction",
+          "severity": 2,
+          "remediation": "Check tracker motor or tracker controller communication (33-66% power loss depending on stuck angle)."
+        },
+        {
+          "class_name": "full_edge_cell_hot",
+          "label": "Full Edge Cell Hot",
+          "severity": 2,
+          "remediation": "Field inspection per Annexure 1 (0-90% impact) to separate benign Light Visible Through Scribes from warrantable cracks/voids."
+        },
+        {
+          "class_name": "partial_edge_cell_hot",
+          "label": "Partial Edge Cell Hot",
+          "severity": 2,
+          "remediation": "Field inspection per Annexure 1 (1/3rd or 2/3rd edge cell heated; 0-90% module capacity impact)."
+        },
+        {
+          "class_name": "full_interior_cell_hot",
+          "label": "Full Interior Cell Hot",
+          "severity": 2,
+          "remediation": "Field inspection per Annexure 1 (0-90% impact) to verify warrantable defect vs cosmetic scribe visibility."
+        },
+        {
+          "class_name": "partial_interior_cell_hot",
+          "label": "Partial Interior Cell Hot",
+          "severity": 2,
+          "remediation": "Field inspection per Annexure 1 (0-90% module capacity impact)."
+        },
+        {
+          "class_name": "centre_brace_hot",
+          "label": "Center Brace Hot",
+          "severity": 2,
+          "remediation": "Inspect central busbar electrical connections for abnormal heating (0-90% module capacity impact)."
+        },
+        {
+          "class_name": "end_brace_hot",
+          "label": "End Brace Hot",
+          "severity": 2,
+          "remediation": "Inspect edge busbar electrical connections for abnormal heating (0-90% module capacity impact)."
+        },
+        {
+          "class_name": "to_be_investigated",
+          "label": "To be Investigated (TBI)",
+          "severity": 2,
+          "remediation": "Field inspection per Annexure 1 for non-standard thermal signatures (0-100% module capacity impact)."
+        },
+        {
+          "class_name": "vegetation",
+          "label": "Vegetation",
+          "severity": 1,
+          "remediation": "Verify in visual map and clear obstructing vegetation (loss proportional to shaded area %)."
+        }
+      ],
+      "annexure_1_subcategories": [
+        "Breakage - Backglass",
+        "Breakage - Front Glass",
+        "P4 Major-cracked",
+        "P4 Major",
+        "P4 Medium",
+        "P4 Minor",
+        "Damaged Connector",
+        "ARC Variation",
+        "Film Scratches",
+        "Acid Splash",
+        "Light Visible Through Scribes (benign cosmetic, non-warrantable)",
+        "Small Voids - Film Side",
+        "Small Voids - Sunny Side",
+        "SET on Sunny Side",
+        "Soiling"
+      ],
+      "prompts": []
+    }
+  }
+}

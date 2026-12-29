@@ -1,7 +1,6 @@
 """Dedicated GPU telemetry, dataset inspection, YOLO-OBB->VLM conversion, and VLM/YOLO evaluation module (`HR-119`)."""
 from __future__ import annotations
 
-from datetime import datetime, timezone
 import json
 import logging
 import math
@@ -15,13 +14,12 @@ from PIL import Image
 
 from .config import DEFAULT_CLASSES_PATH, load_class_map
 from .filesystem import is_link_or_reparse_point, is_regular_nonsymlink_file
+from .core.time_utils import utc_now_iso as _utc_now_iso
 
 logger = logging.getLogger(__name__)
 _IMG_EXTS = frozenset({".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"})
 
 
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
 def collect_gpu_status(*, store: Any | None = None) -> dict[str, Any]:
@@ -92,10 +90,28 @@ def collect_gpu_status(*, store: Any | None = None) -> dict[str, Any]:
     except (OSError, subprocess.SubprocessError):
         logger.debug("nvidia-smi unavailable in current environment")
 
-    if store is not None and hasattr(store, "list_active_jobs"):
+    if store is not None:
         try:
-            active = store.list_active_jobs() or []
-            info["active_queue_jobs"] = len(active)
+            if hasattr(store, "list_active_jobs"):
+                active = store.list_active_jobs() or []
+                info["active_queue_jobs"] = len(active)
+            elif hasattr(store, "get_accelerator_queue"):
+                q_snap = store.get_accelerator_queue(limit=250) or {}
+                if isinstance(q_snap, dict):
+                    if isinstance(q_snap.get("items"), list):
+                        info["active_queue_jobs"] = len(q_snap["items"])
+                    elif isinstance(q_snap.get("jobs"), list):
+                        info["active_queue_jobs"] = len(q_snap["jobs"])
+                    elif isinstance(q_snap.get("total"), int):
+                        info["active_queue_jobs"] = int(q_snap["total"])
+                    else:
+                        info["active_queue_jobs"] = (
+                            len(q_snap.get("running") or q_snap.get("active") or [])
+                            + len(q_snap.get("queued") or [])
+                        )
+            elif hasattr(store, "list_active_worker_jobs"):
+                active = store.list_active_worker_jobs() or []
+                info["active_queue_jobs"] = len(active)
         except Exception:
             logger.debug("Active job count skipped during GPU status probe", exc_info=True)
     return info
@@ -260,6 +276,7 @@ def prepare_vlm_dataset_from_yolo_obb(
                 cid = int(toks[0])
                 vals = [float(v) for v in toks[1:]]
             except ValueError:
+                logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/mcp_vlm_eval.py:263", exc_info=True)
                 continue
             if cid not in by_id or not all(math.isfinite(v) for v in vals):
                 continue

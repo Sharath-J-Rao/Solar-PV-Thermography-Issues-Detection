@@ -4,19 +4,21 @@ import logging
 
 import hashlib
 import os
-import uuid
 from dataclasses import dataclass, replace
 from pathlib import Path
+
+from .bundle_paths import resolve_bundled_path
 from typing import Any
 
 import numpy as np
 
-from .config import ClassMap, load_class_map, validate_class_names
+from .config import ClassMap, load_class_map, load_legacy_v1_class_map, validate_class_names
 from .filesystem import sha256_file
 from .obb import OBBDetection, deduplicate_detections, xywha_to_polygon
 
 
 class YOLO26OBBError(RuntimeError):
+    """Domain exception raised for yolo26 obberror failures."""
     pass
 
 
@@ -72,8 +74,6 @@ def _load_ultralytics_runtime():
 
 
 
-from .bundle_paths import resolve_bundled_path
-
 DEFAULT_CLASSES_PATH = resolve_bundled_path("config", "classes.json")
 
 
@@ -88,7 +88,7 @@ def resolve_yolo26_obb_yaml(variant: str = "yolo26m-obb") -> tuple[Path, str]:
     """Resolve the official upstream YOLO26 OBB YAML from the pinned Ultralytics package."""
     if variant not in SUPPORTED_VARIANTS:
         raise YOLO26OBBError(f"Unsupported YOLO26 OBB variant: {variant!r}")
-    ultralytics, check_yaml, _version = _load_ultralytics_runtime()
+    _ultralytics, check_yaml, _version = _load_ultralytics_runtime()
     yaml_path = Path(check_yaml(_base_yaml_name(variant)))
     if not yaml_path.is_file():
         raise YOLO26OBBError(f"Resolved YAML does not exist: {yaml_path}")
@@ -277,6 +277,7 @@ def _resolve_local_pretrained_obb_weights(variant: str, search_dirs: list[Path])
         try:
             cand = (Path(folder).expanduser() / filename).resolve()
         except OSError:
+            logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/yolo26_obb.py:280", exc_info=True)
             continue
         if cand in seen:
             continue
@@ -328,6 +329,7 @@ def _resolve_or_download_pretrained_obb_weights(
 
 @dataclass(frozen=True)
 class YOLO26OBBConfig:
+    """Encapsulates yolo26 obbconfig state and operations."""
     variant: str = "yolo26m-obb"
     imgsz: tuple[int, int] = (1024, 1024)  # (height, width); official YOLO26-OBB scale
     rect: bool = False
@@ -340,6 +342,8 @@ class YOLO26OBBConfig:
     hotspot_mining: bool = False
     incomplete_label_ignore: bool = False
     incomplete_label_warmup_epochs: int | None = None
+    incomplete_ignore_thresh: float = 0.35
+    cls_pos_weight: float = 1.45
     freeze_bn_stats: bool = False
     one_cycle_lr: bool = False
     one_cycle_pct_start: float = 0.25
@@ -384,6 +388,7 @@ class SEChannelAttention(_SEModuleBase):  # type: ignore[misc]
     def forward(self, x: Any) -> Any:
         # Pool HxW -> 1x1 in native x.dtype first, then align the tiny (B, C, 1, 1) vector to each 1x1 Conv2d's
         # bias/weight dtype & device so FP16 (`c10::Half`), BF16, and FP32 inputs work with or without autocast.
+        """Execute forward on ``SEChannelAttention``."""
         pooled = self.fc[0](x)
         conv1 = self.fc[1]
         w1 = conv1.weight
@@ -477,6 +482,7 @@ def attach_se_attention(yolo_model: Any, *, reduction: int = 16) -> bool:
 
 @dataclass(frozen=True)
 class ModelReleaseMetadata:
+    """Encapsulates model release metadata state and operations."""
     variant: str
     ultralytics_version: str
     yaml_path: str
@@ -542,12 +548,8 @@ class YOLO26OBBAdapter:
         digest = hashlib.sha256(yaml_text.encode("utf-8")).hexdigest()[:16]
         target = self.model_yaml_dir / f"{self.config.variant}_{digest}.yaml"
         if not target.is_file() or target.read_text(encoding="utf-8") != yaml_text:
-            temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.writing")
-            try:
-                temporary.write_text(yaml_text, encoding="utf-8")
-                os.replace(temporary, target)
-            finally:
-                temporary.unlink(missing_ok=True)
+            from .core.filesystem import atomic_write_text
+            atomic_write_text(target, yaml_text, mode=0o644)
         self.generated_yaml_path = target.resolve()
         return self.generated_yaml_path
 
@@ -694,7 +696,7 @@ class YOLO26OBBAdapter:
             checkpoint_names = self.class_names
             compatible_legacy = False
             if checkpoint_names != self.class_names_expected:
-                legacy = load_class_map(DEFAULT_CLASSES_PATH.with_name("classes_v1.json"))
+                legacy = load_legacy_v1_class_map()
                 legacy_names = [legacy.model_by_index[i]["name"] for i in range(len(legacy.model_by_index))]
                 compatible_legacy = (
                     checkpoint_names == legacy_names
@@ -744,6 +746,8 @@ class YOLO26OBBAdapter:
                 "nwd_loss": bool(self.config.nwd_loss),
                 "hotspot_mining": self.config.hotspot_mining,
                 "incomplete_label_ignore": bool(self.config.incomplete_label_ignore),
+                "incomplete_ignore_thresh": max(0.20, min(0.90, float(getattr(self.config, "incomplete_ignore_thresh", 0.35) or 0.35))),
+                "cls_pos_weight": max(0.5, min(4.0, float(getattr(self.config, "cls_pos_weight", 1.45) or 1.45))),
                 "incomplete_label_warmup_epochs": (
                     None
                     if self.config.incomplete_label_warmup_epochs is None
@@ -809,6 +813,8 @@ class YOLO26OBBAdapter:
                         logging.getLogger(__name__).debug("FP32 Attention wrapper skipped for opt-in FP16 inference", exc_info=True)
             self.model.model._nwd_loss_weight = 0.25 if self.config.nwd_loss else 0.0
             self.model.model._incomplete_label_ignore = bool(self.config.incomplete_label_ignore)
+            self.model.model._incomplete_ignore_thresh = max(0.20, min(0.90, float(getattr(self.config, "incomplete_ignore_thresh", 0.35) or 0.35)))
+            self.model.model._cls_pos_weight = max(0.5, min(4.0, float(getattr(self.config, "cls_pos_weight", 1.45) or 1.45)))
             if self.config.incomplete_label_warmup_epochs is not None:
                 self.model.model._incomplete_label_warmup_epochs = max(0, int(self.config.incomplete_label_warmup_epochs))
             self.model.model._freeze_bn_stats = bool(self.config.freeze_bn_stats)
@@ -1283,6 +1289,8 @@ class YOLO26OBBAdapter:
                     nwd_loss=self.config.nwd_loss,
                     hotspot_mining=self.config.hotspot_mining,
                     incomplete_label_ignore=self.config.incomplete_label_ignore,
+                incomplete_ignore_thresh=max(0.20, min(0.90, float(getattr(self.config, "incomplete_ignore_thresh", 0.35) or 0.35))),
+                cls_pos_weight=max(0.5, min(4.0, float(getattr(self.config, "cls_pos_weight", 1.45) or 1.45))),
                     incomplete_label_warmup_epochs=self.config.incomplete_label_warmup_epochs,
                     freeze_bn_stats=bool(getattr(self.config, "freeze_bn_stats", False)),
                     one_cycle_lr=bool(getattr(self.config, "one_cycle_lr", False)),
@@ -1356,7 +1364,7 @@ class YOLO26OBBAdapter:
         # Export lineage follows the actual checkpoint names, not the active UI taxonomy.
         export_map = self.class_map
         if self.class_names != self.class_names_expected:
-            legacy_map = load_class_map(DEFAULT_CLASSES_PATH.with_name("classes_v1.json"))
+            legacy_map = load_legacy_v1_class_map()
             legacy_names = [legacy_map.model_by_index[i]["name"] for i in range(len(legacy_map.model_by_index))]
             if self.class_names != legacy_names:
                 raise YOLO26OBBError("Cannot identify the exported checkpoint taxonomy.")

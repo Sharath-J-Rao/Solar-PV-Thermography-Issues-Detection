@@ -1,5 +1,6 @@
 """In-app inspection, thumbnail preview, per-item deletion, and 1-click clearing for all harvested training feedback."""
 from __future__ import annotations
+import logging
 
 import json
 from pathlib import Path
@@ -63,6 +64,7 @@ def _read_review_index_items(root: Path, bucket: str, weight_label: str) -> list
                 continue
             doc = json.loads(mp_res.read_text(encoding="utf-8"))
         except Exception:
+            logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/feedback_manager.py:66", exc_info=True)
             continue
         cls_used = (doc.get("classes_used") or [{}])[0]
         img_path = ""
@@ -75,6 +77,7 @@ def _read_review_index_items(root: Path, bucket: str, weight_label: str) -> list
                         img_path = str(c_res)
                         break
                 except OSError:
+                    logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/feedback_manager.py:78", exc_info=True)
                     continue
         if not img_path:
             continue
@@ -122,6 +125,7 @@ def list_harvested_feedback(
             try:
                 rel = png.resolve(strict=True).relative_to(hn_resolved).as_posix()
             except (OSError, ValueError):
+                logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/feedback_manager.py:125", exc_info=True)
                 continue
             tech = rel.split("/", 1)[0] if "/" in rel else "other"
             hn_items.append({

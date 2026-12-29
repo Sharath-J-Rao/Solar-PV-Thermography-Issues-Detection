@@ -34,9 +34,9 @@ def _ensure_vlm_tables(db_path: Path) -> None:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     if db_path.exists() and not is_regular_nonsymlink_file(db_path):
         raise VLMReviewError("VLM database must be a regular file.")
-    conn = sqlite3.connect(db_path, timeout=10.0)
+    from .core.sqlite import open_tuned_sqlite
+    conn = open_tuned_sqlite(db_path, busy_timeout_ms=30000, wal=True, row_factory=None)
     try:
-        conn.execute("PRAGMA journal_mode=WAL")
         conn.execute(
             """CREATE TABLE IF NOT EXISTS vlm_conversations(
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -74,10 +74,11 @@ def _canon_uuid(raw_id: str | None) -> str:
 
 
 def get_vlm_conversation_messages(db_path: Path, conversation_id: str, *, limit: int = 48) -> list[dict[str, Any]]:
+    """Execute get vlm conversation messages."""
     _ensure_vlm_tables(db_path)
     cid = _canon_uuid(conversation_id)
-    conn = sqlite3.connect(db_path, timeout=10.0)
-    conn.row_factory = sqlite3.Row
+    from .core.sqlite import open_tuned_sqlite
+    conn = open_tuned_sqlite(db_path, busy_timeout_ms=30000, wal=True, row_factory=sqlite3.Row)
     try:
         rows = conn.execute(
             "SELECT role, content, created_at FROM ("
@@ -91,6 +92,7 @@ def get_vlm_conversation_messages(db_path: Path, conversation_id: str, *, limit:
 
 
 def append_vlm_conversation_message(db_path: Path, conversation_id: str, role: str, content: str) -> None:
+    """Execute append vlm conversation message."""
     _ensure_vlm_tables(db_path)
     cid = _canon_uuid(conversation_id)
     clean_role = str(role or "").strip().lower()
@@ -98,7 +100,8 @@ def append_vlm_conversation_message(db_path: Path, conversation_id: str, role: s
     if clean_role not in {"user", "assistant"} or not clean_text:
         return
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    conn = sqlite3.connect(db_path, timeout=10.0)
+    from .core.sqlite import open_tuned_sqlite
+    conn = open_tuned_sqlite(db_path, busy_timeout_ms=30000, wal=True, row_factory=None)
     try:
         conn.execute(
             "INSERT INTO vlm_conversations(conversation_id, role, content, created_at) VALUES(?,?,?,?)",
@@ -115,9 +118,11 @@ def append_vlm_conversation_message(db_path: Path, conversation_id: str, role: s
 
 
 def clear_vlm_conversation(db_path: Path, conversation_id: str) -> dict[str, Any]:
+    """Execute clear vlm conversation."""
     _ensure_vlm_tables(db_path)
     cid = _canon_uuid(conversation_id)
-    conn = sqlite3.connect(db_path, timeout=10.0)
+    from .core.sqlite import open_tuned_sqlite
+    conn = open_tuned_sqlite(db_path, busy_timeout_ms=30000, wal=True, row_factory=None)
     try:
         cur = conn.execute("DELETE FROM vlm_conversations WHERE conversation_id=?", (cid,))
         conn.execute("DELETE FROM vlm_pending_actions WHERE conversation_id=?", (cid,))
@@ -136,12 +141,14 @@ def stage_vlm_pending_action(
     arguments: dict[str, Any],
     ttl_seconds: int = 1800,
 ) -> dict[str, Any]:
+    """Execute stage vlm pending action."""
     _ensure_vlm_tables(db_path)
     cid = _canon_uuid(conversation_id)
     token = uuid.uuid4().hex
     now = datetime.now(timezone.utc)
     expires = now + timedelta(seconds=max(120, int(ttl_seconds)))
-    conn = sqlite3.connect(db_path, timeout=10.0)
+    from .core.sqlite import open_tuned_sqlite
+    conn = open_tuned_sqlite(db_path, busy_timeout_ms=30000, wal=True, row_factory=None)
     try:
         conn.execute("DELETE FROM vlm_pending_actions WHERE expires_at<=?", (now.isoformat(timespec="seconds"),))
         conn.execute(
@@ -170,14 +177,15 @@ def stage_vlm_pending_action(
 
 
 def consume_vlm_pending_action(db_path: Path, *, token: str, conversation_id: str) -> tuple[str, dict[str, Any]] | None:
+    """Execute consume vlm pending action."""
     _ensure_vlm_tables(db_path)
     cid = _canon_uuid(conversation_id)
     clean_tok = str(token or "").strip()
     if not re.fullmatch(r"[0-9a-f]{32}", clean_tok):
         return None
     now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    conn = sqlite3.connect(db_path, timeout=10.0)
-    conn.row_factory = sqlite3.Row
+    from .core.sqlite import open_tuned_sqlite
+    conn = open_tuned_sqlite(db_path, busy_timeout_ms=30000, wal=True, row_factory=sqlite3.Row)
     try:
         conn.execute("BEGIN IMMEDIATE")
         row = conn.execute(
@@ -205,7 +213,8 @@ def release_vlm_pending_action(db_path: Path, *, token: str, conversation_id: st
     clean_tok = str(token or "").strip()
     if not re.fullmatch(r"[0-9a-f]{32}", clean_tok):
         return False
-    conn = sqlite3.connect(db_path, timeout=10.0)
+    from .core.sqlite import open_tuned_sqlite
+    conn = open_tuned_sqlite(db_path, busy_timeout_ms=30000, wal=True, row_factory=None)
     try:
         cur = conn.execute(
             "UPDATE vlm_pending_actions SET consumed_at=NULL WHERE token=? AND conversation_id=? AND consumed_at IS NOT NULL",
@@ -218,10 +227,12 @@ def release_vlm_pending_action(db_path: Path, *, token: str, conversation_id: st
 
 
 def decline_vlm_pending_action(db_path: Path, *, token: str, conversation_id: str) -> bool:
+    """Execute decline vlm pending action."""
     _ensure_vlm_tables(db_path)
     cid = _canon_uuid(conversation_id)
     clean_tok = str(token or "").strip()
-    conn = sqlite3.connect(db_path, timeout=10.0)
+    from .core.sqlite import open_tuned_sqlite
+    conn = open_tuned_sqlite(db_path, busy_timeout_ms=30000, wal=True, row_factory=None)
     try:
         cur = conn.execute("DELETE FROM vlm_pending_actions WHERE token=? AND conversation_id=?", (clean_tok, cid))
         conn.commit()
@@ -338,6 +349,7 @@ def _active_vlm_vision_prefs() -> tuple[bool, int, bool, str]:
             str(vsec.get("CompareModel") or "").strip(),
         )
     except Exception:
+        logging.getLogger(__name__).debug("Could not read VLM dynamic resolution settings; using defaults", exc_info=True)
         return True, DEFAULT_VLM_MAX_PIXELS, True, ""
 
 
@@ -438,6 +450,34 @@ def _job_excluded_classes(job_meta: dict[str, Any] | None) -> tuple[str, frozens
     return norm_mt, excl
 
 
+def _parse_strict_int(raw: Any, label: str) -> int:
+    if isinstance(raw, bool):
+        raise VLMReviewError(f"{label} must be an integer, not a boolean.")
+    try:
+        return int(raw)
+    except (TypeError, ValueError) as exc:
+        raise VLMReviewError(f"{label} must be a valid integer.") from exc
+
+
+def _validate_vlm_polygon_points(raw_poly: Any) -> list[list[float]]:
+    if not isinstance(raw_poly, list) or len(raw_poly) < 3 or len(raw_poly) > 256:
+        raise VLMReviewError("Valid bbox_2d polygon with 3..256 vertices is required for box refinement.")
+    cleaned: list[list[float]] = []
+    for pt in raw_poly:
+        if not isinstance(pt, (list, tuple)) or len(pt) != 2:
+            raise VLMReviewError("Each polygon vertex must be a 2-element [x, y] coordinate pair.")
+        if isinstance(pt[0], bool) or isinstance(pt[1], bool):
+            raise VLMReviewError("Polygon coordinates must be finite numbers, not booleans.")
+        try:
+            x_v, y_v = float(pt[0]), float(pt[1])
+        except (TypeError, ValueError) as exc:
+            raise VLMReviewError("Polygon coordinates must be finite numbers.") from exc
+        if not (math.isfinite(x_v) and math.isfinite(y_v)):
+            raise VLMReviewError("Polygon coordinates must be finite numbers.")
+        cleaned.append([x_v, y_v])
+    return cleaned
+
+
 def execute_vlm_approved_action(
     *,
     name: str,
@@ -449,15 +489,15 @@ def execute_vlm_approved_action(
     refresh_detection_module_association: Callable[[str, str], Any] | None = None,
 ) -> dict[str, Any]:
     """Execute an operator-approved VLM Review mutation against the active run or VLM memory."""
+    if not isinstance(arguments, dict):
+        raise VLMReviewError("VLM action arguments must be a JSON object.")
     cmap = load_class_map()
     assoc_cb = refresh_detection_module_association or (lambda *_: None)
 
     if name == "refine_detection_bbox":
         job_id = str(arguments.get("job_id") or "")
         detection_id = str(arguments.get("detection_id") or "")
-        new_poly = arguments.get("polygon")
-        if not isinstance(new_poly, list) or len(new_poly) < 3:
-            raise VLMReviewError("Valid bbox_2d polygon is required for box refinement.")
+        new_poly = _validate_vlm_polygon_points(arguments.get("polygon"))
         job = _fast_job_meta(store, job_id)
         if not job or not job.get("run_id"):
             raise VLMReviewError("Inference job not found.")
@@ -465,7 +505,7 @@ def execute_vlm_approved_action(
         if not rows:
             raise VLMReviewError(f"Detection {detection_id} is no longer available.")
         row = rows[0]
-        class_index = int(arguments.get("class_index", row.get("model_index", row.get("class_index", 0))))
+        class_index = _parse_strict_int(arguments.get("class_index", row.get("model_index", row.get("class_index", 0))), "class_index")
         class_item = cmap.model_by_index.get(class_index)
         if not class_item:
             raise VLMReviewError(f"Class index {class_index} is outside the 41-class taxonomy.")
@@ -487,7 +527,7 @@ def execute_vlm_approved_action(
     if name == "reclassify_detection":
         job_id = str(arguments.get("job_id") or "")
         detection_id = str(arguments.get("detection_id") or "")
-        class_index = int(arguments.get("class_index", 0))
+        class_index = _parse_strict_int(arguments.get("class_index", 0), "class_index")
         class_item = cmap.model_by_index.get(class_index)
         if not class_item:
             raise VLMReviewError(f"Class index {class_index} is outside the 41-class taxonomy.")
@@ -571,7 +611,11 @@ def execute_vlm_approved_action(
 
     if name == "batch_review_detections":
         job_id = str(arguments.get("job_id") or "").strip()
-        decisions = arguments.get("decisions") or []
+        decisions = arguments.get("decisions")
+        if not isinstance(decisions, list) or not decisions:
+            raise VLMReviewError("Batch review requires a non-empty decisions list.")
+        if len(decisions) > 2000:
+            raise VLMReviewError("Batch review exceeds the maximum 2,000 decisions per approved VLM action.")
         j_meta = _fast_job_meta(store, job_id)
         if not j_meta or not j_meta.get("run_id"):
             raise VLMReviewError("Inference job not found.")
@@ -640,9 +684,16 @@ def execute_vlm_approved_action(
 
         job_id = str(arguments.get("job_id") or "")
         proposal_id = str(arguments.get("proposal_id") or "")
-        changes = list(arguments.get("changes") or [])
-        rationale = str(arguments.get("rationale") or "VLM batch reclassification")
-        j_meta = _fast_job_meta(store, job_id) or {}
+        raw_changes = arguments.get("changes")
+        if not isinstance(raw_changes, list) or not raw_changes:
+            raise VLMReviewError("Batch reclassification requires a non-empty changes list.")
+        if len(raw_changes) > 2000:
+            raise VLMReviewError("Batch reclassification exceeds the maximum 2,000 changes per approved VLM action.")
+        changes = list(raw_changes)
+        rationale = str(arguments.get("rationale") or "VLM batch reclassification")[:1000]
+        j_meta = _fast_job_meta(store, job_id)
+        if not j_meta or not j_meta.get("run_id"):
+            raise VLMReviewError("Inference job not found.")
         j_req = (j_meta.get("request") or {}) if isinstance(j_meta.get("request"), dict) else {}
         j_res = (j_meta.get("result") or {}) if isinstance(j_meta.get("result"), dict) else {}
         raw_mt = str(j_req.get("module_type") or j_res.get("module_type") or "").strip()
@@ -659,7 +710,12 @@ def execute_vlm_approved_action(
         try:
             enriched = []
             for ch in changes:
-                raw_ci = int(ch["class_index"])
+                if not isinstance(ch, dict) or not str(ch.get("detection_id") or "").strip():
+                    raise VLMReviewError("Each batch reclassification entry must include a valid detection_id.")
+                if "class_index" not in ch or "expected_class_index" not in ch:
+                    raise VLMReviewError("Each batch reclassification entry must include class_index and expected_class_index.")
+                raw_ci = _parse_strict_int(ch["class_index"], "class_index")
+                exp_ci = _parse_strict_int(ch["expected_class_index"], "expected_class_index")
                 if raw_ci not in cmap.model_by_index:
                     raise VLMReviewError(f"Class index {raw_ci} is outside the 41-class taxonomy.")
                 raw_entry = cmap.model_by_index[raw_ci]
@@ -668,12 +724,12 @@ def execute_vlm_approved_action(
                 ci = consolidate_class_index_for_technology(raw_ci, norm_mt, consolidate=do_cons, class_map=cmap)
                 entry = cmap.model_by_index[ci]
                 enriched.append({
-                    "detection_id": str(ch["detection_id"]),
+                    "detection_id": str(ch["detection_id"]).strip(),
                     "class_index": ci,
                     "class_id": int(entry["class_id"]),
                     "class_name": str(entry["name"]),
                     "class_display_name": inference_display_name(entry),
-                    "expected_class_index": int(ch["expected_class_index"]),
+                    "expected_class_index": exp_ci,
                 })
             return store.batch_reclassify_detections(job_id, enriched, rationale=rationale)
         except Exception:
@@ -686,15 +742,23 @@ def execute_vlm_approved_action(
         if not job or not job.get("run_id"):
             raise VLMReviewError("Select a completed inference job before saving a visual pattern.")
         project_id = str(job.get("project_id") or (store.ensure_default_project() or {}).get("id") or "default")
-        det_ids = [str(x) for x in (arguments.get("detection_ids") or []) if str(x).strip()]
+        det_ids = [str(x).strip() for x in (arguments.get("detection_ids") or []) if str(x).strip()][:100]
         rows = _lookup_detections_by_ids(store, str(job["run_id"]), det_ids)
         if not rows:
             raise VLMReviewError("The selected detection crop could not be loaded for pattern saving.")
-        t_idx = arguments.get("target_class_index")
+        raw_t_idx = arguments.get("target_class_index")
+        t_idx: int | None = None
         t_name = None
-        if t_idx is not None and int(t_idx) in cmap.model_by_index:
-            t_idx = int(t_idx)
-            t_name = str(cmap.model_by_index[t_idx]["name"])
+        if raw_t_idx is not None:
+            cand_t_idx = _parse_strict_int(raw_t_idx, "target_class_index")
+            if cand_t_idx not in cmap.model_by_index:
+                raise VLMReviewError(f"Target class index {cand_t_idx} is outside the 41-class taxonomy.")
+            norm_mt_pat, excl_pat = _job_excluded_classes(job)
+            cand_pat_entry = cmap.model_by_index[cand_t_idx]
+            if str(cand_pat_entry["name"]) in excl_pat:
+                raise VLMReviewError(f"Class '{cand_pat_entry['display_name']}' is not applicable to {norm_mt_pat} PV modules.")
+            t_idx = cand_t_idx
+            t_name = str(cand_pat_entry["name"])
         saved_pat = vlm_review_ledger.save_pattern(
             project_id=project_id,
             job_id=job_id,
@@ -1017,6 +1081,228 @@ def _normalize_uploaded_vlm_images(
     return normalized
 
 
+def _handle_vlm_triage_queue_stage(
+    *,
+    store: Any,
+    vlm_review_ledger: Any,
+    app_home: Path,
+    db_path: Path,
+    cid: str,
+    project_id: str,
+    job_id: str | None,
+    run_id: str | None,
+    user_msg: str,
+    module_type: str | None,
+    providers: list[Any],
+) -> dict[str, Any]:
+    """Triage unreviewed needs_review detections via VLM pattern analysis and stage batch actions."""
+    if not job_id or not run_id:
+        raise VLMReviewError("Open or run a completed detection job before triaging the review queue.")
+    page = store.list_detections_page(run_id, limit=32, review_status="needs_review")
+    candidates = list(page.get("items") or [])
+    display_user_msg = user_msg or f"Triage unreviewed (needs_review) detections in job {job_id[:10]}."
+    append_vlm_conversation_message(db_path, cid, "user", display_user_msg)
+    if not candidates:
+        reply_txt = "There are 0 detections with status `needs_review` remaining in this run."
+        append_vlm_conversation_message(db_path, cid, "assistant", reply_txt)
+        return {
+            "conversation_id": cid,
+            "reply": reply_txt,
+            "provider": providers[0].name,
+            "model": providers[0].model,
+            "pending_actions": [],
+            "tool_results": [],
+        }
+    saved_patterns = vlm_review_ledger.list_patterns(project_id, limit=6)
+    ref_mem = vlm_review_ledger.get_pattern_with_examples(project_id, saved_patterns[0]["pattern_id"]) if saved_patterns else None
+    analysis = analyze_detection_patterns(
+        job_id=job_id,
+        detections=candidates[:16],
+        instruction="Verify whether each needs_review thermal crop is a genuine PV defect, a misclassified defect (give canonical suggested_class), or a sun-glare/background false positive.",
+        class_taxonomy=canonical_class_entries(),
+        provider=lambda msgs, max_tokens=2200, temperature=0.1: chat(
+            msgs, tools=None, max_tokens=max_tokens, temperature=temperature, target="vlm_strict"
+        ),
+        pattern_memory=ref_mem,
+        project_id=project_id,
+        app_home=app_home,
+        module_type=module_type,
+    )
+    pending_actions: list[dict[str, Any]] = []
+    if analysis.get("suggested_changes"):
+        prop_id = vlm_review_ledger.create(
+            conversation_id=cid, job_id=job_id, changes=analysis["suggested_changes"]
+        )
+        if prop_id:
+            pending_actions.append(stage_vlm_pending_action(
+                db_path,
+                conversation_id=cid,
+                tool="batch_reclassify_detections",
+                summary=f"Apply {len(analysis['suggested_changes'])} VLM-verified class correction(s)",
+                arguments={
+                    "job_id": job_id,
+                    "proposal_id": prop_id,
+                    "changes": analysis["suggested_changes"],
+                    "rationale": "VLM + IEC TS 62446-3 RAG queue triage",
+                },
+            ))
+    review_decisions: list[dict[str, Any]] = []
+    lines_out = [f"Analysed **{analysis['analysed_count']}** `needs_review` thermal crop(s):"]
+    for f in (analysis.get("findings") or [])[:16]:
+        did = str(f["detection_id"])
+        expl = str(f.get("explanation") or "").strip()
+        sug = f.get("suggested_class")
+        pat_low = (str(f.get("pattern") or "") + " " + expl).casefold()
+        if not f.get("uncertain") and ("false positive" in pat_low or "sun glare" in pat_low or "reflection" in pat_low):
+            review_decisions.append({"detection_id": did, "status": "rejected", "exclude": True, "notes": f"[VLM] {expl}"[:240]})
+            lines_out.append(f"- `{did}`: **False positive / glare** — {expl}")
+        elif not f.get("uncertain") and f.get("matches_pattern"):
+            review_decisions.append({"detection_id": did, "status": "confirmed", "exclude": False, "notes": f"[VLM] {expl}"[:240]})
+            cls_tag = f" → **{sug['display_name']}**" if sug else f" (**{f['current_class_name']}**)"
+            lines_out.append(f"- `{did}`:{cls_tag} ({f['confidence']:.0%}) — {expl}")
+        else:
+            lines_out.append(f"- `{did}`: *Uncertain* — {expl}")
+    if review_decisions:
+        pending_actions.append(stage_vlm_pending_action(
+            db_path,
+            conversation_id=cid,
+            tool="batch_review_detections",
+            summary=f"Apply {len(review_decisions)} VLM confirm/reject audit decision(s)",
+            arguments={"job_id": job_id, "decisions": review_decisions, "rationale": "VLM queue triage"},
+        ))
+    reply_full = "\n".join(lines_out)
+    append_vlm_conversation_message(db_path, cid, "assistant", reply_full)
+    return {
+        "conversation_id": cid,
+        "reply": reply_full,
+        "provider": providers[0].name,
+        "model": providers[0].model,
+        "pending_actions": pending_actions,
+        "tool_results": [],
+    }
+
+
+def _stage_focused_vlm_chat_actions_stage(
+    *,
+    db_path: Path,
+    cid: str,
+    project_id: str,
+    job_id: str | None,
+    focused_row: dict[str, Any] | None,
+    audit_json: dict[str, Any],
+    prose_reply: str,
+    user_msg: str,
+    norm_mode: str,
+    module_type: str | None,
+    taught_class_entry: dict[str, Any] | None,
+    cur_cls_idx: int,
+    cur_disp_name: str,
+    wants_reject: bool,
+    wants_confirm_only: bool,
+    is_teaching_assertion: bool,
+    bbox2d_grounding: dict[str, Any] | None,
+    wants_bbox_refine: bool,
+    wants_save_memory: bool,
+    cmap: Any,
+    rag_store: Any,
+) -> tuple[list[dict[str, Any]], str]:
+    """Stage approval-gated VLM reclassify/review/bbox/memory actions for a focused chat turn."""
+    pending_actions = []
+    if job_id and focused_row is not None:
+        det_id = str(focused_row["id"])
+        vlm_suggested_entry = resolve_mentioned_class(str(audit_json.get("suggested_class") or ""), module_type=module_type or None)
+        vlm_verdict = str(audit_json.get("verdict") or "").strip().casefold()
+        pattern_desc = str(audit_json.get("pattern_summary") or prose_reply or user_msg).strip()[:500]
+
+        effective_target_entry = taught_class_entry
+        if effective_target_entry is None and norm_mode in {"fix_label", "audit_focused", "review", "chat"} and vlm_verdict == "reclassify":
+            effective_target_entry = vlm_suggested_entry
+
+        if effective_target_entry is not None and int(effective_target_entry["model_index"]) != cur_cls_idx:
+            t_disp = inference_display_name(effective_target_entry)
+            pending_actions.append(stage_vlm_pending_action(
+                db_path,
+                conversation_id=cid,
+                tool="reclassify_detection",
+                summary=f"Reclassify {det_id} from {cur_disp_name} → {t_disp} & confirm",
+                arguments={
+                    "job_id": job_id,
+                    "detection_id": det_id,
+                    "class_index": int(effective_target_entry["model_index"]),
+                    "review_status": "confirmed",
+                    "notes": f"[VLM] Reclassified to {t_disp}: {pattern_desc}"[:300],
+                },
+            ))
+        elif wants_reject or (norm_mode in {"fix_label", "audit_focused", "review"} and vlm_verdict == "false_positive"):
+            pending_actions.append(stage_vlm_pending_action(
+                db_path,
+                conversation_id=cid,
+                tool="review_detection",
+                summary=f"Reject & exclude false-positive detection {det_id}",
+                arguments={
+                    "job_id": job_id,
+                    "detection_id": det_id,
+                    "status": "rejected",
+                    "exclude": True,
+                    "notes": f"[VLM] Rejected false positive: {pattern_desc}"[:300],
+                },
+            ))
+        elif wants_confirm_only or (is_teaching_assertion and effective_target_entry is not None and int(effective_target_entry["model_index"]) == cur_cls_idx):
+            pending_actions.append(stage_vlm_pending_action(
+                db_path,
+                conversation_id=cid,
+                tool="review_detection",
+                summary=f"Confirm detection {det_id} ({cur_disp_name})",
+                arguments={
+                    "job_id": job_id,
+                    "detection_id": det_id,
+                    "status": "confirmed",
+                    "exclude": False,
+                    "notes": f"[VLM] Confirmed {cur_disp_name}"[:240],
+                },
+            ))
+
+        if bbox2d_grounding is not None and wants_bbox_refine and str(audit_json.get("verdict") or "").casefold() != "false_positive":
+            ref_entry = effective_target_entry or vlm_suggested_entry or cmap.model_by_index.get(cur_cls_idx, {})
+            ref_c_idx = int(ref_entry.get("model_index", cur_cls_idx)) if ref_entry else cur_cls_idx
+            ref_disp = inference_display_name(ref_entry) if ref_entry else cur_disp_name
+            pending_actions.append(stage_vlm_pending_action(
+                db_path, conversation_id=cid, tool="refine_detection_bbox",
+                summary=f"Apply Qwen3-VL bbox_2d {bbox2d_grounding['bbox_2d']} → {det_id} ({ref_disp})",
+                arguments={"job_id": job_id, "detection_id": det_id, "class_index": ref_c_idx, "polygon": bbox2d_grounding["polygon"], "bbox_2d": bbox2d_grounding["bbox_2d"], "review_status": "confirmed", "notes": f"[Qwen3-VL bbox_2d={bbox2d_grounding['bbox_2d']}] {pattern_desc}"[:300]},
+            ))
+
+        if wants_save_memory:
+            mem_entry = taught_class_entry or vlm_suggested_entry or cmap.model_by_index.get(cur_cls_idx, {})
+            mem_idx = int(mem_entry.get("model_index", cur_cls_idx)) if mem_entry else cur_cls_idx
+            mem_disp = inference_display_name(mem_entry) if mem_entry else (cur_disp_name or "Visual Pattern")
+            pat_name = f"{mem_disp} ({det_id[-9:]})"
+            pending_actions.append(stage_vlm_pending_action(
+                db_path,
+                conversation_id=cid,
+                tool="save_visual_pattern",
+                summary=f"Save '{pat_name}' reference crop & rule to VLM Pattern Memory",
+                arguments={
+                    "job_id": job_id,
+                    "detection_ids": [det_id],
+                    "name": pat_name[:100],
+                    "description": (f"Operator-verified {mem_disp}: {pattern_desc}")[:1000],
+                    "target_class_index": mem_idx if 0 <= mem_idx <= 40 else None,
+                    "also_save_rag_rule": True,
+                },
+            ))
+    elif wants_save_memory and not focused_row:
+        rag_rule = rag_store.upsert_rule(
+            project_id,
+            title=(f"Operator VLM Memory: {taught_class_entry['display_name']}" if taught_class_entry else "Operator VLM Site Rule")[:120],
+            guidance=user_msg[:1000],
+            classes=[str(taught_class_entry["name"])] if taught_class_entry else [],
+            standard="VLM Memory",
+        )
+        prose_reply = (prose_reply + f"\n\nSaved rule **{rag_rule['title']}** to VLM RAG memory (`vlm_rag/custom_site_rules.json`). Select a detection box on the map if you also want to save its 20%-padded reference crop.").strip()
+    return pending_actions, prose_reply
+
+
 def handle_standalone_vlm_chat(
     *,
     store: Any,
@@ -1078,90 +1364,19 @@ def handle_standalone_vlm_chat(
 
     norm_mode = str(mode or "chat").strip().casefold()
     if norm_mode == "triage_queue":
-        if not job_id or not run_id:
-            raise VLMReviewError("Open or run a completed detection job before triaging the review queue.")
-        page = store.list_detections_page(run_id, limit=32, review_status="needs_review")
-        candidates = list(page.get("items") or [])
-        display_user_msg = user_msg or f"Triage unreviewed (needs_review) detections in job {job_id[:10]}."
-        append_vlm_conversation_message(db_path, cid, "user", display_user_msg)
-        if not candidates:
-            reply_txt = "There are 0 detections with status `needs_review` remaining in this run."
-            append_vlm_conversation_message(db_path, cid, "assistant", reply_txt)
-            return {
-                "conversation_id": cid,
-                "reply": reply_txt,
-                "provider": providers[0].name,
-                "model": providers[0].model,
-                "pending_actions": [],
-                "tool_results": [],
-            }
-        saved_patterns = vlm_review_ledger.list_patterns(project_id, limit=6)
-        ref_mem = vlm_review_ledger.get_pattern_with_examples(project_id, saved_patterns[0]["pattern_id"]) if saved_patterns else None
-        analysis = analyze_detection_patterns(
-            job_id=job_id,
-            detections=candidates[:16],
-            instruction="Verify whether each needs_review thermal crop is a genuine PV defect, a misclassified defect (give canonical suggested_class), or a sun-glare/background false positive.",
-            class_taxonomy=canonical_class_entries(),
-            provider=lambda msgs, max_tokens=2200, temperature=0.1: chat(
-                msgs, tools=None, max_tokens=max_tokens, temperature=temperature, target="vlm_strict"
-            ),
-            pattern_memory=ref_mem,
-            project_id=project_id,
+        return _handle_vlm_triage_queue_stage(
+            store=store,
+            vlm_review_ledger=vlm_review_ledger,
             app_home=app_home,
+            db_path=db_path,
+            cid=cid,
+            project_id=project_id,
+            job_id=job_id,
+            run_id=run_id,
+            user_msg=user_msg,
             module_type=module_type,
+            providers=providers,
         )
-        pending_actions: list[dict[str, Any]] = []
-        if analysis.get("suggested_changes"):
-            prop_id = vlm_review_ledger.create(
-                conversation_id=cid, job_id=job_id, changes=analysis["suggested_changes"]
-            )
-            if prop_id:
-                pending_actions.append(stage_vlm_pending_action(
-                    db_path,
-                    conversation_id=cid,
-                    tool="batch_reclassify_detections",
-                    summary=f"Apply {len(analysis['suggested_changes'])} VLM-verified class correction(s)",
-                    arguments={
-                        "job_id": job_id,
-                        "proposal_id": prop_id,
-                        "changes": analysis["suggested_changes"],
-                        "rationale": "VLM + IEC TS 62446-3 RAG queue triage",
-                    },
-                ))
-        review_decisions: list[dict[str, Any]] = []
-        lines_out = [f"Analysed **{analysis['analysed_count']}** `needs_review` thermal crop(s):"]
-        for f in (analysis.get("findings") or [])[:16]:
-            did = str(f["detection_id"])
-            expl = str(f.get("explanation") or "").strip()
-            sug = f.get("suggested_class")
-            pat_low = (str(f.get("pattern") or "") + " " + expl).casefold()
-            if not f.get("uncertain") and ("false positive" in pat_low or "sun glare" in pat_low or "reflection" in pat_low):
-                review_decisions.append({"detection_id": did, "status": "rejected", "exclude": True, "notes": f"[VLM] {expl}"[:240]})
-                lines_out.append(f"- `{did}`: **False positive / glare** — {expl}")
-            elif not f.get("uncertain") and f.get("matches_pattern"):
-                review_decisions.append({"detection_id": did, "status": "confirmed", "exclude": False, "notes": f"[VLM] {expl}"[:240]})
-                cls_tag = f" → **{sug['display_name']}**" if sug else f" (**{f['current_class_name']}**)"
-                lines_out.append(f"- `{did}`:{cls_tag} ({f['confidence']:.0%}) — {expl}")
-            else:
-                lines_out.append(f"- `{did}`: *Uncertain* — {expl}")
-        if review_decisions:
-            pending_actions.append(stage_vlm_pending_action(
-                db_path,
-                conversation_id=cid,
-                tool="batch_review_detections",
-                summary=f"Apply {len(review_decisions)} VLM confirm/reject audit decision(s)",
-                arguments={"job_id": job_id, "decisions": review_decisions, "rationale": "VLM queue triage"},
-            ))
-        reply_full = "\n".join(lines_out)
-        append_vlm_conversation_message(db_path, cid, "assistant", reply_full)
-        return {
-            "conversation_id": cid,
-            "reply": reply_full,
-            "provider": providers[0].name,
-            "model": providers[0].model,
-            "pending_actions": pending_actions,
-            "tool_results": [],
-        }
 
     focused_row: dict[str, Any] | None = None
     if run_id and focused_detection_id:
@@ -1341,99 +1556,29 @@ def handle_standalone_vlm_chat(
                 logging.getLogger(__name__).debug("VLM bbox_2d grounding fallback", exc_info=True)
                 bbox2d_grounding = None
     wants_bbox_refine = norm_mode == "refine_bbox" or any(tok in low_msg for tok in ("bbox_2d", "tighten box", "refine box", "localize", "bounding box"))
-    pending_actions = []
-    if job_id and focused_row is not None:
-        det_id = str(focused_row["id"])
-        vlm_suggested_entry = resolve_mentioned_class(str(audit_json.get("suggested_class") or ""), module_type=module_type or None)
-        vlm_verdict = str(audit_json.get("verdict") or "").strip().casefold()
-        pattern_desc = str(audit_json.get("pattern_summary") or prose_reply or user_msg).strip()[:500]
-
-        effective_target_entry = taught_class_entry
-        if effective_target_entry is None and norm_mode in {"fix_label", "audit_focused", "review", "chat"} and vlm_verdict == "reclassify":
-            effective_target_entry = vlm_suggested_entry
-
-        if effective_target_entry is not None and int(effective_target_entry["model_index"]) != cur_cls_idx:
-            t_disp = inference_display_name(effective_target_entry)
-            pending_actions.append(stage_vlm_pending_action(
-                db_path,
-                conversation_id=cid,
-                tool="reclassify_detection",
-                summary=f"Reclassify {det_id} from {cur_disp_name} → {t_disp} & confirm",
-                arguments={
-                    "job_id": job_id,
-                    "detection_id": det_id,
-                    "class_index": int(effective_target_entry["model_index"]),
-                    "review_status": "confirmed",
-                    "notes": f"[VLM] Reclassified to {t_disp}: {pattern_desc}"[:300],
-                },
-            ))
-        elif wants_reject or (norm_mode in {"fix_label", "audit_focused", "review"} and vlm_verdict == "false_positive"):
-            pending_actions.append(stage_vlm_pending_action(
-                db_path,
-                conversation_id=cid,
-                tool="review_detection",
-                summary=f"Reject & exclude false-positive detection {det_id}",
-                arguments={
-                    "job_id": job_id,
-                    "detection_id": det_id,
-                    "status": "rejected",
-                    "exclude": True,
-                    "notes": f"[VLM] Rejected false positive: {pattern_desc}"[:300],
-                },
-            ))
-        elif wants_confirm_only or (is_teaching_assertion and effective_target_entry is not None and int(effective_target_entry["model_index"]) == cur_cls_idx):
-            pending_actions.append(stage_vlm_pending_action(
-                db_path,
-                conversation_id=cid,
-                tool="review_detection",
-                summary=f"Confirm detection {det_id} ({cur_disp_name})",
-                arguments={
-                    "job_id": job_id,
-                    "detection_id": det_id,
-                    "status": "confirmed",
-                    "exclude": False,
-                    "notes": f"[VLM] Confirmed {cur_disp_name}"[:240],
-                },
-            ))
-
-        if bbox2d_grounding is not None and wants_bbox_refine and str(audit_json.get("verdict") or "").casefold() != "false_positive":
-            ref_entry = effective_target_entry or vlm_suggested_entry or cmap.model_by_index.get(cur_cls_idx, {})
-            ref_c_idx = int(ref_entry.get("model_index", cur_cls_idx)) if ref_entry else cur_cls_idx
-            ref_disp = inference_display_name(ref_entry) if ref_entry else cur_disp_name
-            pending_actions.append(stage_vlm_pending_action(
-                db_path, conversation_id=cid, tool="refine_detection_bbox",
-                summary=f"Apply Qwen3-VL bbox_2d {bbox2d_grounding['bbox_2d']} → {det_id} ({ref_disp})",
-                arguments={"job_id": job_id, "detection_id": det_id, "class_index": ref_c_idx, "polygon": bbox2d_grounding["polygon"], "bbox_2d": bbox2d_grounding["bbox_2d"], "review_status": "confirmed", "notes": f"[Qwen3-VL bbox_2d={bbox2d_grounding['bbox_2d']}] {pattern_desc}"[:300]},
-            ))
-
-        if wants_save_memory:
-            mem_entry = taught_class_entry or vlm_suggested_entry or cmap.model_by_index.get(cur_cls_idx, {})
-            mem_idx = int(mem_entry.get("model_index", cur_cls_idx)) if mem_entry else cur_cls_idx
-            mem_disp = inference_display_name(mem_entry) if mem_entry else (cur_disp_name or "Visual Pattern")
-            pat_name = f"{mem_disp} ({det_id[-9:]})"
-            pending_actions.append(stage_vlm_pending_action(
-                db_path,
-                conversation_id=cid,
-                tool="save_visual_pattern",
-                summary=f"Save '{pat_name}' reference crop & rule to VLM Pattern Memory",
-                arguments={
-                    "job_id": job_id,
-                    "detection_ids": [det_id],
-                    "name": pat_name[:100],
-                    "description": (f"Operator-verified {mem_disp}: {pattern_desc}")[:1000],
-                    "target_class_index": mem_idx if 0 <= mem_idx <= 40 else None,
-                    "also_save_rag_rule": True,
-                },
-            ))
-    elif wants_save_memory and not focused_row:
-        rag_rule = rag_store.upsert_rule(
-            project_id,
-            title=(f"Operator VLM Memory: {taught_class_entry['display_name']}" if taught_class_entry else "Operator VLM Site Rule")[:120],
-            guidance=user_msg[:1000],
-            classes=[str(taught_class_entry["name"])] if taught_class_entry else [],
-            standard="VLM Memory",
-        )
-        prose_reply = (prose_reply + f"\n\nSaved rule **{rag_rule['title']}** to VLM RAG memory (`vlm_rag/custom_site_rules.json`). Select a detection box on the map if you also want to save its 20%-padded reference crop.").strip()
+    pending_actions, prose_reply = _stage_focused_vlm_chat_actions_stage(
+        db_path=db_path,
+        cid=cid,
+        project_id=project_id,
+        job_id=job_id,
+        focused_row=focused_row,
+        audit_json=audit_json,
+        prose_reply=prose_reply,
+        user_msg=user_msg,
+        norm_mode=norm_mode,
+        module_type=module_type,
+        taught_class_entry=taught_class_entry,
+        cur_cls_idx=cur_cls_idx,
+        cur_disp_name=cur_disp_name,
+        wants_reject=wants_reject,
+        wants_confirm_only=wants_confirm_only,
+        is_teaching_assertion=is_teaching_assertion,
+        bbox2d_grounding=bbox2d_grounding,
+        wants_bbox_refine=wants_bbox_refine,
+        wants_save_memory=wants_save_memory,
+        cmap=cmap,
+        rag_store=rag_store,
+    )
 
     if not prose_reply:
         prose_reply = "Inspected the focused thermal crop. Review any staged action card(s) below."
@@ -1523,7 +1668,7 @@ def compare_vlm_models_on_target(
         poly = geom.get("polygon") or row.get("polygon") or []
         if len(poly) < 3:
             continue
-        jpg_bytes, c_bounds = encode_crop_jpeg_bytes(Path(str(row["asset_path"])), {"polygon": poly}, dynamic_resolution=dyn_res, max_pixels=max_px)
+        jpg_bytes, _c_bounds = encode_crop_jpeg_bytes(Path(str(row["asset_path"])), {"polygon": poly}, dynamic_resolution=dyn_res, max_pixels=max_px)
         data_uri = "data:image/jpeg;base64," + base64.b64encode(jpg_bytes).decode("ascii")
         dt_s = f", Delta_T={float(row['delta_t_c']):+.1f}C" if row.get("delta_t_c") is not None else ""
         u_prompt = f"Detection {did}: current YOLO class='{cur_name}', module_type='{module_type}'{dt_s}. " + (instruction.strip() or "Audit this crop against the 41-class taxonomy and output tight bbox_2d [0-1000].")

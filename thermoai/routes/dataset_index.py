@@ -11,10 +11,12 @@ from ..dataset_index import DatasetIndexError, DatasetIndexService
 
 
 class DatasetIndexScanRequest(BaseModel):
+    """Validated request/response schema for dataset index scan request."""
     root: str = Field(min_length=1, max_length=4096)
 
 
 def build_router(*, store: Any, allowed_root: str | Path | None = None) -> APIRouter:
+    """Execute build router."""
     router = APIRouter(prefix="/api/v1/dataset-index", tags=["dataset-index"])
     service = DatasetIndexService(store, allowed_root=allowed_root)
 

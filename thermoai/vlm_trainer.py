@@ -381,15 +381,13 @@ class VLMTrainingManager:
 
     def _persist_state(self) -> None:
         """Atomically save VLMTrainingManager state to disk so restarts preserve run history."""
+        from .core.filesystem import atomic_write_json
         try:
-            self._state_file.parent.mkdir(parents=True, exist_ok=True)
-            tmp_f = self._state_file.with_name(f".{self._state_file.name}.{os.getpid()}.tmp")
             with self._lock:
                 snap = dict(self._state)
-            tmp_f.write_text(json.dumps(snap, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-            os.replace(tmp_f, self._state_file)
+            atomic_write_json(self._state_file, snap, indent=2, ensure_ascii=False, mode=0o644)
         except OSError:
-            logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 392")
+            logging.getLogger(__name__).debug("Failed to persist VLM training state", exc_info=True)
 
     def _append_log(self, line: str, log_file: Path | None = None) -> None:
         clean = str(line).rstrip("\r\n")
@@ -405,6 +403,7 @@ class VLMTrainingManager:
                 logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 405")
 
     def get_status(self, *, project_id: str | None = None, scope_job_id: str | None = None) -> dict[str, Any]:
+        """Execute get status on ``VLMTrainingManager``."""
         readiness = inspect_vlm_training_dataset_and_env(
             store=self.store, app_home=self.app_home, project_id=project_id, scope_job_id=scope_job_id
         )
@@ -448,6 +447,7 @@ class VLMTrainingManager:
                     try:
                         rec = json.loads(raw_ln)
                     except Exception:
+                        logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/vlm_trainer.py:451", exc_info=True)
                         continue
                     msgs = rec.get("messages") or rec.get("conversations") or []
                     u_txt = ""
@@ -761,6 +761,22 @@ class VLMTrainingManager:
                     "Wait for it to finish or pause/cancel it before starting VLM LoRA fine-tuning to prevent VRAM OOM."
                 )
 
+        # PNP-02: Respect explicit Switchboard OFF state for vlm_lora_studio while preserving default behavior.
+        try:
+            from .connectors.registry import get_connector_registry_for_app_home
+            _vlm_reg = get_connector_registry_for_app_home(self.app_home)
+            if not _vlm_reg.is_enabled("vlm_lora_studio") and "vlm_lora_studio" in getattr(_vlm_reg, "_enabled_overrides", {}):
+                raise VLMTrainerError("VLM LoRA Studio module is disabled in Settings -> Modules & Connectors.")
+        except VLMTrainerError:
+            raise
+        except Exception:
+            logging.getLogger(__name__).debug("ConnectorRegistry vlm_lora_studio check skipped", exc_info=True)
+        # Evict any cached multi-GB orthomosaic RAM buffer before staging VLM LoRA training.
+        try:
+            from .inference import clear_cached_in_memory_orthomosaic
+            clear_cached_in_memory_orthomosaic()
+        except Exception:
+            logging.getLogger(__name__).debug("Pre-VLM-LoRA orthomosaic RAM cache eviction skipped", exc_info=True)
         prepared = self.prepare_workspace(config)
         if int(prepared["sample_count"]) < 1:
             raise VLMTrainerError(
@@ -915,6 +931,15 @@ class VLMTrainingManager:
         """Build a local Ollama SolarPV domain-auditor model (`ollama create`) from reviewed exemplars & IEC/Site RAG rules."""
         if self.hosted_mode and os.environ.get("SOLARPV_ALLOW_HOSTED_VLM_TRAINING") != "1":
             raise VLMTrainerError("Local Ollama model creation is disabled in multi-user hosted mode unless SOLARPV_ALLOW_HOSTED_VLM_TRAINING=1.")
+        try:
+            from .connectors.registry import get_connector_registry_for_app_home
+            _vlm_reg_ol = get_connector_registry_for_app_home(self.app_home)
+            if not _vlm_reg_ol.is_enabled("vlm_lora_studio") and "vlm_lora_studio" in getattr(_vlm_reg_ol, "_enabled_overrides", {}):
+                raise VLMTrainerError("VLM LoRA Studio module is disabled in Settings -> Modules & Connectors.")
+        except VLMTrainerError:
+            raise
+        except Exception:
+            logging.getLogger(__name__).debug("ConnectorRegistry vlm_lora_studio check skipped in build_ollama_domain_model", exc_info=True)
         with self._lock:
             if self._proc is not None and self._proc.poll() is None:
                 raise VLMTrainerError("A VLM training or Ollama build job is already running.")
@@ -983,7 +1008,7 @@ class VLMTrainingManager:
             "Apply these IEC TS 62446-3 & Site SOP RAG rules:\n"
             f"{rules_block}"
             f"{ex_block}\n"
-            f"Reject single-view specular sun glare when other covering raw views show cool uniform glass, and respect Poly -> Hotspot vs Thin-Film -> Cell Failure consolidation.{tq}\n",
+            f"Reject single-view specular sun glare when other covering raw views show cool uniform glass, preserve detailed technology-appropriate 41-class defect taxonomy (crystalline_silicon vs thin_film vs mixed/unknown) without collapsing child classes into coarse YOLO buckets, and emit uncertain whenever visual or radiometric evidence is ambiguous.{tq}\n",
             encoding="utf-8",
         )
 

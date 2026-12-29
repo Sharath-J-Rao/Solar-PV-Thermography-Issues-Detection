@@ -1,23 +1,20 @@
 """Build and validate image-only batch review manifests."""
 from __future__ import annotations
 from datetime import datetime, timezone
-from hashlib import sha256
 from pathlib import Path
 from typing import Any
-import json
 
 VALID_STATUSES = {"manual_review", "clean", "needs_review", "partial_error", "decode_error", "inference_error"}
 
 
 def file_sha256(path: str | Path, chunk_size: int = 1024 * 1024) -> str:
-    digest = sha256()
-    with Path(path).open("rb") as stream:
-        while chunk := stream.read(chunk_size):
-            digest.update(chunk)
-    return digest.hexdigest()
+    """Execute file sha256."""
+    from .core.hashing import sha256_file
+    return sha256_file(path, chunk_size=chunk_size)
 
 
 def new_manifest(batch_id: str, items: list[dict[str, Any]]) -> dict[str, Any]:
+    """Execute new manifest."""
     normalized = []
     for item in items:
         status = str(item.get("status", "needs_review"))
@@ -42,6 +39,7 @@ def new_manifest(batch_id: str, items: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def write_manifest(path: str | Path, manifest: dict[str, Any]) -> None:
+    """Execute write manifest."""
     import os
     import uuid
     from .filesystem import is_link_or_reparse_point
@@ -49,16 +47,10 @@ def write_manifest(path: str | Path, manifest: dict[str, Any]) -> None:
     target = Path(path)
     if is_link_or_reparse_point(target) or is_link_or_reparse_point(target.parent):
         raise ValueError(f"Refusing to write manifest through symbolic link or reparse point: {target}")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    payload = (json.dumps(manifest, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
-    temp = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+    from .core.filesystem import atomic_write_json
     try:
-        with temp.open("xb") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        if is_link_or_reparse_point(target):
-            raise ValueError(f"Manifest target became a symbolic link before publication: {target}")
-        os.replace(temp, target)
-    finally:
-        temp.unlink(missing_ok=True)
+        atomic_write_json(target, manifest, indent=2, ensure_ascii=False, allow_nan=False, mode=0o644)
+    except PermissionError as exc:
+        if is_link_or_reparse_point(target) or is_link_or_reparse_point(target.parent):
+            raise ValueError(f"Manifest target became a symbolic link before publication: {target}") from exc
+        raise

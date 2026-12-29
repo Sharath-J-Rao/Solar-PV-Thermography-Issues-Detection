@@ -1,5 +1,6 @@
 """Structured, secret-redacted live log aggregator for Single/Hybrid Detection and Batch Folder processes."""
 from __future__ import annotations
+import logging
 
 from datetime import datetime, timezone
 import json
@@ -9,7 +10,6 @@ from typing import Any
 
 from .diagnostics import _read_log_tail
 from .filesystem import (
-    is_link_or_reparse_point,
     is_real_directory,
     is_regular_nonsymlink_file,
     reject_linked_path_components,
@@ -103,6 +103,7 @@ def _load_target_batch_manifest(app_home: Path, batch_id: str | None) -> dict[st
                 if not want or str(doc.get("batch_id")) == want:
                     return doc
         except (OSError, json.JSONDecodeError):
+            logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/live_process_log.py:106", exc_info=True)
             continue
     if want:
         for fp in files:
@@ -111,6 +112,7 @@ def _load_target_batch_manifest(app_home: Path, batch_id: str | None) -> dict[st
                 if isinstance(doc, dict) and str(doc.get("batch_id") or "") == want:
                     return doc
             except (OSError, json.JSONDecodeError):
+                logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/live_process_log.py:114", exc_info=True)
                 continue
     return None
 

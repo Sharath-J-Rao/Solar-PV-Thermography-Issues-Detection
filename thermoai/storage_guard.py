@@ -8,6 +8,7 @@ import shutil
 
 @dataclass(frozen=True)
 class DiskSpaceReport:
+    """Encapsulates disk space report state and operations."""
     path: str
     free_bytes: int
     required_bytes: int
@@ -15,6 +16,7 @@ class DiskSpaceReport:
 
     @property
     def available(self) -> bool:
+        """Execute available on ``DiskSpaceReport``."""
         return self.free_bytes >= self.required_bytes + self.reserve_bytes
 
 

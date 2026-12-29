@@ -8,11 +8,13 @@ from pydantic import BaseModel, Field, field_validator
 
 
 class CreateProjectRequest(BaseModel):
+    """Validated request/response schema for create project request."""
     name: str = Field(min_length=1, max_length=160)
     settings: dict[str, Any] = Field(default_factory=dict)
 
 
 class CreateRunRequest(BaseModel):
+    """Validated request/response schema for create run request."""
     mode: str
     config: dict[str, Any] = Field(default_factory=dict)
     model_id: str | None = None
@@ -26,6 +28,7 @@ class DetectionEditRequest(BaseModel):
 
 
 class ReviewDecisionRequest(BaseModel):
+    """Validated request/response schema for review decision request."""
     status: str = Field(pattern="^(confirmed|rejected|needs_review|unclassified)$")
     notes: str = Field(default="", max_length=1000)
 
@@ -68,6 +71,7 @@ class AITrainingStartRequest(BaseModel):
 
 
 class AIChatMessage(BaseModel):
+    """Validated request/response schema for aichat message."""
     role: Literal["user", "assistant"]
     content: str = Field(min_length=1, max_length=2000)
 
@@ -89,18 +93,21 @@ class AITrainingChatRequest(BaseModel):
 
 
 class AICopilotActionRequest(BaseModel):
+    """Validated request/response schema for aicopilot action request."""
     action_token: str = Field(min_length=32, max_length=32, pattern="^[0-9a-f]{32}$")
     conversation_id: str = Field(min_length=36, max_length=36)
     confirmed: bool = False
 
 
 class AICopilotDeclineRequest(BaseModel):
+    """Validated request/response schema for aicopilot decline request."""
     action_token: str = Field(min_length=32, max_length=32, pattern="^[0-9a-f]{32}$")
     conversation_id: str = Field(min_length=36, max_length=36)
 
 
 class PrepareDatasetRequest(BaseModel):
-    parent_dir: str = Field(min_length=1)
+    """Validated request/response schema for prepare dataset request."""
+    parent_dir: str | None = Field(default=None, max_length=4096)
     validation_fraction: float = Field(default=0.2, ge=0.05, le=0.5)
     seed: int = Field(default=42, ge=0, le=2147483647)
     split_strategy: str = Field(default="image", pattern="^(image|source_folder|testing_dataset)$")
@@ -109,10 +116,12 @@ class PrepareDatasetRequest(BaseModel):
     focus_classes: list[int] | None = None
     focus_replay_fraction: float = Field(default=0.0, ge=0.0, le=0.5)
     include_reviewed_missed_issues: bool = False
+    feedback_only_training: bool = False
     include_grayscale_mirrors: bool = False
 
 
 class ReviewedMissedIssueRequest(BaseModel):
+    """Validated request/response schema for reviewed missed issue request."""
     asset_path: str = Field(min_length=1, max_length=4096)
     annotation_id: str = Field(min_length=1, max_length=80)
     class_index: int = Field(ge=0, le=40)
@@ -122,6 +131,7 @@ class ReviewedMissedIssueRequest(BaseModel):
 
 
 class DetectionSaveAllItem(BaseModel):
+    """Validated request/response schema for detection save all item."""
     id: str = Field(min_length=1, max_length=128)
     asset_path: str = Field(min_length=1, max_length=4096)
     manual: bool = False
@@ -136,10 +146,12 @@ class DetectionSaveAllItem(BaseModel):
 
 
 class DetectionSaveAllRequest(BaseModel):
+    """Validated request/response schema for detection save all request."""
     items: list[DetectionSaveAllItem] = Field(default_factory=list, max_length=5000)
 
 
 class ImportMissedGeoJSONRequest(BaseModel):
+    """Validated request/response schema for import missed geo jsonrequest."""
     asset_path: str | None = Field(default=None, max_length=4096)
     reflectance_map_path: str | None = Field(default=None, max_length=4096)
     geojson_path: str | None = Field(default=None, max_length=4096)
@@ -160,6 +172,7 @@ class ImportMissedGeoJSONRequest(BaseModel):
 
 
 class CheckIssueInRawImagesRequest(BaseModel):
+    """Validated request/response schema for check issue in raw images request."""
     detection_id: str | None = Field(default=None, max_length=120)
     asset_path: str | None = Field(default=None, max_length=1024)
     class_index: int = Field(default=1, ge=0, le=40)
@@ -171,6 +184,7 @@ class CheckIssueInRawImagesRequest(BaseModel):
 
 
 class BatchDetectDiscoverRequest(BaseModel):
+    """Validated request/response schema for batch detect discover request."""
     source_root: str = Field(min_length=1, max_length=4096)
     module_type: str | None = Field(default=None, max_length=64)
     master_geojson_path: str | None = Field(default=None, max_length=4096)
@@ -178,10 +192,12 @@ class BatchDetectDiscoverRequest(BaseModel):
 
 
 class OpenFolderRequest(BaseModel):
+    """Validated request/response schema for open folder request."""
     path: str = Field(min_length=1, max_length=1024)
 
 
 class StandaloneVLMChatRequest(BaseModel):
+    """Validated request/response schema for standalone vlmchat request."""
     conversation_id: str | None = Field(default=None, max_length=64)
     message: str = Field(default="", max_length=4000)
     job_id: str | None = Field(default=None, max_length=128)
@@ -192,38 +208,45 @@ class StandaloneVLMChatRequest(BaseModel):
 
 
 class ClearAllDetectionsRequest(BaseModel):
+    """Validated request/response schema for clear all detections request."""
     asset_path: str | None = Field(default=None, max_length=4096)
 
 
 class OpenManualWorkspaceRequest(BaseModel):
+    """Validated request/response schema for open manual workspace request."""
     asset_path: str = Field(min_length=1, max_length=4096)
     reflectance_map_path: str | None = Field(default=None, max_length=4096)
     module_type: str = Field(default="other", max_length=40)
 
 
 class AttachReflectanceMapRequest(BaseModel):
+    """Validated request/response schema for attach reflectance map request."""
     reflectance_map_path: str = Field(min_length=1, max_length=4096)
     overwrite_raw_image_temperatures: bool = False
 
 
 class ExportExcludedHardNegativesRequest(BaseModel):
+    """Validated request/response schema for export excluded hard negatives request."""
     run_id: str = Field(min_length=1, max_length=128)
     detection_ids: list[str] = Field(min_length=1, max_length=250)
     module_type: str = Field(min_length=1, max_length=40)
 
 
 class NegativeSampleAddRequest(BaseModel):
+    """Validated request/response schema for negative sample add request."""
     path: str = Field(min_length=1, max_length=2048)
     category: str = Field(default="other", min_length=1, max_length=64)
 
 
 class NegativeSamplePreviewRequest(BaseModel):
+    """Validated request/response schema for negative sample preview request."""
     path: str = Field(min_length=1, max_length=2048)
 
 
 
 
 class NegativeSampleGeoJSONImportRequest(BaseModel):
+    """Validated request/response schema for negative sample geo jsonimport request."""
     source_path: str = Field(min_length=1, max_length=4096)
     geojson_path: str = Field(min_length=1, max_length=4096)
     geojson_crs: str | None = Field(default=None, max_length=128)
@@ -235,6 +258,7 @@ class NegativeSampleGeoJSONImportRequest(BaseModel):
 
 
 class NegativeSampleClipRequest(BaseModel):
+    """Validated request/response schema for negative sample clip request."""
     source_path: str = Field(min_length=1, max_length=2048)
     x: int = Field(ge=0)
     y: int = Field(ge=0)
@@ -248,6 +272,7 @@ class NegativeSampleClipRequest(BaseModel):
 
 
 class MakeDatasetRequest(BaseModel):
+    """Validated request/response schema for make dataset request."""
     create_grayscale_mirror: bool = False
     tif_path: str = Field(min_length=1)
     geojson_path: str = Field(min_length=1)
@@ -266,6 +291,7 @@ class MakeDatasetRequest(BaseModel):
 
 
 class MakeDatasetFolderRequest(BaseModel):
+    """Validated request/response schema for make dataset folder request."""
     create_grayscale_mirror: bool = False
     source_root: str = Field(min_length=1, max_length=4096)
     out_dir: str = Field(min_length=1, max_length=4096)
@@ -287,18 +313,22 @@ class MakeDatasetFolderRequest(BaseModel):
 
 
 class ModuleFootprintsInspectRequest(BaseModel):
+    """Validated request/response schema for module footprints inspect request."""
     path: str = Field(min_length=1, max_length=4096)
 
 
 class SettingsPatch(BaseModel):
+    """Validated request/response schema for settings patch."""
     values: dict[str, dict[str, Any]]
 
 
 class SettingsReset(BaseModel):
+    """Validated request/response schema for settings reset."""
     sections: list[str] | None = None
 
 
 class UIStatePatch(BaseModel):
+    """Validated request/response schema for uistate patch."""
     values: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -330,6 +360,7 @@ class ModuleDimensionSet(BaseModel):
 
 
 class DetectRequest(BaseModel):
+    """Validated request/response schema for detect request."""
     mode: str = Field(default="orthomosaic_only")
     asset_path: str | None = Field(default=None, max_length=2048)
     reflectance_map_path: str | None = Field(default=None, max_length=2048)
@@ -374,9 +405,17 @@ class DetectRequest(BaseModel):
     hybrid_in_memory_loader: bool | None = None
     hybrid_max_ram_mb: int | None = Field(default=None, ge=128, le=16384)
     fast_batch_export: bool | None = None
+    create_export_zip: bool | None = None
+    auto_vlm_review: bool = True
+    auto_vlm_gate_mode: str = Field(default="smart", pattern="^(smart|doubtful_only|all)$")
+    auto_vlm_min_apply_conf: float = Field(default=0.80, ge=0.50, le=1.0)
+    enable_yoloe_pass2: bool = False
+    enable_legacy_heuristic_pass2: bool = False
+    yoloe_weights_path: str | None = Field(default=None, max_length=2048)
 
 
 class GeoJSONDetectionInput(BaseModel):
+    """Validated request/response schema for geo jsondetection input."""
     id: str = Field(min_length=1, max_length=128)
     class_index: int = Field(ge=0, le=40)
     confidence: float = Field(ge=0.0, le=1.0)
@@ -387,27 +426,38 @@ class GeoJSONDetectionInput(BaseModel):
 
 
 class GeoJSONAssetInput(BaseModel):
+    """Validated request/response schema for geo jsonasset input."""
     asset_id: str = Field(min_length=1, max_length=128)
     detections: list[GeoJSONDetectionInput] = Field(default_factory=list, max_length=50000)
 
 
 class GeoJSONExportRequest(BaseModel):
+    """Validated request/response schema for geo jsonexport request."""
     assets: list[GeoJSONAssetInput] = Field(min_length=1, max_length=100)
 
 
 class ExportONNXRequest(BaseModel):
+    """Validated request/response schema for export onnxrequest."""
     weights_path: str = Field(min_length=1, max_length=2048)
     output_dir: str = Field(min_length=1, max_length=2048)
     opset: int = Field(default=17, ge=12, le=20)
     dynamic: bool = False
+    qgis_deepness: bool = False
+    deepness_resolution_cm: float | None = Field(default=None, gt=0.0, le=1000.0)
+    deepness_tile_size: int | None = Field(default=None, ge=64, le=4096)
+    deepness_tile_overlap: int | None = Field(default=None, ge=0, le=90)
+    deepness_det_conf: float | None = Field(default=None, gt=0.0, lt=1.0)
+    deepness_det_iou_thresh: float | None = Field(default=None, gt=0.0, lt=1.0)
 
 
 class BrowseRequest(BaseModel):
+    """Validated request/response schema for browse request."""
     kind: str = Field(default="file", pattern="^(file|files|dir|zip)$")
     title: str = Field(default="Select path")
     initial_dir: str = Field(default="", max_length=1024)
 
 class ChangeFolderRequest(BaseModel):
+    """Validated request/response schema for change folder request."""
     path: str = Field(min_length=1, max_length=2048)
 
 

@@ -19,7 +19,12 @@ from .filesystem import (
 logger = logging.getLogger(__name__)
 
 _ALLOWED_READ_EXTS: frozenset[str] = frozenset({
-    ".yaml", ".yml", ".json", ".jsonl", ".geojson", ".kml", ".xml", ".txt", ".csv", ".tsv", ".md", ".ini", ".cfg", ".log", ".py",
+    ".yaml", ".yml", ".json", ".jsonl", ".geojson", ".kml", ".xml", ".txt", ".csv", ".tsv",
+    ".md", ".ini", ".cfg", ".log", ".toml", ".example",
+    ".py", ".html", ".css", ".js", ".ts", ".tsx", ".bat", ".ps1", ".sh", ".spec", ".sql",
+})
+_SOURCE_CODE_LIKE_EXTS: frozenset[str] = frozenset({
+    ".py", ".html", ".css", ".js", ".ts", ".tsx", ".bat", ".ps1", ".sh", ".spec", ".sql", ".md",
 })
 _BLOCKED_BASENAME_TOKENS: tuple[str, ...] = (
     "secret", "credential", "password", "token", ".env", "api_key", "apikey", "user_settings.json",
@@ -33,9 +38,14 @@ def _is_sensitive_filename(name: str) -> bool:
     low = str(name or "").strip().casefold()
     if not low:
         return True
+    if low in {".env.example", ".env.sample", ".env.template"}:
+        return False
     suffix = Path(low).suffix
     if suffix in _BLOCKED_EXTS:
         return True
+    if suffix in _SOURCE_CODE_LIKE_EXTS:
+        # Allow legitimate source/test files inside parent folders (e.g. secret_store.py, test_auth_tokens.py)
+        return False
     return any(tok in low for tok in _BLOCKED_BASENAME_TOKENS)
 
 
@@ -322,6 +332,7 @@ def build_mcp_data_inventory(
                     "readable_metadata": (not is_dir) and (child.suffix.casefold() in _ALLOWED_READ_EXTS),
                 })
             except OSError:
+                logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/mcp_data_access.py:325", exc_info=True)
                 continue
             if len(entries) >= cap:
                 break
@@ -402,9 +413,11 @@ def read_mcp_data_metadata_file(
     folder_key: str,
     relative_path: str,
     max_bytes: int = 32768,
+    start_line: int | None = None,
+    end_line: int | None = None,
     hosted_data_root: Path | None = None,
 ) -> dict[str, Any]:
-    """Safely read a bounded metadata/manifest text file inside a user-configured Settings folder."""
+    """Safely read a bounded metadata/text/source file inside a user-configured Settings folder."""
     roots = resolve_configured_data_roots(app_home, settings_dict, hosted_data_root=hosted_data_root)
     req_key = str(folder_key or "").strip().casefold()
     if req_key not in roots:
@@ -421,14 +434,35 @@ def read_mcp_data_metadata_file(
     if _is_sensitive_filename(cand.name) or any(_is_sensitive_filename(part) for part in Path(rel_clean).parts):
         raise PermissionError("Reading credential, secret, or database files through MCP is prohibited.")
     if cand.suffix.casefold() not in _ALLOWED_READ_EXTS:
-        raise ValueError(f"Only metadata text files ({', '.join(sorted(_ALLOWED_READ_EXTS))}) can be read.")
+        raise ValueError(f"Only metadata/source text files ({', '.join(sorted(_ALLOWED_READ_EXTS))}) can be read.")
 
     reject_linked_path_components(root_dir, cand, label=f"{req_key}/{rel_clean}")
     resolved = resolve_within_root(root_dir, cand, label=f"{req_key}/{rel_clean}", must_exist=True)
     if not is_regular_nonsymlink_file(resolved):
         raise ValueError("Target is not a regular file.")
 
-    cap = max(256, min(65536, int(max_bytes)))
+    size_bytes = int(resolved.stat().st_size)
+    if start_line is not None or end_line is not None:
+        with open_regular_file_verified(resolved) as fh:
+            raw_full = fh.read(_MAX_MCP_WRITE_BYTES + 1)
+        if len(raw_full) > _MAX_MCP_WRITE_BYTES:
+            raise ValueError("File exceeds 8 MiB line-read limit; read by byte window instead.")
+        lines = raw_full.decode("utf-8", errors="replace").splitlines()
+        s_i = max(1, int(start_line or 1))
+        e_i = max(s_i, min(len(lines), int(end_line or (s_i + 399))))
+        sliced = lines[s_i - 1 : e_i]
+        return {
+            "folder_key": req_key,
+            "relative_path": resolved.relative_to(root_dir).as_posix(),
+            "size_bytes": size_bytes,
+            "total_lines": len(lines),
+            "start_line": s_i,
+            "end_line": e_i,
+            "truncated": e_i < len(lines),
+            "content": "\n".join(sliced),
+        }
+
+    cap = max(256, min(262144, int(max_bytes)))
     with open_regular_file_verified(resolved) as fh:
         raw = fh.read(cap + 1)
     truncated = len(raw) > cap
@@ -436,14 +470,16 @@ def read_mcp_data_metadata_file(
     return {
         "folder_key": req_key,
         "relative_path": resolved.relative_to(root_dir).as_posix(),
-        "size_bytes": int(resolved.stat().st_size),
+        "size_bytes": size_bytes,
         "truncated": truncated,
         "content": text,
     }
 
 
 _ALLOWED_WRITE_DATA_EXTS: frozenset[str] = frozenset({
-    ".yaml", ".yml", ".json", ".jsonl", ".geojson", ".kml", ".xml", ".txt", ".csv", ".tsv", ".md", ".ini", ".toml", ".cfg",
+    ".yaml", ".yml", ".json", ".jsonl", ".geojson", ".kml", ".xml", ".txt", ".csv", ".tsv",
+    ".md", ".ini", ".toml", ".cfg", ".log", ".example",
+    ".py", ".html", ".css", ".js", ".ts", ".tsx", ".bat", ".ps1", ".sh", ".spec", ".sql",
 })
 _ALLOWED_SOURCE_EXTS: frozenset[str] = frozenset({
     ".py", ".html", ".css", ".js", ".ts", ".tsx", ".json", ".yaml", ".yml", ".toml", ".md", ".txt", ".tsv", ".ini", ".cfg", ".example", ".ps1", ".bat", ".sh", ".spec",
@@ -479,7 +515,8 @@ def _atomic_write_text_no_follow(target: Path, content: str) -> int:
         raise
     else:
         os.close(fd)
-    os.replace(str(tmp), str(target))
+    from .core.filesystem import atomic_replace_with_retry
+    atomic_replace_with_retry(tmp, target)
     return len(raw_bytes)
 
 
@@ -489,10 +526,15 @@ def write_mcp_data_file(
     *,
     folder_key: str,
     relative_path: str,
-    content: str,
+    content: str | None = None,
+    search_text: str | None = None,
+    replace_text: str | None = None,
+    replace_all: bool = False,
     hosted_data_root: Path | None = None,
 ) -> dict[str, Any]:
-    """Safely write/edit a text/label/YAML/JSON file inside a user-configured Settings folder (full MCP mode only)."""
+    """Safely write or patch any non-sensitive text/data/source file inside a configured Settings folder (full MCP mode)."""
+    import ast as _ast
+
     roots = resolve_configured_data_roots(app_home, settings_dict, hosted_data_root=hosted_data_root)
     req_key = str(folder_key or "").strip().casefold()
     if req_key not in roots:
@@ -509,16 +551,48 @@ def write_mcp_data_file(
     if _is_sensitive_filename(cand.name) or any(_is_sensitive_filename(part) for part in Path(rel_clean).parts):
         raise PermissionError("Writing credential, secret, or database files through MCP is prohibited.")
     if cand.suffix.casefold() not in _ALLOWED_WRITE_DATA_EXTS:
-        raise ValueError(f"Only text/data files ({', '.join(sorted(_ALLOWED_WRITE_DATA_EXTS))}) can be written.")
+        raise ValueError(f"Only text/data/source files ({', '.join(sorted(_ALLOWED_WRITE_DATA_EXTS))}) can be written.")
 
     reject_linked_path_components(root_dir, cand, label=f"{req_key}/{rel_clean}")
     resolved = resolve_within_root(root_dir, cand, label=f"{req_key}/{rel_clean}", must_exist=False)
-    written = _atomic_write_text_no_follow(resolved, str(content))
+
+    replacements_made = 0
+    if content is not None:
+        new_text = str(content)
+        mode = "overwrite"
+        replacements_made = 1
+    elif search_text is not None and replace_text is not None:
+        if not resolved.is_file():
+            raise ValueError(f"Cannot patch non-existent file: {rel_clean}")
+        old_text = resolved.read_text(encoding="utf-8")
+        needle = str(search_text)
+        if not needle or needle not in old_text:
+            raise ValueError("search_text was not found in target file.")
+        if replace_all:
+            replacements_made = old_text.count(needle)
+            new_text = old_text.replace(needle, str(replace_text))
+            mode = "patch_all"
+        else:
+            replacements_made = 1
+            new_text = old_text.replace(needle, str(replace_text), 1)
+            mode = "patch"
+    else:
+        raise ValueError("Provide either 'content' or both 'search_text' and 'replace_text'.")
+
+    if resolved.suffix.casefold() == ".py":
+        try:
+            _ast.parse(new_text, filename=str(resolved))
+        except SyntaxError as exc:
+            raise ValueError(f"Refused to write invalid Python syntax in {rel_clean}: {exc}") from exc
+
+    written = _atomic_write_text_no_follow(resolved, new_text)
     return {
         "ok": True,
+        "mode": mode,
         "folder_key": req_key,
         "relative_path": resolved.relative_to(root_dir).as_posix(),
         "bytes_written": written,
+        "replacements": replacements_made,
     }
 
 
@@ -733,6 +807,7 @@ def search_mcp_source(
                 continue
             raw_lines = fp.read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError:
+            logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/mcp_data_access.py:736", exc_info=True)
             continue
         for lineno, line_txt in enumerate(raw_lines, start=1):
             hay = line_txt if case_sensitive else line_txt.casefold()
@@ -778,6 +853,10 @@ _MCP_BLOCKED_DIRECT_ROUTES: frozenset[str] = frozenset({
     "/api/v1/system/mcp/auto-configure",
     "/api/v1/backup/restore",
     "/api/v1/system/open-folder",
+    "/api/v1/system/folder-path",
+    "/api/v1/system/install-torch",
+    "/api/v1/system/app-update/apply",
+    "/api/v1/system/startup",
     "/api/v1/browse",
     "/api/v1/workspace/browse",
 })
@@ -830,6 +909,19 @@ _MCP_PATH_FIELD_NAMES: frozenset[str] = frozenset({
     "output_dir",
     "runsdir",
     "zip_path",
+    "selected_tif_paths",
+    "training_only_yamls",
+    "source_image",
+    "yoloe_weights_path",
+    "yoloeweightspath",
+    "calibration_path",
+    "tif_path",
+    "parent_dir",
+    "initial_dir",
+    "archive_path",
+    "destination",
+    "dest_path",
+    "target_path",
 })
 
 
@@ -838,6 +930,12 @@ def _is_within_any_allowed_root(candidate: Path, allowed_roots: list[Path], *, l
     from pathlib import PureWindowsPath
 
     raw_str = str(candidate)
+    if "\x00" in raw_str:
+        raise PermissionError(f"MCP path '{label}' contains an illegal null byte.")
+    if raw_str.startswith(("\\\\", "//")):
+        raise PermissionError(f"MCP path '{label}' cannot use UNC or Windows device prefixes.")
+    if len(raw_str) >= 2 and raw_str[0].isalpha() and raw_str[1] == ":" and (len(raw_str) == 2 or raw_str[2] not in ("\\", "/")):
+        raise PermissionError(f"MCP path '{label}' cannot use drive-relative Windows paths.")
     win_p = PureWindowsPath(raw_str)
     if os.name != "nt" and win_p.is_absolute() and not candidate.is_absolute():
         return False
@@ -851,6 +949,7 @@ def _is_within_any_allowed_root(candidate: Path, allowed_roots: list[Path], *, l
         try:
             resolved.relative_to(root)
         except ValueError:
+            logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/mcp_data_access.py:854", exc_info=True)
             continue
         reject_linked_path_components(root, cand_exp, label=label)
         resolve_within_root(root, cand_exp, label=label, must_exist=False)
@@ -877,7 +976,7 @@ def validate_mcp_request_parent_folder_jail(
     norm_method = str(method or "GET").upper()
 
     if norm_path in _MCP_BLOCKED_DIRECT_ROUTES or norm_path.startswith(
-        ("/api/v1/system/local-tunnel", "/api/v1/system/docker-host")
+        ("/api/v1/system/local-tunnel", "/api/v1/system/docker-host", "/api/v1/system/setup/")
     ):
         raise PermissionError(
             f"Endpoint '{norm_path}' cannot be invoked by MCP; use Parent-Folder-jailed MCP tools or the local HelioRise UI."
@@ -896,6 +995,11 @@ def validate_mcp_request_parent_folder_jail(
             allowed_roots.append(rp)
     if home_resolved not in allowed_roots:
         allowed_roots.append(home_resolved)
+    ai_sec_full = (settings_dict.get("AI_COPILOT") or {}) if isinstance(settings_dict, dict) else {}
+    if str(ai_sec_full.get("McpAutoApproveMode") or "").strip().casefold() == "full":
+        app_root_resolved = Path(app_root).expanduser().resolve()
+        if app_root_resolved not in allowed_roots:
+            allowed_roots.append(app_root_resolved)
 
     data_parent_root = roots_map.get("data_parent", {}).get("resolved_path")
     settings_anchor_roots: list[Path] = []
@@ -913,35 +1017,71 @@ def validate_mcp_request_parent_folder_jail(
     if norm_path == "/api/v1/settings" and norm_method in {"PUT", "POST", "PATCH"}:
         vals = json_payload.get("values") if isinstance(json_payload, dict) else None
         if isinstance(vals, dict):
-            ai_sec = vals.get("AI_COPILOT")
-            if isinstance(ai_sec, dict):
-                for k in ai_sec:
-                    if str(k).strip().casefold() in _MCP_LOCKED_COPILOT_KEYS:
-                        raise PermissionError("MCP clients cannot modify their own MCP approval policy.")
-            paths_sec = vals.get("PATHS")
-            if isinstance(paths_sec, dict):
-                for pk, pv in paths_sec.items():
-                    if isinstance(pv, str) and pv.strip():
-                        cand_p = Path(pv.strip()).expanduser()
-                        if not _is_within_any_allowed_root(cand_p, settings_anchor_roots, label=f"PATHS.{pk}"):
-                            raise PermissionError(
-                                f"MCP cannot set PATHS.{pk} outside the configured DataParentFolder / SolarPV workspace."
-                            )
-            tr_sec = vals.get("TRAINING")
-            if isinstance(tr_sec, dict):
-                for tk in ("RunsDir", "BaseModel"):
-                    tv = tr_sec.get(tk)
-                    if isinstance(tv, str) and tv.strip():
+            for sec_name, sec_body in vals.items():
+                sec_up = str(sec_name).strip().upper()
+                if not isinstance(sec_body, dict):
+                    continue
+                if sec_up == "AI_COPILOT":
+                    for k in sec_body:
+                        k_cf = str(k).strip().casefold()
+                        if k_cf in _MCP_LOCKED_COPILOT_KEYS:
+                            raise PermissionError("MCP clients cannot modify their own MCP approval policy.")
+                        if k_cf == "apikey":
+                            raise PermissionError("MCP clients cannot modify stored AI_COPILOT credentials.")
+                elif sec_up == "VLM":
+                    for k in sec_body:
+                        if str(k).strip().casefold() == "apikey":
+                            raise PermissionError("MCP clients cannot modify stored VLM credentials.")
+                elif sec_up == "PATHS":
+                    for pk, pv in sec_body.items():
+                        if isinstance(pv, str) and pv.strip():
+                            cand_p = Path(pv.strip()).expanduser()
+                            if not _is_within_any_allowed_root(cand_p, settings_anchor_roots, label=f"PATHS.{pk}"):
+                                raise PermissionError(
+                                    f"MCP cannot set PATHS.{pk} outside the configured DataParentFolder / SolarPV workspace."
+                                )
+                elif sec_up == "TRAINING":
+                    for tk, tv in sec_body.items():
+                        tk_cf = str(tk).strip().casefold()
+                        if tk_cf not in {"runsdir", "basemodel"} or not isinstance(tv, str) or not tv.strip():
+                            continue
                         raw_tv = tv.strip()
-                        if tk == "BaseModel" and _re.fullmatch(r"yolo[A-Za-z0-9._-]+\.pt", raw_tv):
+                        if tk_cf == "basemodel" and _re.fullmatch(r"yolo[A-Za-z0-9._-]+\.pt", raw_tv):
                             continue
                         cand_tp = Path(raw_tv).expanduser()
-                        if not cand_tp.is_absolute() and tk == "RunsDir":
+                        if not cand_tp.is_absolute() and tk_cf == "runsdir":
                             cand_tp = home_resolved / cand_tp
-                        check_roots = allowed_roots if tk == "BaseModel" else settings_anchor_roots
+                        check_roots = allowed_roots if tk_cf == "basemodel" else settings_anchor_roots
                         if not _is_within_any_allowed_root(cand_tp, check_roots, label=f"TRAINING.{tk}"):
                             raise PermissionError(
                                 f"MCP cannot set TRAINING.{tk} outside the configured DataParentFolder / SolarPV workspace."
+                            )
+                elif sec_up == "DETECTION":
+                    for dk, dv in sec_body.items():
+                        dk_cf = str(dk).strip().casefold()
+                        if dk_cf == "yoloeweightspath" and isinstance(dv, str) and dv.strip():
+                            raw_dv = dv.strip()
+                            if _re.fullmatch(r"yoloe-[A-Za-z0-9._-]+\.pt", raw_dv):
+                                continue
+                            cand_dp = Path(raw_dv).expanduser()
+                            if not _is_within_any_allowed_root(cand_dp, allowed_roots, label=f"DETECTION.{dk}"):
+                                raise PermissionError(
+                                    f"MCP cannot set DETECTION.{dk} outside the configured DataParentFolder / SolarPV workspace."
+                                )
+                # Also guard any other path-like key inside any settings section
+                for sk, sv in sec_body.items():
+                    sk_cf = str(sk).strip().casefold()
+                    if sec_up in {"PATHS", "TRAINING", "DETECTION"} and sk_cf in {"runsdir", "basemodel", "yoloeweightspath"}:
+                        continue
+                    if sec_up == "PATHS":
+                        continue
+                    if isinstance(sv, str) and sv.strip() and (
+                        sk_cf in _MCP_PATH_FIELD_NAMES or sk_cf.endswith(("path", "paths", "dir", "dirs", "folder", "folders"))
+                    ):
+                        cand_any = Path(sv.strip()).expanduser()
+                        if not _is_within_any_allowed_root(cand_any, allowed_roots, label=f"{sec_name}.{sk}"):
+                            raise PermissionError(
+                                f"MCP cannot set {sec_name}.{sk} outside the configured DataParentFolder / SolarPV workspace."
                             )
         return
 
@@ -950,7 +1090,9 @@ def validate_mcp_request_parent_folder_jail(
             return
         if key_cf in {"relative_path", "subpath"} and norm_path.startswith("/api/v1/system/mcp-data/"):
             return
-        is_path_key = key_cf in _MCP_PATH_FIELD_NAMES or key_cf.endswith(("_path", "_dir", "_folder"))
+        is_path_key = key_cf in _MCP_PATH_FIELD_NAMES or key_cf.endswith(
+            ("_path", "_paths", "_dir", "_dirs", "_folder", "_folders", "_root", "_roots", "_yaml", "_yamls", "_file", "_files")
+        )
         if not is_path_key:
             return
         raw = val.strip()

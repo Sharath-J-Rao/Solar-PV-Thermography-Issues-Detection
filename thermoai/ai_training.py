@@ -149,6 +149,7 @@ def dataset_fingerprint(
     source: Path, class_names: list[str], class_counts: list[int], train_count: int, val_count: int,
     content_fingerprint: str,
 ) -> str:
+    """Execute dataset fingerprint."""
     digest = hashlib.sha256()
     digest.update(source.read_bytes())
     digest.update(json.dumps({"classes": class_names, "counts": class_counts,
@@ -256,6 +257,7 @@ def create_training_recommendation(
     provider=request_recommendation,
     allowed_root: str | Path | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Execute create training recommendation."""
     summary = summarize_dataset(data_yaml, allowed_root=allowed_root)
     return summary, validate_recommendation(provider(summary, current_config))
 
@@ -376,6 +378,7 @@ def _metric_value(final: dict[str, Any], candidates: tuple[str, ...]) -> float |
         try:
             number = float(value)
         except (TypeError, ValueError, OverflowError):
+            logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/ai_training.py:379", exc_info=True)
             continue
         if math.isfinite(number) and 0.0 <= number <= 1.0:
             return number
@@ -607,7 +610,7 @@ def summarize_training_sources(
         stat = image_path.stat()
         negative_rows.append((str(image_path).casefold(), category, source_folder, image_path, stat.st_size, stat.st_mtime_ns))
     negative_rows.sort(key=lambda item: item[0])
-    for _key, category, source_folder, image_path, size_bytes, mtime_ns in negative_rows:
+    for _key, category, source_folder, image_path, _size_bytes, _mtime_ns in negative_rows:
         digest.update(b"negative\0")
         digest.update(category.encode("utf-8", errors="replace"))
         digest.update(b"\0")

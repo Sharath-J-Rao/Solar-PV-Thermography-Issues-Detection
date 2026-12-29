@@ -626,6 +626,7 @@ def build_qgis_plugin_router(
                 resolved = resolve_within_root(root, candidate, label="Plugin asset image", must_exist=True)
                 break
             except (PathBoundaryError, OSError, ValueError):
+                logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/routes/qgis_plugin.py:629", exc_info=True)
                 continue
         if resolved is None:
             if hosted_data_root is not None:

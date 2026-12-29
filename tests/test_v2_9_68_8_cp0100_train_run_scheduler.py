@@ -102,7 +102,7 @@ def test_hr99_scheduler_auto_chains_best_pt_auto_stops_stuck_run_and_completes_o
         "items": [
             {"id": "r1", "label": "Poly Base", "technology_filter": "crystalline_silicon", "epochs": 10},
             {"id": "r2", "label": "Stuck Hotspot Run", "technology_filter": "crystalline_silicon", "focus_classes": [1], "epochs": 15},
-            {"id": "r3", "label": "Thin-Film Followup", "technology_filter": "thin_film", "focus_classes": [21], "epochs": 12},
+            {"id": "r3", "label": "Thin-Film Followup", "technology_filter": "thin_film", "focus_classes": [21], "epochs": 12, "allow_cross_tech_chain": True},
         ],
     })
 

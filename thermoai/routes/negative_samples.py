@@ -1,4 +1,5 @@
 """Negative-sample management endpoints."""
+import logging
 from typing import Any, Callable
 from pathlib import Path
 import re
@@ -6,6 +7,10 @@ import uuid
 
 from ..filesystem import PathBoundaryError, reject_linked_path_components, resolve_within_root
 from ..store import StoreError
+
+from ..schemas import (NegativeSampleAddRequest, NegativeSampleClipRequest,
+    NegativeSampleGeoJSONImportRequest,
+                       NegativeSamplePreviewRequest, ExportExcludedHardNegativesRequest)
 
 try:
     from fastapi import APIRouter, HTTPException, Query, Response
@@ -20,9 +25,6 @@ except ImportError:  # pragma: no cover - headless test fallback
             self.status_code = status_code
             self.detail = detail
 
-from ..schemas import (NegativeSampleAddRequest, NegativeSampleClipRequest,
-    NegativeSampleGeoJSONImportRequest,
-                       NegativeSamplePreviewRequest, ExportExcludedHardNegativesRequest)
 
 
 def _constrain_negative_sample_path(
@@ -50,6 +52,7 @@ def _constrain_negative_sample_path(
             reject_linked_path_components(root, candidate, label=label)
             return str(resolve_within_root(root, candidate, label=label, must_exist=True))
         except (PathBoundaryError, OSError, ValueError):
+            logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/routes/negative_samples.py:53", exc_info=True)
             continue
     raise PathBoundaryError(f"{label} is outside SOLARPV_DATA_ROOT.")
 

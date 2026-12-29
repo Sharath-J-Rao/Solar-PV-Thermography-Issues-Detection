@@ -11,7 +11,7 @@
     <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32' fill='none'%3E%3Crect x='1.25' y='1.25' width='29.5' height='29.5' rx='7.5' fill='%23091220' stroke='%2322d3ee' stroke-width='1.8'/%3E%3Crect x='7.5' y='18' width='4.2' height='6.2' rx='1.2' fill='%230284c7'/%3E%3Crect x='13.9' y='13.5' width='4.2' height='10.7' rx='1.2' fill='%2338bdf8'/%3E%3Crect x='20.3' y='9' width='4.2' height='15.2' rx='1.2' fill='%23f59e0b'/%3E%3Cpath d='M22.4 4.2L23.05 5.95L24.8 6.6L23.05 7.25L22.4 9L21.75 7.25L20 6.6L21.75 5.95L22.4 4.2Z' fill='%23fef08a'/%3E%3C/svg%3E">
     <link rel="preconnect" href="https://fonts.googleapis.com/">
     <link rel="preconnect" href="https://fonts.gstatic.com/" crossorigin="">
-    <script id="solarpv-runtime-config">window.__SOLARPV_CONFIG__ = {"aiCopilotEnabled": true, "appVersion": "2.9.68.10"};</script>
+    <script id="solarpv-runtime-config">window.__SOLARPV_CONFIG__ = {"aiCopilotEnabled": true, "appVersion": "2.9.68.11"};</script>
     <script>
       try {
         var raw = localStorage.getItem('tpai.theme');
@@ -13089,22 +13089,36 @@ var ZoomOut = createLucideIcon("zoom-out", [
 // src/lib/api.ts
 var import_client = require_client();
 var STORAGE_PREFIX = "tpai.";
-var RUNTIME_CFG = (typeof window !== "undefined" && window.__SOLARPV_CONFIG__) ? window.__SOLARPV_CONFIG__ : { aiCopilotEnabled: true, appVersion: "2.9.68.10" };
+var RUNTIME_CFG = (typeof window !== "undefined" && window.__SOLARPV_CONFIG__) ? window.__SOLARPV_CONFIG__ : { aiCopilotEnabled: true, appVersion: "2.9.68.98" };
 var AI_COPILOT_ENABLED = RUNTIME_CFG.aiCopilotEnabled !== false;
-var APP_VERSION_LABEL = `v${RUNTIME_CFG.appVersion || "2.9.68.10"}`;
+var APP_VERSION_LABEL = `v${RUNTIME_CFG.appVersion || "2.9.68.98"}`;
 var UI_STATE_CACHE = {};
 var _uiStateTimer = null;
 
 function seedLocalUIStateSync() {
 	const out = {};
+	const legacyKeys = [];
 	try {
 		for (let i = 0; i < localStorage.length; i++) {
 			const k = localStorage.key(i);
-			if (k && k.startsWith(STORAGE_PREFIX)) {
+			if (!k) continue;
+			if (k.startsWith(STORAGE_PREFIX)) {
 				const shortK = k.slice(STORAGE_PREFIX.length);
 				const raw = localStorage.getItem(k);
 				try { out[shortK] = JSON.parse(raw); } catch { out[shortK] = raw; }
+			} else if (k.startsWith("solarpv.") && k !== "solarpv.trackedActiveJobs.v1") {
+				legacyKeys.push(k);
 			}
+		}
+		for (const lk of legacyKeys) {
+			const shortK = lk.slice("solarpv.".length);
+			if (!shortK || shortK === "hosted_token") continue;
+			const raw = localStorage.getItem(lk);
+			if (!Object.prototype.hasOwnProperty.call(out, shortK) && raw !== null) {
+				try { out[shortK] = JSON.parse(raw); } catch { out[shortK] = raw; }
+				try { localStorage.setItem(STORAGE_PREFIX + shortK, raw); } catch {}
+			}
+			try { localStorage.removeItem(lk); } catch {}
 		}
 	} catch {}
 	Object.assign(UI_STATE_CACHE, out);
@@ -13379,6 +13393,9 @@ function post(path, body) {
 function put(path, body) {
 	return api(path, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body ?? {}) });
 }
+function patch(path, body) {
+	return api(path, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body ?? {}) });
+}
 function del(path) { return api(path, { method: "DELETE" }); }
 
 async function fetchCompletedTrainingExperimentJobs() {
@@ -13619,11 +13636,22 @@ function subscribeJobLifecycle(jobId, onUpdate) {
 	if (!jobId || typeof onUpdate !== "function") return () => {};
 	let closed = false;
 	let es = null;
+	let authAbort = null;
 	let pollTimer = null;
 	const isTerminal = (st) => ["completed", "failed", "cancelled", "interrupted"].includes(String(st || "").toLowerCase());
+	const dispatchPayload = (rawData) => {
+		if (closed || !rawData) return;
+		try {
+			const payload = JSON.parse(rawData);
+			const doc = payload?.job || payload;
+			onUpdate(doc);
+			if (isTerminal(doc?.status)) stopAll();
+		} catch {}
+	};
 	const stopAll = () => {
 		closed = true;
 		if (es) { try { es.close(); } catch {} es = null; }
+		if (authAbort) { try { authAbort.abort(); } catch {} authAbort = null; }
 		if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
 	};
 	const startPolling = () => {
@@ -13648,20 +13676,47 @@ function subscribeJobLifecycle(jobId, onUpdate) {
 			}
 		};
 		void tick();
-		pollTimer = setInterval(tick, 1500);
+		pollTimer = setInterval(() => { if (isTabVisible()) void tick(); }, 1500);
 	};
-	if (typeof EventSource !== "undefined" && !getAuthToken()) {
+	const streamUrl = `/api/v1/jobs/${encodeURIComponent(jobId)}/events/stream`;
+	const token = getAuthToken();
+	if (token && typeof fetch === "function" && typeof AbortController !== "undefined") {
+		// WEB-06: Authenticated SSE via streaming fetch() + Bearer header so hosted-token sessions avoid polling storms.
+		authAbort = new AbortController();
+		void (async () => {
+			try {
+				const res = await fetch(streamUrl, {
+					headers: { Authorization: `Bearer ${token}`, Accept: "text/event-stream" },
+					signal: authAbort.signal
+				});
+				if (!res.ok || !res.body) {
+					if (!closed) startPolling();
+					return;
+				}
+				const reader = res.body.getReader();
+				const decoder = new TextDecoder("utf-8");
+				let buf = "";
+				while (!closed) {
+					const { value, done } = await reader.read();
+					if (done) break;
+					buf += decoder.decode(value, { stream: true });
+					let sepIdx;
+					while ((sepIdx = buf.indexOf("\n\n")) !== -1) {
+						const frame = buf.slice(0, sepIdx);
+						buf = buf.slice(sepIdx + 2);
+						const dataLines = frame.split(/\r?\n/).filter((ln) => ln.startsWith("data:")).map((ln) => ln.slice(5).trim());
+						if (dataLines.length > 0) dispatchPayload(dataLines.join("\n"));
+					}
+				}
+				if (!closed) startPolling();
+			} catch {
+				if (!closed) startPolling();
+			}
+		})();
+	} else if (typeof EventSource !== "undefined" && !token) {
 		try {
-			es = new EventSource(`/api/v1/jobs/${encodeURIComponent(jobId)}/events/stream`);
-			const handleEvt = (ev) => {
-				if (closed || !ev?.data) return;
-				try {
-					const payload = JSON.parse(ev.data);
-					const doc = payload?.job || payload;
-					onUpdate(doc);
-					if (isTerminal(doc?.status)) stopAll();
-				} catch {}
-			};
+			es = new EventSource(streamUrl);
+			const handleEvt = (ev) => dispatchPayload(ev?.data);
 			es.addEventListener("snapshot", handleEvt);
 			es.addEventListener("job", handleEvt);
 			es.onmessage = handleEvt;
@@ -13676,6 +13731,162 @@ function subscribeJobLifecycle(jobId, onUpdate) {
 		startPolling();
 	}
 	return stopAll;
+}
+
+// PEND-06: Single shared authenticated SSE multiplexer (`/api/v1/events/stream`) retiring idle global polling storms.
+const _unifiedEventsBus = {
+	listeners: new Set(),
+	connected: false,
+	lastState: null,
+	es: null,
+	authAbort: null,
+	reconnectTimer: null,
+	backoffMs: 1500,
+	authDeniedToken: null
+};
+
+function isUnifiedEventsConnected() {
+	return Boolean(_unifiedEventsBus.connected);
+}
+
+function _stopUnifiedEventsStream() {
+	_unifiedEventsBus.connected = false;
+	if (_unifiedEventsBus.reconnectTimer) {
+		clearTimeout(_unifiedEventsBus.reconnectTimer);
+		_unifiedEventsBus.reconnectTimer = null;
+	}
+	if (_unifiedEventsBus.es) {
+		try { _unifiedEventsBus.es.close(); } catch {}
+		_unifiedEventsBus.es = null;
+	}
+	if (_unifiedEventsBus.authAbort) {
+		try { _unifiedEventsBus.authAbort.abort(); } catch {}
+		_unifiedEventsBus.authAbort = null;
+	}
+}
+
+function _scheduleUnifiedEventsReconnect() {
+	if (_unifiedEventsBus.listeners.size === 0 || _unifiedEventsBus.reconnectTimer) return;
+	const delay = Math.min(15000, _unifiedEventsBus.backoffMs);
+	_unifiedEventsBus.backoffMs = Math.min(15000, Math.round(delay * 1.6));
+	_unifiedEventsBus.reconnectTimer = setTimeout(() => {
+		_unifiedEventsBus.reconnectTimer = null;
+		if (_unifiedEventsBus.listeners.size > 0) _startUnifiedEventsStream();
+	}, delay);
+}
+
+function _dispatchUnifiedEventsPayload(rawData) {
+	if (!rawData) return;
+	try {
+		const snap = JSON.parse(rawData);
+		_unifiedEventsBus.connected = true;
+		_unifiedEventsBus.backoffMs = 1500;
+		_unifiedEventsBus.lastState = snap;
+		for (const fn of _unifiedEventsBus.listeners) {
+			try { fn(snap); } catch {}
+		}
+	} catch {}
+}
+
+function _startUnifiedEventsStream() {
+	if (_unifiedEventsBus.listeners.size === 0 || _unifiedEventsBus.es || _unifiedEventsBus.authAbort) return;
+	const streamUrl = "/api/v1/events/stream";
+	const token = getAuthToken();
+	if (_unifiedEventsBus.authDeniedToken !== null && _unifiedEventsBus.authDeniedToken === String(token || "")) return;
+	_unifiedEventsBus.authDeniedToken = null;
+	if (token && typeof fetch === "function" && typeof AbortController !== "undefined") {
+		const ctrl = new AbortController();
+		_unifiedEventsBus.authAbort = ctrl;
+		void (async () => {
+			let authDenied = false;
+			try {
+				const res = await fetch(streamUrl, {
+					headers: { Authorization: `Bearer ${token}`, Accept: "text/event-stream" },
+					signal: ctrl.signal
+				});
+				if (res.status === 401 || res.status === 403) {
+					authDenied = true;
+					_unifiedEventsBus.authDeniedToken = String(token || "");
+					_unifiedEventsBus.connected = false;
+					return;
+				}
+				if (!res.ok || !res.body) {
+					if (_unifiedEventsBus.authAbort === ctrl) _unifiedEventsBus.authAbort = null;
+					_unifiedEventsBus.connected = false;
+					_scheduleUnifiedEventsReconnect();
+					return;
+				}
+				_unifiedEventsBus.connected = true;
+				_unifiedEventsBus.backoffMs = 1500;
+				const reader = res.body.getReader();
+				const decoder = new TextDecoder("utf-8");
+				let buf = "";
+				while (_unifiedEventsBus.authAbort === ctrl && _unifiedEventsBus.listeners.size > 0) {
+					const { value, done } = await reader.read();
+					if (done) break;
+					buf += decoder.decode(value, { stream: true });
+					let sepIdx;
+					while ((sepIdx = buf.indexOf("\n\n")) !== -1) {
+						const frame = buf.slice(0, sepIdx);
+						buf = buf.slice(sepIdx + 2);
+						const lines = frame.split(/\r?\n/);
+						const evtLine = lines.find((ln) => ln.startsWith("event:"));
+						const evtType = evtLine ? evtLine.slice(6).trim() : "state";
+						if (evtType === "heartbeat") {
+							_unifiedEventsBus.connected = true;
+							continue;
+						}
+						const dataLines = lines.filter((ln) => ln.startsWith("data:")).map((ln) => ln.slice(5).trim());
+						if (dataLines.length > 0) _dispatchUnifiedEventsPayload(dataLines.join("\n"));
+					}
+				}
+			} catch {
+				// Reconnect on transient drop; fallback intervals stay active while disconnected.
+			} finally {
+				if (_unifiedEventsBus.authAbort === ctrl) {
+					_unifiedEventsBus.authAbort = null;
+					_unifiedEventsBus.connected = false;
+					if (!authDenied) _scheduleUnifiedEventsReconnect();
+				}
+			}
+		})();
+	} else if (typeof EventSource !== "undefined" && !token) {
+		try {
+			const es = new EventSource(streamUrl);
+			_unifiedEventsBus.es = es;
+			es.addEventListener("open", () => {
+				_unifiedEventsBus.connected = true;
+				_unifiedEventsBus.backoffMs = 1500;
+			});
+			es.addEventListener("state", (ev) => _dispatchUnifiedEventsPayload(ev?.data));
+			es.addEventListener("heartbeat", () => { _unifiedEventsBus.connected = true; });
+			es.onmessage = (ev) => _dispatchUnifiedEventsPayload(ev?.data);
+			es.onerror = () => {
+				if (_unifiedEventsBus.es === es) {
+					try { es.close(); } catch {}
+					_unifiedEventsBus.es = null;
+					_unifiedEventsBus.connected = false;
+					_scheduleUnifiedEventsReconnect();
+				}
+			};
+		} catch {
+			_unifiedEventsBus.connected = false;
+			_scheduleUnifiedEventsReconnect();
+		}
+	}
+}
+
+function subscribeUnifiedEvents(onState) {
+	if (typeof onState !== "function") return () => {};
+	_unifiedEventsBus.listeners.add(onState);
+	if (_unifiedEventsBus.lastState) {
+		try { onState(_unifiedEventsBus.lastState); } catch {}
+	}
+	_startUnifiedEventsStream();
+	return () => {
+		_unifiedEventsBus.listeners.delete(onState);
+		if (_unifiedEventsBus.listeners.size === 0) _stopUnifiedEventsStream();
+	};
 }
 
 // Each mounted chat owns its job subscriptions and disposes them on unmount.
@@ -13699,16 +13910,81 @@ function useActionJobs(notify) {
 	};
 }
 
+// WEB-05: Shared tab visibility gate so background polling pauses when browser tab is hidden.
+function isTabVisible() {
+ return typeof document === "undefined" || document.visibilityState !== "hidden";
+}
+// Hosted / remote folder & file picker with short-TTL browseCache and navigation history (WEB-02).
+const WORKSPACE_BROWSE_CACHE = new Map();
+const WORKSPACE_BROWSE_CACHE_TTL_MS = 15000;
+async function browseProjectPath(kind, title, initialDir) {
+ const cfg = await fetchServerSettings(false);
+ const norm = s => String(s || "").trim().replace(/\\/g,"/").replace(/\/+$/,"");
+ const root = norm(cfg?.PATHS?.DataParentFolder);
+ if (!root) throw new Error("Configure Parent data folder first.");
+ const seed = norm(initialDir);
+ let current = seed.toLowerCase().startsWith(root.toLowerCase()+"/") ? seed.slice(root.length+1) : "";
+ const abs = p => root + (p ? "/" + p : "");
+ const parent = p => p.split("/").slice(0,-1).join("/");
+ async function list(p,offset=0) {
+  const key=JSON.stringify([kind==="dir"?"dir":"all",root,p,offset]);
+  const hit=WORKSPACE_BROWSE_CACHE.get(key);
+  if(hit && (Date.now()-hit.ts) < WORKSPACE_BROWSE_CACHE_TTL_MS) return hit.data;
+  let data;
+  const qp=new URLSearchParams();
+  if(p) qp.set("path",p);
+  if(kind!=="dir") qp.set("include_files","1");
+  const qsStr=qp.toString();
+  const wb=await get("/api/v1/workspace/browse"+(qsStr?("?"+qsStr):""));
+  const items=(Array.isArray(wb?.entries)?wb.entries:[]).map(e=>{
+   const ep=norm(e?.path||"");
+   const rel=ep.toLowerCase().startsWith(root.toLowerCase()+"/")?ep.slice(root.length+1):(ep==="."?"":ep);
+   return {directory:Boolean(e?.directory),path:rel||(p?(p+"/"+e.name):e.name)};
+  });
+  data={entries:items,total:items.length};
+  if(WORKSPACE_BROWSE_CACHE.size>128) WORKSPACE_BROWSE_CACHE.clear();
+  WORKSPACE_BROWSE_CACHE.set(key,{ts:Date.now(),data});
+  return data;
+ }
+ try{await list(current);}catch(e){if(!current)throw e;current=parent(current);try{await list(current);}catch{current="";await list(current);}}
+ return new Promise(resolve=>{
+  const dlg=document.createElement("dialog");dlg.setAttribute("aria-label",title||"Choose project path");
+  dlg.style.cssText="width:min(720px,92vw);max-height:85vh;padding:16px;border:1px solid #64748b;border-radius:10px;background:var(--surface-primary,#172033);color:var(--text-primary,#f1f5f9)";
+  const el=(tag,text="")=>{const n=document.createElement(tag);n.textContent=text;return n;};
+  const btn=(text,fn)=>{const n=el("button",text);n.type="button";n.style.cssText="padding:6px 10px;border:1px solid #64748b;border-radius:5px;cursor:pointer";n.addEventListener("click",fn);return n;};
+  const heading=el("h2",title||"Choose project path"),path=el("p"),bar=el("div"),rows=el("div"),status=el("p");
+  heading.style.cssText="font-size:18px;font-weight:600;margin-bottom:8px";path.style.cssText="overflow-wrap:anywhere;margin:8px 0";bar.style.cssText="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px";rows.style.cssText="height:44vh;overflow:auto;border:1px solid #64748b;padding:6px";status.setAttribute("role","status");
+  let offset=0,total=0,seq=0,history=[current],index=0;const selected=new Set();
+  const finish=v=>{seq++;dlg.close();dlg.remove();resolve(v);};
+  const cancel=()=>finish(kind==="files"?{paths:[],parent_dir:""}:{path:""});
+  function navigate(p,remember=true){if(remember&&p!==current){history.splice(index+1);history.push(p);index=history.length-1;}current=p;offset=0;selected.clear();void render();}
+  const back=btn("Back",()=>{if(index>0){index--;navigate(history[index],false);}}),forward=btn("Forward",()=>{if(index+1<history.length){index++;navigate(history[index],false);}}),up=btn("Parent folder",()=>navigate(parent(current)));
+  const prev=btn("Previous page",()=>{offset=Math.max(0,offset-200);void render();}),next=btn("Next page",()=>{offset+=200;void render();});
+  const choose=btn(kind==="dir"?"Select this folder":kind==="files"?"Select checked files":"Select file",()=>{if(kind==="dir")finish({path:abs(current)});else if(selected.size)finish(kind==="files"?{paths:[...selected].map(abs),parent_dir:abs(current)}:{path:abs([...selected][0])});});
+  async function render(){const request=++seq;path.textContent=abs(current);rows.replaceChildren();status.textContent="Loading folder…";for(const x of [back,forward,up,prev,next,choose])x.disabled=true;
+   try{const r=await list(current,offset);if(request!==seq)return;total=Number(r.total||0);
+    for(const entry of r.entries||[]){if(!entry.directory&&(kind==="dir"||(kind==="zip"&&!entry.path.toLowerCase().endsWith(".zip"))))continue;
+     const item=btn((entry.directory?"Folder: ":selected.has(entry.path)?"✓ ":"File: ")+entry.path.split("/").pop(),()=>{if(entry.directory)navigate(entry.path);else{if(kind!=="files")selected.clear();if(selected.has(entry.path))selected.delete(entry.path);else selected.add(entry.path);void render();}});
+     item.style.cssText+=";display:block;width:100%;text-align:left;margin:3px 0";rows.append(item);}
+    status.textContent=(total?"Items "+(offset+1)+"–"+Math.min(offset+200,total)+" of "+total:"Empty folder")+(selected.size?" • "+selected.size+" selected":"");
+    prev.hidden=next.hidden=total<=200;prev.disabled=offset===0;next.disabled=offset+200>=total;choose.disabled=kind!=="dir"&&!selected.size;
+   }catch(e){if(request!==seq)return;status.textContent=e?.message||"Unable to list folder";}
+   up.disabled=!current;back.disabled=index===0;forward.disabled=index+1>=history.length;
+  }
+  bar.append(back,forward,up,prev,next,choose,btn("Cancel",cancel));dlg.append(heading,path,bar,rows,status);dlg.addEventListener("cancel",e=>{e.preventDefault();cancel();});document.body.append(dlg);dlg.showModal();void render();
+ });
+}
 async function browseServerPath(kind, title, initialDir = "", fallbackKey = "") {
-	const seededDir = (initialDir && String(initialDir).trim()) ? String(initialDir).trim() : inferDefaultBrowseFolder(title, fallbackKey);
-	const normKind = kind === "dir" ? "dir" : (kind === "files" ? "files" : (kind === "zip" ? "zip" : "file"));
-	const res = await post("/api/v1/browse", {
-		kind: normKind,
-		title: title || (normKind === "dir" ? "Select folder" : (normKind === "files" ? "Select one or more files" : "Select file")),
-		initial_dir: seededDir || ""
-	});
-	if (normKind === "files") return { paths: Array.isArray(res?.paths) ? res.paths : (res?.path ? [res.path] : []), parent_dir: res?.parent_dir || "" };
-	return res?.path || "";
+ const seededDir = (initialDir && String(initialDir).trim()) ? String(initialDir).trim() : inferDefaultBrowseFolder(title, fallbackKey);
+ const normKind = kind === "dir" ? "dir" : (kind === "files" ? "files" : (kind === "zip" ? "zip" : "file"));
+ let res;
+ const policy=SERVER_SETTINGS_CACHE?.AI_COPILOT||{};
+ const local=["localhost","127.0.0.1","[::1]","::1"].includes(location.hostname.toLowerCase());
+ if(!local)res=await browseProjectPath(normKind,title,seededDir);
+ else try {res=await post("/api/v1/browse",{kind:normKind,title:title||"Select path",initial_dir:seededDir||""});}
+ catch(e){if(!String(e?.message||"").includes("Host administration endpoints are restricted to local loopback access"))throw e;res=await browseProjectPath(normKind,title,seededDir);}
+ if(normKind==="files")return {paths:Array.isArray(res?.paths)?res.paths:(res?.path?[res.path]:[]),parent_dir:res?.parent_dir||""};
+ return res?.path||"";
 }
 
 function flattenSettingsSchema(sRes) {
@@ -17309,7 +17585,7 @@ function CanvasAnnotatorView({ classes, notify, onOpenSourceModal, assetInfo, la
 	const [showRight, setShowRight] = import_react.useState(true);
 	const [activeClassId, setActiveClassId] = import_react.useState(classes[0]?.id ?? 0);
 	const [classSearch, setClassSearch] = import_react.useState("");
-	const [tool, setTool] = import_react.useState("rect");
+	const [tool, setTool] = import_react.useState("select");
 	const [showBoxes, setShowBoxes] = usePersistedState("ann.showBoxes", true);
 	const [showNames, setShowNames] = usePersistedState("ann.showNames", true);
 	const [enhance, setEnhance] = usePersistedState("ann.enhance", false);
@@ -17374,6 +17650,35 @@ function CanvasAnnotatorView({ classes, notify, onOpenSourceModal, assetInfo, la
 		setLabels((prev) => prev.filter((b) => b.id !== selectedId));
 		setSelectedId(null);
 	}
+	import_react.useEffect(() => {
+		const onAnnKey = (e) => {
+			if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA" || e.target.tagName === "SELECT" || e.target.isContentEditable)) return;
+			const k = String(e.key || "").toLowerCase();
+			if ((e.key === "Delete" || e.key === "Backspace") && !e.ctrlKey && !e.metaKey && !e.altKey) {
+				if (polyDraft.length > 0) {
+					e.preventDefault();
+					setPolyDraft((prev) => prev.slice(0, -1));
+				} else if (selectedId) {
+					e.preventDefault();
+					deleteSelected();
+				}
+			} else if (k === "z" && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey) {
+				e.preventDefault();
+				undo();
+			} else if (k === "p" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+				e.preventDefault();
+				setTool((t) => t === "poly4" ? "select" : "poly4");
+				setPolyDraft([]);
+			} else if (e.key === "Escape") {
+				e.preventDefault();
+				setPolyDraft([]);
+				setSelectedId(null);
+				setTool("select");
+			}
+		};
+		window.addEventListener("keydown", onAnnKey);
+		return () => window.removeEventListener("keydown", onAnnKey);
+	});
 	function duplicateSelected() {
 		const target = labels.find((b) => b.id === selectedId);
 		if (!target) return;
@@ -17428,18 +17733,28 @@ function CanvasAnnotatorView({ classes, notify, onOpenSourceModal, assetInfo, la
 			const hit = [...tileLabels].reverse().find((b) => pointInPolygon(pt, b.points));
 			if (hit) {
 				setSelectedId(hit.id);
-				pushHistory(labels);
-				setMovingBox({
-					id: hit.id,
-					last: pt
-				});
+				if (tool !== "select") {
+					pushHistory(labels);
+					setMovingBox({
+						id: hit.id,
+						last: pt
+					});
+				}
 				return;
 			}
 		}
+		if (tool === "rect") {
+			setSelectedId(null);
+			setDragBox({
+				start: pt,
+				current: pt
+			});
+			return;
+		}
 		setSelectedId(null);
-		setDragBox({
-			start: pt,
-			current: pt
+		setPanning({
+			start: [e.clientX, e.clientY],
+			origin: pan
 		});
 	}
 	function handlePointerMove(e) {
@@ -19128,6 +19443,40 @@ function LabelInspectorView({ classes, notify }) {
 		}
 	}
 	const dirty = rawText !== originalText;
+	import_react.useEffect(() => {
+		const onInspKey = (e) => {
+			if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA" || e.target.tagName === "SELECT" || e.target.isContentEditable)) return;
+			const k = String(e.key || "").toLowerCase();
+			if ((e.key === "Delete" || e.key === "Backspace") && !e.ctrlKey && !e.metaKey && !e.altKey) {
+				if (parsed.boxes.length > 0) {
+					e.preventDefault();
+					const lines = rawText.split(/\r?\n/);
+					let lastNonEmpty = -1;
+					for (let idx = lines.length - 1; idx >= 0; idx -= 1) {
+						if (lines[idx].trim()) { lastNonEmpty = idx; break; }
+					}
+					if (lastNonEmpty >= 0) {
+						lines.splice(lastNonEmpty, 1);
+						setRawText(lines.join("\n"));
+					}
+				}
+			} else if (k === "z" && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey) {
+				if (rawText !== originalText) {
+					e.preventDefault();
+					setRawText(originalText);
+				}
+			} else if (k === "p" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+				e.preventDefault();
+				setShowBoxes((v) => !v);
+			} else if (e.key === "Escape") {
+				e.preventDefault();
+				setZoom(1);
+				setPan([0, 0]);
+			}
+		};
+		window.addEventListener("keydown", onInspKey);
+		return () => window.removeEventListener("keydown", onInspKey);
+	});
 	return /* @__PURE__ */ import_jsx_runtime.jsxs("div", {
 		className: "flex h-full min-h-0 flex-col",
 		children: [/* @__PURE__ */ import_jsx_runtime.jsxs("div", {
@@ -19431,7 +19780,9 @@ function LabelInspectorView({ classes, notify }) {
 										const targetRoot = resolvedRoot || rootPath.trim();
 										try {
 											const rep = await post("/api/v1/labels/cleanup-bounds", { root: targetRoot });
-											notify(`Cleaned out-of-bounds labels (${rep?.modified_label_files ?? 0} file(s) updated).`, "ok");
+											const modCnt = Number(rep?.files_modified ?? rep?.modified_label_files ?? 0);
+											const rowsCnt = Number(rep?.rows_removed ?? 0);
+											notify(`Cleaned out-of-bounds labels (${modCnt} file(s) updated, ${rowsCnt} box(es) removed).`, "ok");
 											void openRoot();
 										} catch (err) {
 											notify(err instanceof Error ? err.message : "Bounds cleanup failed.", "err");
@@ -19526,8 +19877,19 @@ function DetectPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 	const [tileRaw, setTileRaw] = usePersistedState("det.tileRaw", true);
 	const [multiView, setMultiView] = usePersistedState("det.multiView", true);
 	const [hybridPass2, setHybridPass2] = usePersistedState("det.hybridPass2", true);
+	const [enableYoloePass2, setEnableYoloePass2] = usePersistedState("det.enableYoloePass2", true);
+	const [yoloeWeightsPath, setYoloeWeightsPath] = usePersistedState("det.yoloeWeightsPath", "yoloe-26s-seg.pt");
+	const [modEnabledMap, setModEnabledMap] = import_react.useState(() => window.__HELIORISE_ENABLED_MODULES__ || {});
+	import_react.useEffect(() => {
+		const onMod = (ev) => { if (ev?.detail && typeof ev.detail === "object") setModEnabledMap(ev.detail); };
+		window.addEventListener("heliorise:modules-updated", onMod);
+		return () => window.removeEventListener("heliorise:modules-updated", onMod);
+	}, []);
+	const [autoVlmReview, setAutoVlmReview] = usePersistedState("det.autoVlmReview", () => SERVER_SETTINGS_CACHE?.VLM?.AutoReviewEnabled ?? true);
+	const [autoVlmGateMode, setAutoVlmGateMode] = usePersistedState("det.autoVlmGateMode", () => SERVER_SETTINGS_CACHE?.VLM?.AutoGateMode || "smart");
 	const [hybridRamLoader, setHybridRamLoader] = usePersistedState("det.hybridRamLoader", () => SERVER_SETTINGS_CACHE?.DETECTION?.HybridInMemoryLoader === true);
 	const [fastBatchExport, setFastBatchExport] = usePersistedState("det.fastBatchExport", () => SERVER_SETTINGS_CACHE?.DETECTION?.FastBatchLightweightZip !== false);
+	const [createExportZip, setCreateExportZip] = usePersistedState("det.createExportZip", () => SERVER_SETTINGS_CACHE?.DETECTION?.AutoCreateExportZip === true);
 	const [pass2Conf, setPass2Conf] = usePersistedState("det.pass2Conf", "0.12");
 	const [pass2DeltaT, setPass2DeltaT] = usePersistedState("det.pass2DeltaT", "2.5");
 	const [batchRoot, setBatchRoot] = usePersistedState("det.batchRoot", "");
@@ -19612,7 +19974,7 @@ function DetectPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 		};
 		void tick();
 		if (!running && !batchRunning && subTab !== "batch" && subTab !== "history") return;
-		const iv = setInterval(() => { void tick(); }, 2500);
+		const iv = setInterval(() => { if (isTabVisible()) void tick(); }, 2500);
 		return () => clearInterval(iv);
 	}, [backendOnline, isActiveTab, subTab, running, batchRunning]);
 	// HR-61-LIVE-DETECT-BATCH-LOG + HR-91: Dedicated live log window with durable clear-watermark cursor & Option 1/2/3/Batch polling.
@@ -19680,7 +20042,7 @@ function DetectPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 		};
 		void tick();
 		if (liveLogPaused || !hasQueuedOrRunningInference) return;
-		const iv = setInterval(() => { void tick(); }, 1500);
+		const iv = setInterval(() => { if (isTabVisible()) void tick(); }, 1500);
 		return () => clearInterval(iv);
 	}, [backendOnline, isActiveTab, subTab, activeJobId, activeBatchId, liveLogSource, liveLogPaused, liveLogCollapsed, hasQueuedOrRunningInference, liveLogClearEpoch]);
 	import_react.useEffect(() => {
@@ -19750,7 +20112,7 @@ function DetectPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 			}
 		};
 		void pollOnce();
-		const iv = setInterval(() => { void pollOnce(); }, 2000);
+		const iv = setInterval(() => { if (isTabVisible()) void pollOnce(); }, 2000);
 		return () => { cancelled = true; clearInterval(iv); };
 	}, [backendOnline, activeBatchId, batchRunning, isActiveTab]);
 	import_react.useEffect(() => {
@@ -19854,7 +20216,7 @@ function DetectPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 		void tick();
 		const hasActive = running || batchRunning || gpuQueueEntries.length > 0 || jobs.some((j) => j.status === "running" || j.status === "queued");
 		if (!hasActive) return;
-		const iv = setInterval(() => { void tick(); }, 3000);
+		const iv = setInterval(() => { if (isTabVisible()) void tick(); }, 3000);
 		return () => clearInterval(iv);
 	}, [backendOnline, isActiveTab, subTab, running, batchRunning, gpuQueueEntries.length, historyAge]);
 	async function loadModels() {
@@ -19925,8 +20287,13 @@ function DetectPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 				multi_view_verification: multiView,
 				multi_view_min_frames: Math.max(2, Number(multiViewMinFrames) || 3),
 				hybrid_missed_defect_pipeline: hybridPass2,
+				enable_yoloe_pass2: Boolean(enableYoloePass2),
+				yoloe_weights_path: enableYoloePass2 && yoloeWeightsPath.trim() ? yoloeWeightsPath.trim() : void 0,
+				auto_vlm_review: Boolean(autoVlmReview),
+				auto_vlm_gate_mode: String(autoVlmGateMode || "smart"),
 				hybrid_in_memory_loader: Boolean(hybridRamLoader),
 				fast_batch_export: Boolean(fastBatchExport),
+				create_export_zip: Boolean(createExportZip),
 				pass2_conf_floor: Number(pass2Conf) || .12,
 				pass2_min_delta_t_c: Number(pass2DeltaT) || 2.5,
 				module_footprints_path: footprintsPath.trim() || void 0,
@@ -20204,8 +20571,13 @@ function DetectPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 				tile_profile: tileProfile || null,
 				overlap_pct: overlapPct !== "" ? Number(overlapPct) : null,
 				hybrid_missed_defect_pipeline: hybridPass2,
+				enable_yoloe_pass2: Boolean(enableYoloePass2),
+				yoloe_weights_path: enableYoloePass2 && yoloeWeightsPath.trim() ? yoloeWeightsPath.trim() : void 0,
+				auto_vlm_review: Boolean(autoVlmReview),
+				auto_vlm_gate_mode: String(autoVlmGateMode || "smart"),
 				hybrid_in_memory_loader: Boolean(hybridRamLoader),
 				fast_batch_export: Boolean(fastBatchExport),
+				create_export_zip: Boolean(createExportZip),
 				pass2_conf_floor: Number(pass2Conf) || 0.12,
 				pass2_min_delta_t_c: Number(pass2DeltaT) || 2.5,
 				auto_add_missed: batchAutoAddMissed,
@@ -21349,6 +21721,56 @@ function DetectPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 												onChange: (v) => { setHybridPass2(v); saveLocal("det.hybridPass2", v); }
 											}),
 											import_jsx_runtime.jsx(SwitchRow, {
+												label: modEnabledMap.yoloe_pass2 === false ? "Full-Orthomosaic YOLOE-26 Pass-2 (Disabled in Modules)" : "Full-Orthomosaic YOLOE-26 Pass-2 + Layout-Agnostic FP Gates A–C",
+												description: modEnabledMap.yoloe_pass2 === false ? "Re-enable yoloe_pass2 under Settings -> Modules & Connectors to activate." : "Automatically downloads yoloe-26s-seg.pt into models/yoloe if missing and runs full-orthomosaic visual-prompt Pass-2 + FP Gates A–C.",
+												checked: enableYoloePass2,
+												onChange: (v) => { setEnableYoloePass2(v); saveLocal("det.enableYoloePass2", v); }
+											}),
+											enableYoloePass2 && import_jsx_runtime.jsx(Field, {
+												label: "YOLOE-26 Visual-Prompt Weights (*-seg.pt, not *-seg-pf.pt)",
+												children: import_jsx_runtime.jsxs("div", {
+													className: "flex gap-2",
+													children: [
+														import_jsx_runtime.jsx(Input, {
+															value: yoloeWeightsPath,
+															onChange: (e) => { setYoloeWeightsPath(e.target.value); saveLocal("det.yoloeWeightsPath", e.target.value); },
+															placeholder: "yoloe-26s-seg.pt or /models/yoloe-26m-seg.pt",
+															className: "font-mono text-xs"
+														}),
+														import_jsx_runtime.jsx(Button, {
+															variant: "outline",
+															size: "icon",
+															onClick: () => void browseServerPath("file", "Select YOLOE-26 Weights (.pt)", yoloeWeightsPath).then((p) => { if (p) { setYoloeWeightsPath(p); saveLocal("det.yoloeWeightsPath", p); } }).catch((e) => notify(e?.message, "warn")),
+															children: import_jsx_runtime.jsx(FolderOpen, { className: "h-4 w-4" })
+														})
+													]
+												})
+											}),
+											import_jsx_runtime.jsx(SwitchRow, {
+												label: "Auto-create .zip export after detection (off = on-demand when requested)",
+												description: "Leave OFF to avoid writing large .zip files unless you click Download ZIP.",
+												checked: createExportZip,
+												onChange: (v) => { setCreateExportZip(v); saveLocal("det.createExportZip", v); }
+											}),
+											import_jsx_runtime.jsx(SwitchRow, {
+												label: modEnabledMap.vlm_auto_review === false ? "Automated Gate-D VLM Review (Disabled in Modules)" : "Automated Gate-D VLM Review before GeoJSON export",
+												checked: autoVlmReview,
+												onChange: (v) => { setAutoVlmReview(v); saveLocal("det.autoVlmReview", v); }
+											}),
+											autoVlmReview && import_jsx_runtime.jsx(Field, {
+												label: "Auto VLM Gate Mode",
+												children: import_jsx_runtime.jsxs(Select, {
+													value: autoVlmGateMode,
+													onChange: (e) => { setAutoVlmGateMode(e.target.value); saveLocal("det.autoVlmGateMode", e.target.value); },
+													className: "h-8 text-xs",
+													children: [
+														import_jsx_runtime.jsx("option", { value: "smart", children: "Smart (Doubtful Queue + high-conf confusion pairs)" }),
+														import_jsx_runtime.jsx("option", { value: "doubtful_only", children: "Doubtful Queue only (Pass-1 borderline + YOLOE Pass-2)" }),
+														import_jsx_runtime.jsx("option", { value: "all", children: "All detections" })
+													]
+												})
+											}),
+											import_jsx_runtime.jsx(SwitchRow, {
 												label: "Consolidate technology classes (Poly → Hotspot / Thin-Film → Cell Failure)",
 												checked: consolidateTech,
 												onChange: (v) => { setConsolidateTech(v); saveLocal("det.consolidateTech", v); }
@@ -22365,6 +22787,11 @@ function ReviewPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 	const [refreshingZip, setRefreshingZip] = import_react.useState(false);
 	// HR-70-REVIEW-SITE-RESET + HR-91-MAP-REFRESH: Reset selection, raster natural dims, pan & zoom whenever the scan/run/orthomosaic changes.
 	const [page, setPage] = import_react.useState(0);
+	const [virtualTable, setVirtualTable] = usePersistedState("rev.virtualTable", true);
+	const [tableScrollTop, setTableScrollTop] = import_react.useState(0);
+	const [tableViewportH, setTableViewportH] = import_react.useState(560);
+	const tableScrollRef = import_react.useRef(null);
+	const reviewObbCanvasRef = import_react.useRef(null);
 	import_react.useEffect(() => {
 		setSelectedId(null);
 		setMultiSelectedIds([]);
@@ -22397,7 +22824,7 @@ function ReviewPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 		}
 		return Array.from(map.values()).sort((a, b) => b.count - a.count || a.id - b.id);
 	}, [detections, classes]);
-	async function handleSendClassOnlyNeg2x() {
+	function handleSendClassOnlyNeg2x() {
 		if (!activeJobId) {
 			notify("Open a completed detection run first.", "warn");
 			return;
@@ -22406,31 +22833,38 @@ function ReviewPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 			notify("Select at least one false class first.", "warn");
 			return;
 		}
-		if (!window.confirm("Confirm the selected classes are absent throughout this image. This marks whole tiles as negative for those classes. If genuine examples exist, cancel and reject individual false detections instead.")) return;
-		setClassNegBusy(true);
-		try {
-			const res = await post(`/api/v1/detect/${encodeURIComponent(activeJobId)}/class-only-negative-feedback`, {
-				class_indices: classNegSelected,
-				asset_path: assetPath || void 0,
-				max_tiles: 32,
-				negative_weight: 2.0,
-				retire_from_review: Boolean(classNegRetire)
-			});
-			setClassNegOpen(false);
-			setClassNegSelected([]);
-			if (classNegRetire && onReloadActiveJob) {
-				await onReloadActiveJob();
+		confirmAction({
+			title: "Send class-only 2.0× negative tiles?",
+			description: "Confirm the selected classes are absent throughout this image. This marks whole tiles as negative for those classes. If genuine examples exist, cancel and reject individual false detections instead.",
+			confirmLabel: "Send Negative Tiles",
+			destructive: true,
+			onConfirm: async () => {
+				setClassNegBusy(true);
+				try {
+					const res = await post(`/api/v1/detect/${encodeURIComponent(activeJobId)}/class-only-negative-feedback`, {
+						class_indices: classNegSelected,
+						asset_path: assetPath || void 0,
+						max_tiles: 32,
+						negative_weight: 2.0,
+						retire_from_review: Boolean(classNegRetire)
+					});
+					setClassNegOpen(false);
+					setClassNegSelected([]);
+					if (classNegRetire && onReloadActiveJob) {
+						await onReloadActiveJob();
+					}
+					notify(
+						`Sent ${res?.tiles_exported ?? 0} tile(s) as class-only 2.0× negative for ${(res?.class_names || []).join(", ")}`
+						+ (res?.retired_count ? ` (cleared ${res.retired_count} false box(es) from Review)` : "") + ".",
+						"ok"
+					);
+				} catch (err) {
+					notify(err instanceof Error ? err.message : "Could not send class-only 2.0× negative feedback.", "err");
+				} finally {
+					setClassNegBusy(false);
+				}
 			}
-			notify(
-				`Sent ${res?.tiles_exported ?? 0} tile(s) as class-only 2.0× negative for ${(res?.class_names || []).join(", ")}`
-				+ (res?.retired_count ? ` (cleared ${res.retired_count} false box(es) from Review)` : "") + ".",
-				"ok"
-			);
-		} catch (err) {
-			notify(err instanceof Error ? err.message : "Could not send class-only 2.0× negative feedback.", "err");
-		} finally {
-			setClassNegBusy(false);
-		}
+		});
 	}
 	async function handleRefreshReviewedZip() {
 		if (!activeJobId) {
@@ -22462,6 +22896,7 @@ function ReviewPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 	}, [orderedClasses, activeClassId]);
 	const [showIssues, setShowIssues] = usePersistedState("rev.showIssues", true);
 	const [showRejected, setShowRejected] = usePersistedState("rev.showRejected", true);
+	const [filterVlm, setFilterVlm] = import_react.useState("");
 	const [showNames, setShowNames] = usePersistedState("rev.showNames", true);
 	const [enhanceContrast, setEnhanceContrast] = usePersistedState("rev.enhanceContrast", false);
 	const [mapCoordReadout, setMapCoordReadout] = import_react.useState("");
@@ -22703,6 +23138,27 @@ function ReviewPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 		} catch (err) {
 			notify(err instanceof Error ? err.message : "Save all failed.", "err");
 		}
+	}
+	function deleteSelectedBoxes() {
+		const delSet = new Set([...(Array.isArray(multiSelectedIds) ? multiSelectedIds : []), ...(selectedId ? [selectedId] : [])]);
+		if (delSet.size === 0) return false;
+		const targets = detections.filter((d) => delSet.has(d.id));
+		if (targets.length === 0) return false;
+		pushUndo(detections, deletedItems);
+		setDeletedItems((prevDel) => {
+			const seen = new Set(prevDel.map((x) => x.id));
+			const additions = targets.filter((t) => !seen.has(t.id)).map((t) => ({
+				id: t.id,
+				manual: Boolean(t.manual),
+				asset_path: t.asset_path || assetPath || void 0
+			}));
+			return [...prevDel, ...additions];
+		});
+		setDetections((prev) => prev.filter((d) => !delSet.has(d.id)));
+		setMultiSelectedIds([]);
+		setSelectedId(null);
+		setDirtyCount((c) => c + targets.length);
+		return true;
 	}
 	function performUndo() {
 		if (!undoStack.length) return;
@@ -23003,6 +23459,10 @@ function ReviewPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 			if (!showRejected && d.review_status === "rejected") return false;
 			if (filterClass && d.class_name !== filterClass) return false;
 			if (filterStatus && (d.review_status || "needs_review") !== filterStatus) return false;
+			if (filterVlm === "changed" && !d.vlm_changed && d.vlm_action !== "reclassified") return false;
+			if (filterVlm === "rejected" && d.vlm_action !== "rejected_fp") return false;
+			if (filterVlm === "verified" && d.vlm_action !== "confirmed") return false;
+			if (filterVlm === "uncertain" && d.vlm_action !== "uncertain") return false;
 			if (filterSource === "manual" && !d.manual && d.source !== "manual" && d.source !== "geojson") return false;
 			if (filterSource === "model" && (d.manual || d.source === "manual" || d.source === "geojson")) return false;
 			if (!meetsDeltaThreshold(d.delta_t, minDelta)) return false;
@@ -23016,6 +23476,7 @@ function ReviewPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 		showRejected,
 		filterClass,
 		filterStatus,
+		filterVlm,
 		filterSource,
 		filterMinConf,
 		filterMinDelta,
@@ -23038,9 +23499,14 @@ function ReviewPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 				saveAllChanges();
 				return;
 			}
-			if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z" && !inInput && subTab === "map") {
+			if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "z" && !inInput && subTab === "map") {
 				e.preventDefault();
 				performUndo();
+				return;
+			}
+			if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "a" && !inInput && subTab === "map") {
+				e.preventDefault();
+				toggleSelectAllVisibleQgis();
 				return;
 			}
 			if (inInput || e.ctrlKey || e.metaKey || e.altKey || subTab !== "map") return;
@@ -23108,12 +23574,23 @@ function ReviewPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 			} else if ((e.key === "s" || e.key === "S") && !e.ctrlKey && !e.metaKey && !e.altKey) {
 				e.preventDefault();
 				toggleSelectAllVisibleQgis();
-			} else if ((e.key === "a" || e.key === "A") && (e.ctrlKey || e.metaKey) && !e.altKey) {
-				e.preventDefault();
-				toggleSelectAllVisibleQgis();
-			} else if (e.key === "Escape" && multiSelectedIds.length > 0) {
-				e.preventDefault();
-				setMultiSelectedIds([]);
+			} else if ((e.key === "Delete" || e.key === "Backspace") && !e.ctrlKey && !e.metaKey && !e.altKey) {
+				if (polyDraft.length > 0) {
+					e.preventDefault();
+					setPolyDraft((prev) => prev.slice(0, -1));
+				} else if (deleteSelectedBoxes()) {
+					e.preventDefault();
+				}
+			} else if (e.key === "Escape") {
+				if (polyDraft.length > 0) {
+					e.preventDefault();
+					setPolyDraft([]);
+					setVectorTool("select");
+				} else if (multiSelectedIds.length > 0 || selectedId) {
+					e.preventDefault();
+					setMultiSelectedIds([]);
+					setSelectedId(null);
+				}
 			} else if (e.key === " " && selectedId) {
 				e.preventDefault();
 				updateBoxStatus("confirmed", true);
@@ -23140,6 +23617,207 @@ function ReviewPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 	const stageDispW = Math.max(1, rasterW * stageScale);
 	const stageDispH = Math.max(1, rasterH * stageScale);
 	useQgisCanvasWheel(stageRef, zoom, pan, setZoom, setPan, 0.15, 32, Boolean(isActiveTab && subTab === "map"), `${subTab}:${Boolean(assetPath || detections.length)}`);
+
+	// REV33-CANVAS-01a / PEND-05: 32x32 flat spatial grid with precomputed bboxes for O(visible) 60 FPS culling & O(cell) hit-testing at 10,000+ OBBs.
+	const useCanvasOverlay = Boolean(showIssues && filteredDetections.length > 250);
+	const reviewSpatialGrid = import_react.useMemo(() => {
+		const count = filteredDetections.length;
+		if (count <= 250) return null;
+		const cols = 32;
+		const rows = 32;
+		const invW = cols / Math.max(1, rasterW);
+		const invH = rows / Math.max(1, rasterH);
+		const cells = new Array(cols * rows);
+		const entries = new Array(count);
+		for (let i = 0; i < count; i += 1) {
+			const det = filteredDetections[i];
+			const bb = quadBbox(det.points);
+			const x0 = bb.x;
+			const y0 = bb.y;
+			const x1 = bb.x + bb.w;
+			const y1 = bb.y + bb.h;
+			const entry = { det, idx: i, x0, y0, x1, y1 };
+			entries[i] = entry;
+			const cx0 = Math.max(0, Math.min(cols - 1, Math.floor(x0 * invW)));
+			const cy0 = Math.max(0, Math.min(rows - 1, Math.floor(y0 * invH)));
+			const cx1 = Math.max(0, Math.min(cols - 1, Math.floor(x1 * invW)));
+			const cy1 = Math.max(0, Math.min(rows - 1, Math.floor(y1 * invH)));
+			for (let cy = cy0; cy <= cy1; cy += 1) {
+				const rowBase = cy * cols;
+				for (let cx = cx0; cx <= cx1; cx += 1) {
+					const bucketIdx = rowBase + cx;
+					let bucket = cells[bucketIdx];
+					if (!bucket) {
+						bucket = [];
+						cells[bucketIdx] = bucket;
+					}
+					bucket.push(entry);
+				}
+			}
+		}
+		return { cols, rows, invW, invH, cells, entries };
+	}, [filteredDetections, rasterW, rasterH]);
+	const culledMapDetections = import_react.useMemo(() => {
+		if (!showIssues) return [];
+		if (!reviewSpatialGrid) return filteredDetections;
+		const vw = Math.max(256, stageBox[0] || 1100);
+		const vh = Math.max(256, stageBox[1] || 780);
+		const dispW = Math.max(1, stageDispW || vw);
+		const dispH = Math.max(1, stageDispH || vh);
+		const zVal = Math.max(0.05, Number(zoom) || 1);
+		const lx0 = (-vw * 0.65 - pan[0]) / zVal + dispW / 2;
+		const ly0 = (-vh * 0.65 - pan[1]) / zVal + dispH / 2;
+		const lx1 = (vw * 0.65 - pan[0]) / zVal + dispW / 2;
+		const ly1 = (vh * 0.65 - pan[1]) / zVal + dispH / 2;
+		const vx0 = (Math.min(lx0, lx1) / dispW) * rasterW;
+		const vy0 = (Math.min(ly0, ly1) / dispH) * rasterH;
+		const vx1 = (Math.max(lx0, lx1) / dispW) * rasterW;
+		const vy1 = (Math.max(ly0, ly1) / dispH) * rasterH;
+		const { cols, rows, invW, invH, cells } = reviewSpatialGrid;
+		const cx0 = Math.max(0, Math.min(cols - 1, Math.floor(vx0 * invW)));
+		const cy0 = Math.max(0, Math.min(rows - 1, Math.floor(vy0 * invH)));
+		const cx1 = Math.max(0, Math.min(cols - 1, Math.floor(vx1 * invW)));
+		const cy1 = Math.max(0, Math.min(rows - 1, Math.floor(vy1 * invH)));
+		const seen = new Uint8Array(filteredDetections.length);
+		const out = [];
+		for (let cy = cy0; cy <= cy1; cy += 1) {
+			const rowBase = cy * cols;
+			for (let cx = cx0; cx <= cx1; cx += 1) {
+				const bucket = cells[rowBase + cx];
+				if (!bucket) continue;
+				for (let k = 0; k < bucket.length; k += 1) {
+					const e = bucket[k];
+					if (seen[e.idx]) continue;
+					if (e.x1 >= vx0 && e.x0 <= vx1 && e.y1 >= vy0 && e.y0 <= vy1) {
+						seen[e.idx] = 1;
+						out.push(e.det);
+					}
+				}
+			}
+		}
+		if (selectedId || multiSelectedIds.length > 0) {
+			const selSet = new Set(multiSelectedIds);
+			if (selectedId) selSet.add(selectedId);
+			for (let i = 0; i < filteredDetections.length; i += 1) {
+				const d = filteredDetections[i];
+				if (!seen[i] && selSet.has(d.id)) {
+					seen[i] = 1;
+					out.push(d);
+				}
+			}
+		}
+		return out;
+	}, [showIssues, reviewSpatialGrid, filteredDetections, stageBox, stageDispW, stageDispH, zoom, pan, rasterW, rasterH, selectedId, multiSelectedIds]);
+
+	const svgOverlayDetections = import_react.useMemo(() => {
+		if (!showIssues) return [];
+		if (!useCanvasOverlay) return culledMapDetections;
+		return culledMapDetections.filter((b) => b.id === selectedId || multiSelectedIds.includes(b.id));
+	}, [showIssues, useCanvasOverlay, culledMapDetections, selectedId, multiSelectedIds]);
+
+	import_react.useEffect(() => {
+		const canvas = reviewObbCanvasRef.current;
+		if (!canvas) return;
+		if (!useCanvasOverlay || subTab !== "map") {
+			const ctx0 = canvas.getContext("2d");
+			if (ctx0) {
+				ctx0.setTransform(1, 0, 0, 1, 0, 0);
+				ctx0.clearRect(0, 0, canvas.width, canvas.height);
+			}
+			return;
+		}
+		// BUG-255-01: Render unselected OBBs directly in crisp 1:1 viewport screen space outside CSS scale(zoom).
+		const stageEl = stageRef.current;
+		const vw = Math.max(1, (stageEl && stageEl.clientWidth) || stageBox[0] || 1100);
+		const vh = Math.max(1, (stageEl && stageEl.clientHeight) || stageBox[1] || 780);
+		const dpr = Math.min(2, (typeof window !== "undefined" && window.devicePixelRatio) || 1);
+		const cw = Math.max(1, Math.round(vw * dpr));
+		const ch = Math.max(1, Math.round(vh * dpr));
+		if (canvas.width !== cw) canvas.width = cw;
+		if (canvas.height !== ch) canvas.height = ch;
+		const ctx = canvas.getContext("2d");
+		if (!ctx) return;
+		ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+		ctx.clearRect(0, 0, vw, vh);
+		const zVal = Math.max(0.05, Number(zoom) || 1);
+		const scaleX = (stageDispW / Math.max(1, rasterW)) * zVal;
+		const scaleY = (stageDispH / Math.max(1, rasterH)) * zVal;
+		const offX = vw / 2 + pan[0] - (stageDispW / 2) * zVal;
+		const offY = vh / 2 + pan[1] - (stageDispH / 2) * zVal;
+		const pxPerUnit = Math.max(0.01, stageScale * zVal);
+		const clsById = new Map(classes.map((c) => [c.id, c]));
+		const selSet = new Set(multiSelectedIds);
+		if (selectedId) selSet.add(selectedId);
+		ctx.save();
+		ctx.beginPath();
+		ctx.rect(offX, offY, stageDispW * zVal, stageDispH * zVal);
+		ctx.clip();
+		for (const b of culledMapDetections) {
+			if (selSet.has(b.id) || !Array.isArray(b.points) || b.points.length < 3) continue;
+			const cls = clsById.get(b.class_id);
+			const strokeCol = classColor(cls || b.class_id || 0);
+			const bb = quadBbox(b.points);
+			const screenMax = Math.max(bb.w * pxPerUnit, bb.h * pxPerUnit);
+			if (screenMax < 10) {
+				const cx = offX + (bb.x + bb.w / 2) * scaleX;
+				const cy = offY + (bb.y + bb.h / 2) * scaleY;
+				ctx.save();
+				ctx.beginPath();
+				ctx.arc(cx, cy, 5.5, 0, Math.PI * 2);
+				ctx.fillStyle = "rgba(15,23,42,0.22)";
+				ctx.fill();
+				ctx.lineWidth = 1.9;
+				ctx.strokeStyle = strokeCol;
+				ctx.stroke();
+				ctx.restore();
+			}
+			ctx.save();
+			ctx.beginPath();
+			ctx.moveTo(offX + b.points[0][0] * scaleX, offY + b.points[0][1] * scaleY);
+			for (let pi = 1; pi < b.points.length; pi++) {
+				ctx.lineTo(offX + b.points[pi][0] * scaleX, offY + b.points[pi][1] * scaleY);
+			}
+			ctx.closePath();
+			ctx.fillStyle = "rgba(255,255,255,0.04)";
+			ctx.fill();
+			ctx.lineWidth = 1.8;
+			ctx.strokeStyle = strokeCol;
+			if (screenMax >= 18) {
+				ctx.setLineDash([5, 4]);
+			}
+			ctx.stroke();
+			ctx.restore();
+		}
+		ctx.restore();
+	}, [useCanvasOverlay, subTab, culledMapDetections, classes, selectedId, multiSelectedIds, rasterW, rasterH, stageBox, stageDispW, stageDispH, stageScale, zoom, pan]);
+
+	// PEND-05 (§10.2): Fixed-row window virtualization for Review defect table (smooth 10,000+ row scrolling).
+	const VIRTUAL_ROW_H = 40;
+	const VIRTUAL_OVERSCAN = 8;
+	import_react.useEffect(() => {
+		if (subTab !== "table" || !virtualTable) return;
+		const el = tableScrollRef.current;
+		if (!el) return;
+		const measure = () => {
+			const h = el.clientHeight;
+			if (h > 80) setTableViewportH(h);
+		};
+		measure();
+		if (typeof ResizeObserver === "undefined") return;
+		const ro = new ResizeObserver(measure);
+		ro.observe(el);
+		return () => ro.disconnect();
+	}, [subTab, virtualTable]);
+	import_react.useEffect(() => {
+		setTableScrollTop(0);
+		if (tableScrollRef.current) tableScrollRef.current.scrollTop = 0;
+	}, [activeJobId, activeRunId, filterClass, filterStatus, filterVlm, filterSource, filterMinConf, filterMinDelta, search, filterSort, showExcluded, showRejected, virtualTable]);
+	const virtualStart = virtualTable ? Math.max(0, Math.floor(tableScrollTop / VIRTUAL_ROW_H) - VIRTUAL_OVERSCAN) : 0;
+	const virtualVisibleCount = Math.max(12, Math.ceil(tableViewportH / VIRTUAL_ROW_H) + VIRTUAL_OVERSCAN * 2);
+	const virtualEnd = virtualTable ? Math.min(filteredDetections.length, virtualStart + virtualVisibleCount) : filteredDetections.length;
+	const virtualTopPad = virtualTable ? virtualStart * VIRTUAL_ROW_H : 0;
+	const virtualBottomPad = virtualTable ? Math.max(0, (filteredDetections.length - virtualEnd) * VIRTUAL_ROW_H) : 0;
+	const tableDisplayRows = virtualTable ? filteredDetections.slice(virtualStart, virtualEnd) : pagedDetections;
 	function zoomToBoxesOnCanvas(targetBoxes) {
 		const valid = asArray(targetBoxes).filter((b) => Array.isArray(b?.points) && b.points.length >= 3);
 		if (valid.length === 0) {
@@ -23316,24 +23994,49 @@ function ReviewPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 			} else setPolyDraft(next);
 			return;
 		}
-		const hit = [...filteredDetections].reverse().find((b) => pointInPolygon(pt, b.points));
+		const hit = (() => {
+			if (reviewSpatialGrid) {
+				const { cols, rows, invW, invH, cells } = reviewSpatialGrid;
+				const cx = Math.max(0, Math.min(cols - 1, Math.floor(pt[0] * invW)));
+				const cy = Math.max(0, Math.min(rows - 1, Math.floor(pt[1] * invH)));
+				const bucket = cells[cy * cols + cx];
+				if (!bucket) return void 0;
+				for (let k = bucket.length - 1; k >= 0; k -= 1) {
+					const e = bucket[k];
+					if (pt[0] >= e.x0 && pt[0] <= e.x1 && pt[1] >= e.y0 && pt[1] <= e.y1 && pointInPolygon(pt, e.det.points)) return e.det;
+				}
+				return void 0;
+			}
+			return [...filteredDetections].reverse().find((b) => pointInPolygon(pt, b.points));
+		})();
 		if (hit) {
 			if (e.ctrlKey || e.metaKey) setMultiSelectedIds((prev) => prev.includes(hit.id) ? prev.filter((id) => id !== hit.id) : [...prev, hit.id]);
 			else {
 				setSelectedId(hit.id);
 				setMultiSelectedIds([hit.id]);
-				setMovingBox({
-					id: hit.id,
-					last: pt,
-					moved: false
-				});
+				if (vectorTool === "vertex") {
+					setMovingBox({
+						id: hit.id,
+						last: pt,
+						moved: false
+					});
+				}
 			}
 			return;
 		}
+		if (vectorTool === "neg") {
+			setSelectedId(null);
+			setDragBox({
+				start: pt,
+				current: pt
+			});
+			return;
+		}
 		setSelectedId(null);
-		setDragBox({
-			start: pt,
-			current: pt
+		setMultiSelectedIds([]);
+		setPanning({
+			start: [e.clientX, e.clientY],
+			origin: pan
 		});
 	}
 	function handlePointerMove(e) {
@@ -23392,36 +24095,16 @@ function ReviewPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 		}
 		if (dragBox) {
 			const { start, current } = dragBox;
-			if (Math.abs(current[0] - start[0]) > 8 && Math.abs(current[1] - start[1]) > 8) {
-				if (vectorTool === "neg") {
-					notify(`Negative region captured (${negCategory}).`, "ok");
-					if (assetPath && backendOnline) post("/api/v1/train/negative-samples/clip", {
-						source_path: assetPath,
-						x: Math.max(0, Math.round(Math.min(start[0], current[0]))),
-						y: Math.max(0, Math.round(Math.min(start[1], current[1]))),
-						width: Math.max(16, Math.round(Math.abs(current[0] - start[0]))),
-						height: Math.max(16, Math.round(Math.abs(current[1] - start[1]))),
-						category: negCategory
-					}).catch((err) => notify(err instanceof Error ? err.message : "Unable to save negative region.", "warn"));
-				} else {
-					const cls = classes.find((c) => c.id === activeClassId) || classes[0];
-					pushUndo(detections);
-					const created = {
-						id: makeManualAnnotationId("man"),
-						class_id: cls?.id ?? activeClassId ?? 0,
-						class_name: cls?.name ?? `class_${activeClassId ?? 0}`,
-						points: rectToQuad(start[0], start[1], current[0], current[1]),
-						source: "manual",
-						manual: true,
-						persisted: false,
-						unsavedGeometry: true,
-						review_status: "needs_review"
-					};
-					setDetections((prev) => [...prev, created]);
-					setSelectedId(created.id);
-					setDirtyCount((c) => c + 1);
-					void projectSingleIssueToRaw(created.id, created.points, created.class_id);
-				}
+			if (vectorTool === "neg" && Math.abs(current[0] - start[0]) > 8 && Math.abs(current[1] - start[1]) > 8) {
+				notify(`Negative region captured (${negCategory}).`, "ok");
+				if (assetPath && backendOnline) post("/api/v1/train/negative-samples/clip", {
+					source_path: assetPath,
+					x: Math.max(0, Math.round(Math.min(start[0], current[0]))),
+					y: Math.max(0, Math.round(Math.min(start[1], current[1]))),
+					width: Math.max(16, Math.round(Math.abs(current[0] - start[0]))),
+					height: Math.max(16, Math.round(Math.abs(current[1] - start[1]))),
+					category: negCategory
+				}).catch((err) => notify(err instanceof Error ? err.message : "Unable to save negative region.", "warn"));
 			}
 			setDragBox(null);
 		}
@@ -23605,20 +24288,9 @@ function ReviewPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 										variant: "ghost",
 										size: "icon",
 										className: "h-6 w-6",
-										disabled: !selectedId,
-										onClick: () => {
-											if (!selectedId) return;
-											const targetBox = detections.find((d) => d.id === selectedId);
-											pushUndo(detections, deletedItems);
-											if (targetBox) {
-												setDeletedItems((prevDel) => prevDel.some((x) => x.id === targetBox.id) ? prevDel : [...prevDel, { id: targetBox.id, manual: Boolean(targetBox.manual), asset_path: targetBox.asset_path || assetPath || void 0 }]);
-											}
-											setDetections((prev) => prev.filter((d) => d.id !== selectedId));
-											setMultiSelectedIds((prevIds) => prevIds.filter((id) => id !== selectedId));
-											setSelectedId(null);
-											setDirtyCount((c) => c + 1);
-										},
-										title: "Delete",
+										disabled: !selectedId && multiSelectedIds.length === 0,
+										onClick: () => { deleteSelectedBoxes(); },
+										title: "Delete (Del / Backspace)",
 										children: import_jsx_runtime.jsx(Trash2, { className: "h-3.5 w-3.5" })
 									}),
 									import_jsx_runtime.jsx("div", { className: "mx-0.5 h-4 w-px shrink-0 bg-[var(--border-hairline)]" }),
@@ -24016,7 +24688,8 @@ function ReviewPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 															preserveAspectRatio: "none",
 															shapeRendering: "geometricPrecision",
 														children: [
-															(showIssues ? filteredDetections : []).map((b) => {
+															(() => {
+																const renderSvgBox = (b) => {
 																const cls = classes.find((c) => c.id === b.class_id);
 																const isSel = b.id === selectedId || multiSelectedIds.includes(b.id);
 																const bb = quadBbox(b.points);
@@ -24065,7 +24738,9 @@ function ReviewPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 																		})
 																	]
 																}, b.id);
-															}),
+															};
+																return useCanvasOverlay ? svgOverlayDetections.map(renderSvgBox) : (showIssues ? filteredDetections : []).map(renderSvgBox);
+															})(),
 															zoomBoxDraft && /* @__PURE__ */ import_jsx_runtime.jsx("polygon", {
 																points: rectToQuad(zoomBoxDraft.start[0], zoomBoxDraft.start[1], zoomBoxDraft.current[0], zoomBoxDraft.current[1]).map(([x, y]) => `${x},${y}`).join(" "),
 																fill: "#f59e0b",
@@ -24091,6 +24766,10 @@ function ReviewPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 														]
 													})]
 												})
+											}),
+											useCanvasOverlay && (assetPath || detections.length > 0) && /* @__PURE__ */ import_jsx_runtime.jsx("canvas", {
+												ref: reviewObbCanvasRef,
+												className: "pointer-events-none absolute inset-0 h-full w-full"
 											}),
 											selectedBox && /* @__PURE__ */ import_jsx_runtime.jsxs("div", {
 												className: "absolute bottom-3 left-1/2 z-10 flex -translate-x-1/2 items-center gap-1.5 rounded-lg border border-cyan-400/40 bg-slate-950/90 px-2.5 py-1.5 text-xs text-slate-100 shadow-xl backdrop-blur-md",
@@ -24578,6 +25257,21 @@ null
 										]
 									}),
 									/* @__PURE__ */ import_jsx_runtime.jsxs(Select, {
+										value: filterVlm,
+										onChange: (e) => {
+											setFilterVlm(e.target.value);
+											setPage(0);
+										},
+										className: "h-8 w-36 text-xs",
+										children: [
+											/* @__PURE__ */ import_jsx_runtime.jsx("option", { value: "", children: "VLM: All" }),
+											/* @__PURE__ */ import_jsx_runtime.jsx("option", { value: "changed", children: "VLM Changed" }),
+											/* @__PURE__ */ import_jsx_runtime.jsx("option", { value: "rejected", children: "VLM Rejected" }),
+											/* @__PURE__ */ import_jsx_runtime.jsx("option", { value: "verified", children: "VLM Verified" }),
+											/* @__PURE__ */ import_jsx_runtime.jsx("option", { value: "uncertain", children: "VLM Uncertain" })
+										]
+									}),
+									/* @__PURE__ */ import_jsx_runtime.jsxs(Select, {
 										value: filterSource,
 										onChange: (e) => {
 											setFilterSource(e.target.value);
@@ -24640,10 +25334,20 @@ null
 											setShowExcluded(v);
 											setPage(0);
 										}
+									}),
+									/* @__PURE__ */ import_jsx_runtime.jsx(SwitchRow, {
+										label: "Virtual scroll",
+										checked: virtualTable,
+										onChange: (v) => {
+											setVirtualTable(v);
+											setPage(0);
+										}
 									})
 								]
 							}),
 							/* @__PURE__ */ import_jsx_runtime.jsx("div", {
+								ref: tableScrollRef,
+								onScroll: virtualTable ? (e) => setTableScrollTop(e.currentTarget.scrollTop) : void 0,
 								className: "flex-1 overflow-auto rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-primary)]",
 								children: /* @__PURE__ */ import_jsx_runtime.jsxs("table", {
 									className: "w-full text-left text-xs",
@@ -24679,17 +25383,29 @@ null
 												children: "Status"
 											}),
 											/* @__PURE__ */ import_jsx_runtime.jsx("th", {
+												className: "px-4 py-2.5",
+												children: "VLM Change"
+											}),
+											/* @__PURE__ */ import_jsx_runtime.jsx("th", {
 												className: "px-4 py-2.5 text-right",
 												children: "Action"
 											})
 										] })
-									}), /* @__PURE__ */ import_jsx_runtime.jsx("tbody", {
+									}), /* @__PURE__ */ import_jsx_runtime.jsxs("tbody", {
 										className: "divide-y divide-[var(--border-hairline)]",
-										children: pagedDetections.length === 0 ? /* @__PURE__ */ import_jsx_runtime.jsx("tr", { children: /* @__PURE__ */ import_jsx_runtime.jsx("td", {
-											colSpan: 8,
-											className: "px-4 py-12 text-center text-[var(--text-muted)]",
-											children: "No detections matching current filters."
-										}) }) : pagedDetections.map((d) => /* @__PURE__ */ import_jsx_runtime.jsxs("tr", {
+										children: [
+											virtualTable && virtualTopPad > 0 && /* @__PURE__ */ import_jsx_runtime.jsx("tr", {
+												"aria-hidden": "true",
+												children: /* @__PURE__ */ import_jsx_runtime.jsx("td", {
+													colSpan: 9,
+													style: { height: `${virtualTopPad}px`, padding: 0, border: 0 }
+												})
+											}),
+											tableDisplayRows.length === 0 ? /* @__PURE__ */ import_jsx_runtime.jsx("tr", { children: /* @__PURE__ */ import_jsx_runtime.jsx("td", {
+												colSpan: 9,
+												className: "px-4 py-12 text-center text-[var(--text-muted)]",
+												children: "No detections matching current filters."
+											}) }) : tableDisplayRows.map((d) => /* @__PURE__ */ import_jsx_runtime.jsxs("tr", {
 											className: "hover:bg-[var(--surface-subtle)]",
 											children: [
 												/* @__PURE__ */ import_jsx_runtime.jsx("td", {
@@ -24721,6 +25437,26 @@ null
 													children: d.review_status || "needs_review"
 												}),
 												/* @__PURE__ */ import_jsx_runtime.jsx("td", {
+													className: "px-4 py-2 text-xs",
+													title: d.vlm_rationale || d.vlm_change_summary || "",
+													children: (() => {
+														const act = String(d.vlm_action || "unchanged");
+														if (act === "reclassified" || d.vlm_changed) {
+															return import_jsx_runtime.jsx("span", { className: "rounded bg-cyan-500/20 px-2 py-0.5 font-mono text-[10.5px] text-cyan-300", children: d.vlm_change_summary || `${d.yolo_original_class_name || "orig"} → ${d.class_name}` });
+														}
+														if (act === "rejected_fp") {
+															return import_jsx_runtime.jsx("span", { className: "rounded bg-rose-500/15 px-2 py-0.5 font-mono text-[10.5px] text-rose-300", children: d.vlm_change_summary || "Rejected FP" });
+														}
+														if (act === "confirmed") {
+															return import_jsx_runtime.jsx("span", { className: "rounded bg-[var(--surface-subtle)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]", children: "Verified" });
+														}
+														if (act === "uncertain") {
+															return import_jsx_runtime.jsx("span", { className: "rounded bg-amber-500/20 px-2 py-0.5 font-mono text-[10.5px] text-amber-300", children: "Uncertain" });
+														}
+														return "—";
+													})()
+												}),
+												/* @__PURE__ */ import_jsx_runtime.jsx("td", {
 													className: "px-4 py-2 text-right",
 													children: /* @__PURE__ */ import_jsx_runtime.jsx(Button, {
 														variant: "outline",
@@ -24735,34 +25471,51 @@ null
 													})
 												})
 											]
-										}, d.id))
+										}, d.id)),
+											virtualTable && virtualBottomPad > 0 && /* @__PURE__ */ import_jsx_runtime.jsx("tr", {
+												"aria-hidden": "true",
+												children: /* @__PURE__ */ import_jsx_runtime.jsx("td", {
+													colSpan: 9,
+													style: { height: `${virtualBottomPad}px`, padding: 0, border: 0 }
+												})
+											})
+										]
 									})]
 								})
 							}),
 							/* @__PURE__ */ import_jsx_runtime.jsxs("div", {
 								className: "flex items-center justify-between text-xs text-[var(--text-muted)]",
-								children: [/* @__PURE__ */ import_jsx_runtime.jsxs("span", { children: [
-									filteredDetections.length,
-									" detections · Page ",
-									safePage + 1,
-									" / ",
-									totalPages
-								] }), /* @__PURE__ */ import_jsx_runtime.jsxs("div", {
-									className: "flex gap-2",
-									children: [/* @__PURE__ */ import_jsx_runtime.jsx(Button, {
-										variant: "outline",
-										size: "xs",
-										disabled: safePage <= 0,
-										onClick: () => setPage((p) => Math.max(0, p - 1)),
-										children: "Previous"
-									}), /* @__PURE__ */ import_jsx_runtime.jsx(Button, {
-										variant: "outline",
-										size: "xs",
-										disabled: (safePage + 1) * pageSize >= filteredDetections.length,
-										onClick: () => setPage((p) => p + 1),
-										children: "Next"
-									})]
-								})]
+								children: [
+									virtualTable
+										? /* @__PURE__ */ import_jsx_runtime.jsx("span", {
+											children: filteredDetections.length === 0
+												? "0 detections"
+												: `${filteredDetections.length} detections · Virtualized window rows ${virtualStart + 1}–${virtualEnd} (${tableDisplayRows.length} mounted)`
+										})
+										: /* @__PURE__ */ import_jsx_runtime.jsxs("span", { children: [
+											filteredDetections.length,
+											" detections · Page ",
+											safePage + 1,
+											" / ",
+											totalPages
+										] }),
+									!virtualTable && /* @__PURE__ */ import_jsx_runtime.jsxs("div", {
+										className: "flex gap-2",
+										children: [/* @__PURE__ */ import_jsx_runtime.jsx(Button, {
+											variant: "outline",
+											size: "xs",
+											disabled: safePage <= 0,
+											onClick: () => setPage((p) => Math.max(0, p - 1)),
+											children: "Previous"
+										}), /* @__PURE__ */ import_jsx_runtime.jsx(Button, {
+											variant: "outline",
+											size: "xs",
+											disabled: (safePage + 1) * pageSize >= filteredDetections.length,
+											onClick: () => setPage((p) => p + 1),
+											children: "Next"
+										})]
+									})
+								]
 							})
 						]
 					}),
@@ -25424,6 +26177,7 @@ function SettingsWorkspace({ subTab, onSubTabChange, backendOnline, notify, conf
 					{ id: "detection_ai", label: "Detection, AI & VLM" },
 					{ id: "folder_map", label: "Folder Map (40)" },
 					{ id: "email_backup", label: "Email & Backup" },
+					{ id: "modules", label: "Modules & Connectors" },
 					{ id: "runtime_docker", label: "Runtime, ONNX & Docker" },
 					{ id: "endpoints", label: "API Endpoints" }
 				]
@@ -25434,9 +26188,229 @@ function SettingsWorkspace({ subTab, onSubTabChange, backendOnline, notify, conf
 					(subTab === "general" || subTab === "detection_ai") && h(SchemaSettingsView, { filter: subTab, backendOnline, notify, onNavigate }),
 					subTab === "folder_map" && h(FolderMapSettingsView, { backendOnline, notify }),
 					subTab === "email_backup" && h(EmailAndBackupView, { backendOnline, notify, confirmAction }),
+					subTab === "modules" && h(ModulesConnectorsView, { backendOnline, notify }),
 					subTab === "runtime_docker" && h(RuntimeDockerView, { backendOnline, notify }),
 					subTab === "endpoints" && h(EndpointsCatalogView, { backendOnline, notify })
 				]
+			})
+		]
+	});
+}
+
+function ModulesConnectorsView({ backendOnline, notify }) {
+	const h = import_jsx_runtime.jsx;
+	const jsxs = import_jsx_runtime.jsxs;
+	const [modules, setModules] = import_react.useState([]);
+	const [loading, setLoading] = import_react.useState(false);
+	const [busyId, setBusyId] = import_react.useState("");
+	const [healthMap, setHealthMap] = import_react.useState({});
+	const [showWebhookForm, setShowWebhookForm] = import_react.useState(false);
+	const [whName, setWhName] = import_react.useState("");
+	const [whUrl, setWhUrl] = import_react.useState("");
+	const [whSlot, setWhSlot] = import_react.useState("ExportSinkConnector");
+	const [whSecret, setWhSecret] = import_react.useState("");
+	const [whEvents, setWhEvents] = import_react.useState("detection.completed, training.completed, export.completed");
+	const [whTimeout, setWhTimeout] = import_react.useState("10");
+	const [whSaving, setWhSaving] = import_react.useState(false);
+
+	const loadModules = import_react.useCallback(async () => {
+		if (!backendOnline) return;
+		setLoading(true);
+		try {
+			const res = await api("/api/v1/modules");
+			setModules(Array.isArray(res?.modules) ? res.modules : []);
+		} catch (err) {
+			notify(err instanceof Error ? err.message : "Could not load modules catalog.", "err");
+		} finally {
+			setLoading(false);
+		}
+	}, [backendOnline, notify]);
+
+	import_react.useEffect(() => {
+		void loadModules();
+	}, [loadModules]);
+
+	async function handleToggle(mod) {
+		setBusyId(mod.module_id);
+		try {
+			const res = await patch(`/api/v1/modules/${encodeURIComponent(mod.module_id)}`, { enabled: !mod.enabled });
+			const updated = res?.module;
+			if (updated) {
+				setModules((prev) => {
+					const next = prev.map((m) => (m.module_id === updated.module_id ? updated : m));
+					try {
+						const enabledMap = Object.fromEntries(next.map((m) => [m.module_id, Boolean(m.enabled)]));
+						window.__HELIORISE_ENABLED_MODULES__ = enabledMap;
+						window.dispatchEvent(new CustomEvent("heliorise:modules-updated", { detail: enabledMap }));
+					} catch {}
+					return next;
+				});
+			}
+			notify(`${mod.display_name || mod.module_id} ${!mod.enabled ? "enabled" : "disabled"}.`, "ok");
+		} catch (err) {
+			notify(err instanceof Error ? err.message : "Could not update module state.", "err");
+		} finally {
+			setBusyId("");
+		}
+	}
+
+	async function handleHealth(mod) {
+		setBusyId(mod.module_id);
+		try {
+			const res = await post(`/api/v1/modules/${encodeURIComponent(mod.module_id)}/health`, {});
+			setHealthMap((prev) => ({ ...prev, [mod.module_id]: res }));
+			notify(`${mod.display_name || mod.module_id} health: ${res?.status || (res?.ok ? "ready" : "error")}.`, res?.ok ? "ok" : "warn");
+		} catch (err) {
+			notify(err instanceof Error ? err.message : "Module healthcheck failed.", "err");
+		} finally {
+			setBusyId("");
+		}
+	}
+
+	async function handleWebhookRegister(ev) {
+		ev.preventDefault();
+		if (!whName.trim() || !whUrl.trim()) {
+			notify("Enter both a display name and HTTPS webhook URL.", "err");
+			return;
+		}
+		setWhSaving(true);
+		try {
+			await post("/api/v1/modules/webhooks", {
+				display_name: whName.trim(),
+				url: whUrl.trim(),
+				connector_slot: whSlot,
+				secret: whSecret.trim() || undefined,
+				events: whEvents,
+				timeout_seconds: Number(whTimeout) || 10
+			});
+			setWhName("");
+			setWhUrl("");
+			setWhSecret("");
+			setShowWebhookForm(false);
+			notify("External webhook connector registered.", "ok");
+			await loadModules();
+		} catch (err) {
+			notify(err instanceof Error ? err.message : "Could not register webhook connector.", "err");
+		} finally {
+			setWhSaving(false);
+		}
+	}
+
+	async function handleWebhookPing(mod) {
+		setBusyId(mod.module_id);
+		try {
+			const res = await post(`/api/v1/modules/${encodeURIComponent(mod.module_id)}/test-ping`, {});
+			setHealthMap((prev) => ({ ...prev, [mod.module_id]: res }));
+			const ms = typeof res?.latency_ms === "number" ? ` (${res.latency_ms} ms)` : "";
+			notify(`${mod.display_name || mod.module_id} ping: ${res?.status || (res?.ok ? "ok" : "error")}${ms}`, res?.ok ? "ok" : "warn");
+			await loadModules();
+		} catch (err) {
+			notify(err instanceof Error ? err.message : "Webhook test ping failed.", "err");
+		} finally {
+			setBusyId("");
+		}
+	}
+
+	async function handleWebhookRemove(mod) {
+		setBusyId(mod.module_id);
+		try {
+			await api(`/api/v1/modules/webhooks/${encodeURIComponent(mod.module_id)}`, { method: "DELETE" });
+			setModules((prev) => prev.filter((m) => m.module_id !== mod.module_id));
+			notify(`Removed webhook ${mod.display_name || mod.module_id}.`, "ok");
+		} catch (err) {
+			notify(err instanceof Error ? err.message : "Could not remove webhook connector.", "err");
+		} finally {
+			setBusyId("");
+		}
+	}
+
+	return jsxs("div", {
+		className: "space-y-4 p-4",
+		children: [
+			jsxs("div", {
+				className: "flex flex-wrap items-center justify-between gap-2",
+				children: [
+					jsxs("div", {
+						children: [
+							h("h3", { className: "text-sm font-semibold text-[var(--text-primary)]", children: "Plug-and-Play Modules & Connectors" }),
+							h("p", { className: "text-xs text-[var(--text-muted)]", children: "Toggle optional modules without restarting. Disabled modules stay lazy-unloaded (0 MB RAM/VRAM)." })
+						]
+					}),
+					jsxs("div", {
+						className: "flex items-center gap-2",
+						children: [
+							h(Button, { variant: "primary", size: "xs", disabled: !backendOnline, onClick: () => setShowWebhookForm((v) => !v), children: showWebhookForm ? "Close Webhook Wizard" : "Register External Webhook" }),
+							h(Button, { variant: "outline", size: "xs", disabled: loading || !backendOnline, onClick: () => void loadModules(), children: loading ? "Refreshing…" : "Refresh Modules" })
+						]
+					})
+				]
+			}),
+			showWebhookForm && jsxs("form", {
+				onSubmit: handleWebhookRegister,
+				className: "space-y-3 rounded-md border border-[var(--border-hairline)] bg-[var(--surface-primary)] p-3",
+				children: [
+					h("div", { className: "text-xs font-semibold text-[var(--text-primary)]", children: "Register External Webhook Connector (HMAC-SHA256 + SSRF-Validated)" }),
+					jsxs("div", {
+						className: "grid grid-cols-1 gap-2 md:grid-cols-2",
+						children: [
+							h("input", { type: "text", value: whName, onChange: (e) => setWhName(e.target.value), placeholder: "Display Name (e.g., CMMS Ticket Sink)", className: "rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]" }),
+							h("select", { value: whSlot, onChange: (e) => setWhSlot(e.target.value), className: "rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]", children: ["ExportSinkConnector", "VerifierConnector", "SpatialEnricherConnector", "IngestConnector", "DetectorConnector", "TrainingAdvisorConnector"].map((slot) => h("option", { value: slot, children: slot }, slot)) }),
+							h("input", { type: "url", value: whUrl, onChange: (e) => setWhUrl(e.target.value), placeholder: "https://hooks.example.com/heliorise", className: "rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]" }),
+							h("input", { type: "password", value: whSecret, onChange: (e) => setWhSecret(e.target.value), placeholder: "Optional HMAC Secret (stored encrypted)", className: "rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]" }),
+							h("input", { type: "text", value: whEvents, onChange: (e) => setWhEvents(e.target.value), placeholder: "Subscribed events (comma-separated)", className: "rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]" }),
+							h("input", { type: "number", min: "1", max: "60", value: whTimeout, onChange: (e) => setWhTimeout(e.target.value), placeholder: "Timeout (seconds)", className: "rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]" })
+						]
+					}),
+					jsxs("div", {
+						className: "flex items-center justify-end gap-2",
+						children: [
+							h(Button, { type: "button", variant: "outline", size: "xs", onClick: () => setShowWebhookForm(false), children: "Cancel" }),
+							h(Button, { type: "submit", variant: "primary", size: "xs", disabled: whSaving || !backendOnline, children: whSaving ? "Registering…" : "Save Webhook" })
+						]
+					})
+				]
+			}),
+			h("div", {
+				className: "space-y-2",
+				children: modules.length === 0
+					? h("div", { className: "rounded-md border border-[var(--border-hairline)] bg-[var(--surface-primary)] p-4 text-xs text-[var(--text-muted)]", children: loading ? "Loading modules…" : "No modules registered." })
+					: modules.map((mod) => {
+						const hc = healthMap[mod.module_id];
+						const isBusy = busyId === mod.module_id;
+						return jsxs("div", {
+							className: "flex flex-wrap items-center justify-between gap-3 rounded-md border border-[var(--border-hairline)] bg-[var(--surface-primary)] p-3",
+							children: [
+								jsxs("div", {
+									className: "min-w-0 flex-1 space-y-1",
+									children: [
+										jsxs("div", {
+											className: "flex flex-wrap items-center gap-2",
+											children: [
+												h("span", { className: "text-xs font-semibold text-[var(--text-primary)]", children: mod.display_name || mod.module_id }),
+												h("span", { className: "rounded bg-[var(--surface-subtle)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]", children: mod.connector_slot || mod.category }),
+												h("span", {
+													className: `rounded px-2 py-0.5 font-mono text-[10.5px] font-semibold ${mod.enabled ? "bg-cyan-500/20 text-cyan-300" : "bg-amber-500/20 text-amber-300"}`,
+													children: mod.enabled ? "ENABLED" : "DISABLED"
+												}),
+												mod.circuit_open && h("span", { className: "rounded bg-rose-500/15 px-2 py-0.5 font-mono text-[10.5px] text-rose-300", children: "CIRCUIT OPEN" }),
+												hc && h("span", { className: "rounded bg-[var(--surface-subtle)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--text-muted)]", children: `Health: ${hc.status || (hc.ok ? "ready" : "error")}` })
+											]
+										}),
+										h("p", { className: "text-xs text-[var(--text-muted)]", children: mod.description || "" })
+									]
+								}),
+								jsxs("div", {
+									className: "flex items-center gap-2",
+									children: [
+										mod.source === "webhook" && h(Button, { variant: "outline", size: "xs", disabled: isBusy || !backendOnline, onClick: () => void handleWebhookPing(mod), children: "Test Ping" }),
+										mod.source === "webhook" && h(Button, { variant: "outline", size: "xs", disabled: isBusy || !backendOnline, onClick: () => void handleWebhookRemove(mod), children: "Remove" }),
+										h(Button, { variant: "outline", size: "xs", disabled: isBusy || !backendOnline, onClick: () => void handleHealth(mod), children: "Check Health" }),
+										h(Button, { variant: mod.enabled ? "danger" : "primary", size: "xs", disabled: isBusy || !backendOnline, onClick: () => void handleToggle(mod), children: mod.enabled ? "Disable" : "Enable" })
+									]
+								})
+							]
+						}, mod.module_id);
+					})
 			})
 		]
 	});
@@ -25566,6 +26540,46 @@ function SchemaSettingsView({ filter, backendOnline, notify, onNavigate }) {
 										.catch((e) => notify(e?.message, "err"));
 								},
 								children: "Preset: Qwen3-VL-32B-Instruct (4-bit)"
+							}),
+							filter === "detection_ai" && h(Button, {
+								variant: "outline",
+								size: "xs",
+								onClick: () => {
+									put("/api/v1/settings", { values: { VLM: { BackendMode: "cloud", Provider: "gemini", Model: "gemini-2.5-flash", BaseUrl: "", AutoReviewEnabled: true, FallbackToCopilotKey: true } } })
+										.then((u) => { if (u) { setValues(u); publishServerSettings(u); } notify("Configured Cloud VLM Preset: Gemini 2.5 Flash (cleared loopback BaseUrl; Copilot key fallback enabled).", "ok"); })
+										.catch((e) => notify(e?.message, "err"));
+								},
+								children: "Cloud Preset: Gemini 2.5 Flash"
+							}),
+							filter === "detection_ai" && h(Button, {
+								variant: "outline",
+								size: "xs",
+								onClick: () => {
+									put("/api/v1/settings", { values: { VLM: { BackendMode: "cloud", Provider: "openai", Model: "gpt-4o", BaseUrl: "", AutoReviewEnabled: true } } })
+										.then((u) => { if (u) { setValues(u); publishServerSettings(u); } notify("Configured Cloud VLM Preset: OpenAI GPT-4o (cleared loopback BaseUrl).", "ok"); })
+										.catch((e) => notify(e?.message, "err"));
+								},
+								children: "Cloud Preset: GPT-4o"
+							}),
+							filter === "detection_ai" && h(Button, {
+								variant: "outline",
+								size: "xs",
+								onClick: () => {
+									put("/api/v1/settings", { values: { VLM: { BackendMode: "cloud", Provider: "anthropic", Model: "claude-sonnet-4-20250514", BaseUrl: "", AutoReviewEnabled: true, FallbackToCopilotKey: true } } })
+										.then((u) => { if (u) { setValues(u); publishServerSettings(u); } notify("Configured Cloud VLM Preset: Anthropic Claude (cleared loopback BaseUrl; Copilot key fallback enabled).", "ok"); })
+										.catch((e) => notify(e?.message, "err"));
+								},
+								children: "Cloud Preset: Claude"
+							}),
+							filter === "detection_ai" && h(Button, {
+								variant: "outline",
+								size: "xs",
+								onClick: () => {
+									put("/api/v1/settings", { values: { VLM: { BackendMode: "hybrid", Provider: "local", Model: "qwen3-vl:8b-instruct", BaseUrl: "http://127.0.0.1:11434/v1", CloudFallbackProvider: "gemini", CloudFallbackModel: "gemini-2.5-flash", AutoReviewEnabled: true, FallbackToCopilotKey: true } } })
+										.then((u) => { if (u) { setValues(u); publishServerSettings(u); } notify("Configured Hybrid VLM: Local Qwen3-VL-8B primary with Cloud Gemini 2.5 Flash automatic fallback.", "ok"); })
+										.catch((e) => notify(e?.message, "err"));
+								},
+								children: "Hybrid: Local + Gemini Fallback"
 							}),
 							filter === "detection_ai" && h(Button, { variant: "outline", size: "xs", onClick: () => void testAiOrVlm("vlm"), children: "Test Dedicated VLM" }),
 							jsxs(Button, { variant: "primary", size: "sm", onClick: () => onNavigate("train", "params"), children: [h(Cpu, { className: "h-3.5 w-3.5" }), "Open Training Parameters (58)"] })
@@ -25790,6 +26804,7 @@ function EmailAndBackupView({ backendOnline, notify, confirmAction }) {
 	const [storageLoading, setStorageLoading] = import_react.useState(false);
 	const [vacuumBusy, setVacuumBusy] = import_react.useState(false);
 	const [vacuumStatus, setVacuumStatus] = import_react.useState("");
+	const [clearCacheBusy, setClearCacheBusy] = import_react.useState(false);
 	const [configOpen, setConfigOpen] = import_react.useState(true);
 	const restoreInputRef = import_react.useRef(null);
 	const resolvedRedirectUri = gmailRedirectUri.trim() || `${window.location.origin}/api/v1/system/email/gmail/callback`;
@@ -25841,6 +26856,33 @@ function EmailAndBackupView({ backendOnline, notify, confirmAction }) {
 		} finally {
 			setStorageLoading(false);
 		}
+	}
+	function requestClearCache() {
+		confirmAction({
+			title: "Clear all cache & old files?",
+			description: "Removes all cached dataset merges, preview tiles, temporary uploads, and old generated .zip files. Your database, settings, trained models, and harvested feedback are preserved; .zip files regenerate on demand when downloaded.",
+			confirmLabel: "Clear Cache",
+			destructive: true,
+			onConfirm: async () => {
+				setClearCacheBusy(true);
+				try {
+					const res = await post("/api/v1/system/maintenance/clear-cache", {
+						include_old_zips: true,
+						include_pip_cache: false
+					});
+					if (res?.storage) setStorageInfo(res.storage);
+					const msg = res?.message || "Application cache cleared.";
+					setVacuumStatus(msg);
+					notify(msg, "ok");
+				} catch (e) {
+					const msg = e instanceof Error ? e.message : "Could not clear application cache.";
+					setVacuumStatus(msg);
+					notify(msg, "err");
+				} finally {
+					setClearCacheBusy(false);
+				}
+			}
+		});
 	}
 	async function runStorageVacuum() {
 		setVacuumBusy(true);
@@ -26336,11 +27378,22 @@ function EmailAndBackupView({ backendOnline, notify, confirmAction }) {
 							/* @__PURE__ */ import_jsx_runtime.jsxs(Button, {
 								variant: "primary",
 								size: "sm",
-								disabled: !backendOnline || vacuumBusy || Boolean(storageInfo?.active_jobs?.any),
+								disabled: !backendOnline || vacuumBusy || clearCacheBusy || Boolean(storageInfo?.active_jobs?.any),
 								onClick: () => void runStorageVacuum(),
 								children: [
 									/* @__PURE__ */ import_jsx_runtime.jsx(Sparkles, { className: "h-3.5 w-3.5" }),
 									vacuumBusy ? " Running Storage & SQLite Vacuum…" : " Storage & SQLite Vacuum Cleanup"
+								]
+							}),
+							/* @__PURE__ */ import_jsx_runtime.jsxs(Button, {
+								variant: "outline",
+								size: "sm",
+								className: "text-red-500",
+								disabled: !backendOnline || clearCacheBusy || vacuumBusy || Boolean(storageInfo?.active_jobs?.any),
+								onClick: () => requestClearCache(),
+								children: [
+									/* @__PURE__ */ import_jsx_runtime.jsx(Trash2, { className: "h-3.5 w-3.5" }),
+									clearCacheBusy ? " Clearing Cache…" : " Clear Cache (Remove Old Files)"
 								]
 							}),
 							/* @__PURE__ */ import_jsx_runtime.jsxs(Button, {
@@ -27290,7 +28343,7 @@ function TrainVlmWorkspace({ isActiveTab = true, subTab, onSubTabChange, classes
 			try { await refreshVlmStudio(); } finally { inFlight = false; }
 		};
 		void tick();
-		const iv = setInterval(() => { void tick(); }, 4000);
+		const iv = setInterval(() => { if (isTabVisible()) void tick(); }, 4000);
 		return () => clearInterval(iv);
 	}, [backendOnline, isActiveTab, refreshVlmStudio]);
 
@@ -28369,6 +29422,13 @@ function TrainWorkspace({ isActiveTab = true, subTab, onSubTabChange, classes, n
 							setAutoIncludeFeedback(true);
 							onSubTabChange("setup");
 							notify("Enabled Harvested Feedback (1.0× TP + 2.0× Missed + 2.0× Hard Neg) in Train Setup.", "ok");
+						},
+						onTrainFeedbackOnly: () => {
+							saveLocal("train.includeMissed", true);
+							saveLocal("train.feedbackOnly", true);
+							setAutoIncludeFeedback("only");
+							onSubTabChange("setup");
+							notify("Enabled Train with ONLY Harvested Feedback in Train Setup.", "ok");
 						}
 					}),
 					(subTab === "metrics" || subTab === "sequential") && h(MetricsView, {
@@ -28419,7 +29479,7 @@ function TrainSchedulerView({ isActiveTab, classes, notify, confirmAction, datas
 
 	const defectClasses = import_react.useMemo(() => {
 		const layoutIdx = new Set([0, 12, 13, 14, 15]);
-		return asArray(classes).filter((c) => !layoutIdx.has(Number(c.model_index)));
+		return asArray(classes).filter((c) => Number.isInteger(c.id) && c.id >= 0 && c.id <= 40 && !layoutIdx.has(c.id)).map((c) => ({ ...c, model_index: c.id }));
 	}, [classes]);
 
 	async function refreshStatus(silent = false, forceReplaceLists = false) {
@@ -28452,10 +29512,21 @@ function TrainSchedulerView({ isActiveTab, classes, notify, confirmAction, datas
 	import_react.useEffect(() => {
 		if (!backendOnline) return;
 		void refreshStatus(true);
+		let prevSchedSig = "";
+		const unsubSse = subscribeUnifiedEvents((snap) => {
+			const sig = JSON.stringify({ s: snap?.scheduler || null, c: snap?.copilot?.copilot_control_active ?? null, d: snap?.copilot?.decision_count ?? null });
+			if (sig !== prevSchedSig) {
+				prevSchedSig = sig;
+				if (isTabVisible() && (isActiveTab || snap?.scheduler?.status === "running")) void refreshStatus(true);
+			}
+		});
 		const iv = setInterval(() => {
-			if (isActiveTab || activeState?.status === "running") void refreshStatus(true);
+			if (isTabVisible() && !isUnifiedEventsConnected() && (isActiveTab || activeState?.status === "running")) void refreshStatus(true);
 		}, 3500);
-		return () => clearInterval(iv);
+		return () => {
+			unsubSse();
+			clearInterval(iv);
+		};
 	}, [backendOnline, isActiveTab, activeState?.status]);
 
 	const selectedList = lists.find((l) => l.id === selectedListId) || lists[0] || null;
@@ -28631,6 +29702,24 @@ function TrainSchedulerView({ isActiveTab, classes, notify, confirmAction, datas
 		}
 	}
 
+	const canResumeInterrupted = !isRunning
+		&& ["interrupted", "stopped"].includes(String(activeState?.status || "").toLowerCase())
+		&& asArray(activeState?.items).some((it) => ["pending", "running", "interrupted"].includes(String(it?.status || "").toLowerCase()));
+
+	async function resumeInterruptedQueue() {
+		setBusy(true);
+		try {
+			const res = await post("/api/v1/train/scheduler/resume-interrupted", { reattach_copilot: true });
+			setActiveState(res?.active || null);
+			if (res?.copilot) setCopilotState(res.copilot);
+			notify("Resumed interrupted sequential training queue.", "ok");
+		} catch (err) {
+			notify(err instanceof Error ? err.message : "Failed to resume interrupted queue.", "err");
+		} finally {
+			setBusy(false);
+		}
+	}
+
 	const statusTone = (st) => {
 		if (st === "completed") return "border-emerald-500/40 bg-emerald-500/15 text-emerald-400";
 		if (st === "running") return "border-cyan-500/40 bg-cyan-500/15 text-cyan-300";
@@ -28655,7 +29744,12 @@ function TrainSchedulerView({ isActiveTab, classes, notify, confirmAction, datas
 						className: "flex flex-wrap items-center gap-2",
 						children: [
 							!isRunning
-								? h(Button, { variant: "primary", size: "md", disabled: busy || !selectedList, onClick: () => void startQueue(), children: "Start Scheduled Queue" })
+								? jsxs(import_jsx_runtime.Fragment, {
+									children: [
+										h(Button, { variant: "primary", size: "md", disabled: busy || !selectedList, onClick: () => void startQueue(), children: "Start Scheduled Queue" }),
+										canResumeInterrupted && h(Button, { variant: "outline", size: "md", disabled: busy, onClick: () => void resumeInterruptedQueue(), children: "Resume Interrupted Queue" })
+									]
+								})
 								: jsxs(import_jsx_runtime.Fragment, {
 									children: [
 										h(Button, { variant: "outline", size: "sm", disabled: busy, onClick: () => void skipCurrentRun(), children: "Skip Current → Next" }),
@@ -28687,7 +29781,7 @@ function TrainSchedulerView({ isActiveTab, classes, notify, confirmAction, datas
 									}),
 									copilotState.quota && h("span", {
 										className: "font-mono text-[11px] text-[var(--text-muted)]",
-										children: `Helium RPD: ${copilotState.quota.gemini_helium_remaining ?? 0}/${copilotState.quota.gemini_helium_rpd_limit ?? 50} · Flash Lite RPD: ${copilotState.quota.gemini_flash_lite_remaining ?? 0}/${copilotState.quota.gemini_flash_lite_rpd_limit ?? 500}`
+										children: `Helium RPD: ${copilotState.quota.gemini_helium_remaining ?? 0}/${copilotState.quota.gemini_helium_rpd_limit ?? 20} (RPM ${copilotState.quota.gemini_helium_rpm_remaining ?? 5}/${copilotState.quota.gemini_helium_rpm_limit ?? 5}) · Flash Lite RPD: ${copilotState.quota.gemini_flash_lite_remaining ?? 0}/${copilotState.quota.gemini_flash_lite_rpd_limit ?? 500} (RPM ${copilotState.quota.gemini_flash_lite_rpm_remaining ?? 15}/${copilotState.quota.gemini_flash_lite_rpm_limit ?? 15})`
 									})
 								]
 							}),
@@ -28735,7 +29829,7 @@ function TrainSchedulerView({ isActiveTab, classes, notify, confirmAction, datas
 							copilotState.latest_decision && h("div", {
 								className: "text-[var(--text-muted)] truncate",
 								title: `${copilotState.latest_decision.action}: ${copilotState.latest_decision.reasoning}`,
-								children: `Latest Decision [${copilotState.latest_decision.action}]: ${copilotState.latest_decision.reasoning}`
+								children: `Latest Decision [${copilotState.latest_decision.action} · ${copilotState.latest_decision.model_used || "local-deterministic-policy"}]: ${copilotState.latest_decision.reasoning}`
 							})
 						]
 					})
@@ -28756,7 +29850,7 @@ function TrainSchedulerView({ isActiveTab, classes, notify, confirmAction, datas
 										h(Input, { value: datasetParent, onChange: (e) => setDatasetParent(e.target.value), placeholder: "D:\\Training Data\\Datasets", className: "font-mono text-xs" }),
 										h(Button, {
 											variant: "outline", size: "sm",
-											onClick: () => void browseServerPath("dir", "Select Dataset Parent Folder", datasetParent, "DatasetsFolder").then((p) => { if (p?.path) setDatasetParent(p.path); }),
+											onClick: () => void browseServerPath("dir", "Select Dataset Parent Folder", datasetParent, "DatasetsFolder").then((p) => { if (p) setDatasetParent(p); }).catch((e) => notify(e?.message, "warn")),
 											children: "Browse"
 										})
 									]
@@ -28770,7 +29864,7 @@ function TrainSchedulerView({ isActiveTab, classes, notify, confirmAction, datas
 										h(Input, { value: valDir, onChange: (e) => setValDir(e.target.value), placeholder: "Optional separate validation datasets folder", className: "font-mono text-xs" }),
 										h(Button, {
 											variant: "outline", size: "sm",
-											onClick: () => void browseServerPath("dir", "Select Validation Datasets Folder", valDir, "DatasetsFolder").then((p) => { if (p?.path) setValDir(p.path); }),
+											onClick: () => void browseServerPath("dir", "Select Validation Datasets Folder", valDir, "DatasetsFolder").then((p) => { if (p) setValDir(p); }).catch((e) => notify(e?.message, "warn")),
 											children: "Browse"
 										})
 									]
@@ -29042,7 +30136,7 @@ function TrainSchedulerView({ isActiveTab, classes, notify, confirmAction, datas
 	});
 }
 
-function ReviewedFeedbackView({ backendOnline, notify, confirmAction, onCountsChange, onSendToTrain }) {
+function ReviewedFeedbackView({ backendOnline, notify, confirmAction, onCountsChange, onSendToTrain, onTrainFeedbackOnly }) {
 	const h = import_jsx_runtime.jsx;
 	const jsxs = import_jsx_runtime.jsxs;
 	const [bucket, setBucket] = import_react.useState("");
@@ -29134,7 +30228,8 @@ function ReviewedFeedbackView({ backendOnline, notify, confirmAction, onCountsCh
 						className: "flex flex-wrap items-center gap-2",
 						children: [
 							jsxs(Button, { variant: "outline", size: "sm", onClick: () => void loadFeedback(bucket), disabled: loading, children: [h(RefreshCw, { className: "h-3.5 w-3.5" }), "Refresh"] }),
-							h(Button, { variant: "primary", size: "sm", onClick: onSendToTrain, children: "Send Harvested Feedback to Train →" })
+							h(Button, { variant: "outline", size: "sm", onClick: onSendToTrain, children: "Include in Full Train →" }),
+							h(Button, { variant: "primary", size: "sm", onClick: onTrainFeedbackOnly || onSendToTrain, children: "Train Feedback Only →" })
 						]
 					})
 				]
@@ -29434,6 +30529,7 @@ function TrainSetupView({ isActiveTab = true, classes, notify, confirmAction, da
 	const trSettings = useServerSettings();
 	const [valDatasetDir, setValDatasetDir] = usePersistedState("train.valDatasetDir", () => String(SERVER_SETTINGS_CACHE?.PATHS?.TestingDataFolder || ""));
 	const [includeMissed, setIncludeMissed] = usePersistedState("train.includeMissed", false);
+	const [feedbackOnly, setFeedbackOnly] = usePersistedState("train.feedbackOnly", false);
 	const [includeGrayscale, setIncludeGrayscale] = usePersistedState("train.includeGrayscale", false);
 	const [showSplit3, setShowSplit3] = import_react.useState(false);
 	const [split3Out, setSplit3Out] = usePersistedState("train.split3Out", () => String(SERVER_SETTINGS_CACHE?.PATHS?.ExportDatasetFolder || ""));
@@ -29451,8 +30547,8 @@ function TrainSetupView({ isActiveTab = true, classes, notify, confirmAction, da
 	const [tileProfile, setTileProfile] = usePersistedState("train.tileProfile", () => String(SERVER_SETTINGS_CACHE?.GENERAL?.TileProfile || "1024x1024"));
 	const [userTouchedTrainTile, setUserTouchedTrainTile] = import_react.useState(() => hasLocal("train.tileProfile"));
 	const [techFilter, setTechFilter] = usePersistedState("train.techFilter", "all");
-	const currentScanKey = JSON.stringify([datasetParent.trim(), splitStrategy === "testing_dataset" ? valDatasetDir.trim() : "", splitStrategy, String(valFraction), techFilter, Boolean(includeMissed), Boolean(includeGrayscale)]);
-	import_react.useEffect(() => { setScanData(null); scanMetaRef.current = { key: "", ts: 0 }; }, [datasetParent, valDatasetDir, splitStrategy, valFraction, techFilter, includeMissed, includeGrayscale]);
+	const currentScanKey = JSON.stringify([feedbackOnly ? "__feedback_only__" : datasetParent.trim(), splitStrategy === "testing_dataset" ? valDatasetDir.trim() : "", splitStrategy, String(valFraction), techFilter, Boolean(includeMissed || feedbackOnly), Boolean(feedbackOnly), Boolean(includeGrayscale)]);
+	import_react.useEffect(() => { setScanData(null); scanMetaRef.current = { key: "", ts: 0 }; }, [datasetParent, valDatasetDir, splitStrategy, valFraction, techFilter, includeMissed, feedbackOnly, includeGrayscale]);
 	import_react.useEffect(() => {
 		const td = String(trSettings?.PATHS?.TestingDataFolder || "").trim();
 		if (td) setValDatasetDir((prev) => prev.trim() ? prev : td);
@@ -29536,6 +30632,10 @@ function TrainSetupView({ isActiveTab = true, classes, notify, confirmAction, da
 	import_react.useEffect(() => {
 		if (forceIncludeFeedback) {
 			setIncludeMissed(true);
+			if (forceIncludeFeedback === "only") {
+				setFeedbackOnly(true);
+				if (splitStrategy === "testing_dataset" && !valDatasetDir.trim()) setSplitStrategy("image");
+			}
 			onConsumedForceFeedback?.();
 		}
 	}, [forceIncludeFeedback]);
@@ -29611,7 +30711,7 @@ function TrainSetupView({ isActiveTab = true, classes, notify, confirmAction, da
 			}
 		};
 		void pollTrainStatus();
-		const iv = setInterval(() => { void pollTrainStatus(); }, 2500);
+		const iv = setInterval(() => { if (isTabVisible()) void pollTrainStatus(); }, 2500);
 		return () => { cancelled = true; clearInterval(iv); };
 	}, [activeJobId, isActiveTab, confirmAction, notify]);
 
@@ -29623,14 +30723,14 @@ function TrainSetupView({ isActiveTab = true, classes, notify, confirmAction, da
 		return false;
 	}
 	async function handlePreflight() {
-		if (!replayIsValid() || !datasetParent.trim()) { if (!datasetParent.trim()) notify("Enter dataset parent folder first.", "warn"); return; }
+		if (!replayIsValid() || (!feedbackOnly && !datasetParent.trim())) { if (!feedbackOnly && !datasetParent.trim()) notify("Enter dataset parent folder first (or enable Train with ONLY Harvested Feedback).", "warn"); return; }
 		if (splitStrategy === "testing_dataset" && !valDatasetDir.trim()) { notify("Select your Testing Dataset validation folder below (or switch split strategy).", "warn"); return; }
 		const [w, hPx] = tileProfile.split("x").map(Number);
 		const ts0 = new Date().toTimeString().slice(0, 8);
 		setJobStatus("Preflight…");
 		setConsoleLog(`[${ts0}] [PREFLIGHT] Running Production Training Preflight & PyTorch Math Oracle…`);
 		try {
-			const res = await post("/api/v1/train/preflight", { data_yaml: scanData?.data_yaml || void 0, dataset_parent: scanData?.data_yaml ? void 0 : datasetParent.trim(), validation_fraction: Number(valFraction), split_strategy: splitStrategy, validation_dataset_dir: valDatasetDir.trim() || void 0, technology_filter: techFilter, include_reviewed_missed_issues: includeMissed, include_grayscale_mirrors: includeGrayscale, sequential_class_finetuning: sequential, se_attention: seAttention, nwd_loss: nwdLoss, hotspot_mining: hotspotMining,
+			const res = await post("/api/v1/train/preflight", { data_yaml: scanData?.data_yaml || void 0, dataset_parent: (scanData?.data_yaml || feedbackOnly) ? void 0 : datasetParent.trim(), validation_fraction: Number(valFraction), split_strategy: splitStrategy, validation_dataset_dir: valDatasetDir.trim() || void 0, technology_filter: techFilter, include_reviewed_missed_issues: Boolean(includeMissed || feedbackOnly), feedback_only_training: Boolean(feedbackOnly), include_grayscale_mirrors: includeGrayscale, sequential_class_finetuning: sequential, se_attention: seAttention, nwd_loss: nwdLoss, hotspot_mining: hotspotMining,
 				incomplete_label_ignore: ignoreMask, incomplete_label_warmup_epochs: (ignoreMask && ignoreWarmupEpochs.trim() !== "") ? Math.max(0, Number(ignoreWarmupEpochs)) : null, freeze_bn_stats: freezeBn, imgsz_w: w || 1024, imgsz_h: hPx || 1024 });
 			setJobStatus(`Preflight: ${res.overall_status}`);
 			setConsoleLog([`PREFLIGHT: ${res.overall_status} · Receipt: ${String(res.receipt_sha256 || "").slice(0, 16)}`, ...asArray(res?.gates).map((g) => `[${g.status}] ${g.gate}: ${toText(g.detail)}`)].join("\n"));
@@ -29646,8 +30746,8 @@ function TrainSetupView({ isActiveTab = true, classes, notify, confirmAction, da
 	async function handleScan(opts = {}) {
 		if (!replayIsValid()) return null;
 		if (splitStrategy === "testing_dataset" && !valDatasetDir.trim()) { notify("Select your Testing Dataset validation folder below before scanning.", "warn"); return null; }
-		if (!datasetParent.trim()) {
-			notify("Enter or browse a dataset parent folder first.", "warn");
+		if (!feedbackOnly && !datasetParent.trim()) {
+			notify("Enter or browse a dataset parent folder first (or enable Train with ONLY Harvested Feedback).", "warn");
 			return null;
 		}
 		const ts0 = new Date().toTimeString().slice(0, 8);
@@ -29657,7 +30757,7 @@ function TrainSetupView({ isActiveTab = true, classes, notify, confirmAction, da
 		setJobStatus("Scanning…");
 		setConsoleLog(
 			`[${ts0}] [SCAN] Starting Scan & Prepare…\n` +
-			`  Source: ${datasetParent.trim()}\n` +
+			`  Source: ${feedbackOnly ? "Harvested Feedback ONLY (1.0× TP + 2.0× Missed + 2.0× Hard Neg)" : datasetParent.trim()}\n` +
 			`  Split: ${splitStrategy}${splitStrategy === "testing_dataset" && valDatasetDir.trim() ? ` (Val: ${valDatasetDir.trim()})` : ` (${Math.round(Number(valFraction) * 100)}% val)`} · Tech: ${techFilter} · Grayscale mirrors: ${includeGrayscale ? "ON" : "OFF"}`
 		);
 		let pollStopped = false;
@@ -29683,10 +30783,10 @@ function TrainSetupView({ isActiveTab = true, classes, notify, confirmAction, da
 				pollBusy = false;
 			}
 		};
-		const pollTimer = window.setInterval(() => { void pollScanProgress(); }, 500);
+		const pollTimer = window.setInterval(() => { if (isTabVisible()) void pollScanProgress(); }, 500);
 		try {
 			const res = await post("/api/v1/train/prepare", {
-				parent_dir: datasetParent.trim(),
+				parent_dir: feedbackOnly ? void 0 : datasetParent.trim(),
 				validation_fraction: Number(valFraction),
 				seed: 42,
 				split_strategy: splitStrategy,
@@ -29694,7 +30794,8 @@ function TrainSetupView({ isActiveTab = true, classes, notify, confirmAction, da
 				validation_dataset_dir: valDatasetDir.trim() || void 0,
 				focus_classes: sequential && focusClassIds.length ? [...focusClassIds].sort((a, b) => a - b) : void 0,
 				focus_replay_fraction: Math.max(0, Math.min(0.5, Number(focusReplayPct.trim() === "" ? "15" : focusReplayPct.trim()) / 100)),
-				include_reviewed_missed_issues: includeMissed,
+				include_reviewed_missed_issues: Boolean(includeMissed || feedbackOnly),
+				feedback_only_training: Boolean(feedbackOnly),
 				include_grayscale_mirrors: includeGrayscale
 			});
 			pollStopped = true;
@@ -29800,8 +30901,8 @@ function TrainSetupView({ isActiveTab = true, classes, notify, confirmAction, da
 		if (startingTrain || scanning) return;
 		if (!replayIsValid()) return;
 		if (splitStrategy === "testing_dataset" && !valDatasetDir.trim()) { notify("Select your Testing Dataset validation folder below before starting training.", "warn"); return; }
-		if (!datasetParent.trim()) {
-			notify("Specify a dataset parent folder before starting training.", "warn");
+		if (!feedbackOnly && !datasetParent.trim()) {
+			notify("Specify a dataset parent folder before starting training (or enable Train with ONLY Harvested Feedback).", "warn");
 			return;
 		}
 		if (sequential && (!Array.isArray(focusClassIds) || focusClassIds.length === 0)) {
@@ -29881,12 +30982,13 @@ function TrainSetupView({ isActiveTab = true, classes, notify, confirmAction, da
 			const pfRes = await post("/api/v1/train/preflight", {
 				data_yaml: activeScan.data_yaml || void 0,
 				prepared_dataset_dir: activeScan.dataset_dir || void 0,
-				dataset_parent: activeScan.data_yaml ? void 0 : datasetParent.trim(),
+				dataset_parent: (activeScan.data_yaml || feedbackOnly) ? void 0 : datasetParent.trim(),
 				validation_fraction: Number(valFraction),
 				split_strategy: splitStrategy,
 				validation_dataset_dir: valDatasetDir.trim() || void 0,
 				technology_filter: techFilter,
-				include_reviewed_missed_issues: includeMissed,
+				include_reviewed_missed_issues: Boolean(includeMissed || feedbackOnly),
+				feedback_only_training: Boolean(feedbackOnly),
 				include_grayscale_mirrors: includeGrayscale,
 				sequential_class_finetuning: sequential,
 				se_attention: seAttention,
@@ -29917,13 +31019,14 @@ function TrainSetupView({ isActiveTab = true, classes, notify, confirmAction, da
 			setJobStatus("Starting…");
 			setConsoleLog((prev) => `${prev ? prev + "\n" : ""}[${ts0}] [STARTING] Preflight passed with 0 blockers — launching training worker (${tileProfile}, split=${splitStrategy}, tech=${techFilter})…`);
 			const res = await post("/api/v1/train", {
-				dataset_parent: datasetParent.trim(),
+				dataset_parent: feedbackOnly ? void 0 : datasetParent.trim(),
 				prepared_dataset_dir: activeScan?.dataset_dir || void 0,
 				validation_dataset_dir: valDatasetDir.trim() || void 0,
 				validation_fraction: Number(valFraction),
 				split_seed: 42,
 				split_strategy: splitStrategy,
-				include_reviewed_missed_issues: includeMissed,
+				include_reviewed_missed_issues: Boolean(includeMissed || feedbackOnly),
+				feedback_only_training: Boolean(feedbackOnly),
 				include_grayscale_mirrors: includeGrayscale,
 				technology_filter: techFilter,
 				sequential_class_finetuning: sequential,
@@ -30127,8 +31230,20 @@ function TrainSetupView({ isActiveTab = true, classes, notify, confirmAction, da
 										}),
 										h(SwitchRow, {
 											label: "Include Harvested Feedback (1.0× Confirmed TP + 2.0× Missed Issues + 2.0× Hard Negatives)",
-											checked: includeMissed,
-											onChange: setIncludeMissed
+											checked: Boolean(includeMissed || feedbackOnly),
+											onChange: (v) => { setIncludeMissed(v); if (!v) setFeedbackOnly(false); }
+										}),
+										h(SwitchRow, {
+											label: "Train with ONLY Harvested Feedback (no dataset parent folder required)",
+											hint: "Fine-tune directly on harvested 1.0× Confirmed TP, 2.0× Missed Issues, and registered Hard Negatives without scanning a full dataset folder.",
+											checked: feedbackOnly,
+											onChange: (v) => {
+												setFeedbackOnly(v);
+												if (v) {
+													setIncludeMissed(true);
+													if (splitStrategy === "testing_dataset" && !valDatasetDir.trim()) setSplitStrategy("image");
+												}
+											}
 										}),
 										h(SwitchRow, {
 											label: "Include Grayscale Mirrors (gray scale/) in training data",
@@ -31241,8 +32356,20 @@ function MetricsView({ isActiveTab = true, mode, onSwitchMode, onLiveModeChange,
 			}
 		};
 		void pollLive();
-		const iv = setInterval(() => { void pollLive(); }, 3000);
-		return () => { cancelled = true; clearInterval(iv); };
+		let prevTrainSig = "";
+		let sseHasActiveTraining = false;
+		const unsubSse = subscribeUnifiedEvents((snap) => {
+			const tSig = `${snap?.active_training_sig || ""}|${snap?.recent_terminal_sig || ""}|${snap?.scheduler?.current_job_id || ""}`;
+			sseHasActiveTraining = Boolean(snap?.active_training_sig) || String(snap?.scheduler?.status || "").toLowerCase() === "running";
+			if (tSig !== prevTrainSig) {
+				prevTrainSig = tSig;
+				if (isTabVisible()) void pollLive();
+			}
+		});
+		const iv = setInterval(() => {
+			if (isTabVisible() && (!isUnifiedEventsConnected() || sseHasActiveTraining)) void pollLive();
+		}, 3000);
+		return () => { cancelled = true; unsubSse(); clearInterval(iv); };
 	}, [backendOnline, followLive, isActiveTab, selectedRunName, mode, isSeq, runs.length]);
 
 	import_react.useEffect(() => {
@@ -32598,6 +33725,7 @@ function ExportOnnxView({ notify }) {
 	}, [onnxSettings?.PATHS?.WeightsFolder]);
 	const [opset, setOpset] = usePersistedState("onnx.opset", "18");
 	const [dynamic, setDynamic] = usePersistedState("onnx.dynamic", true);
+	const [qgisDeepness, setQgisDeepness] = usePersistedState("onnx.qgisDeepness", false);
 	const [busy, setBusy] = import_react.useState(false);
 	const [output, setOutput] = import_react.useState(null);
 	async function handleExport() {
@@ -32612,7 +33740,8 @@ function ExportOnnxView({ notify }) {
 				weights_path: weightsPath.trim(),
 				output_dir: outputDir.trim(),
 				opset: Number(opset),
-				dynamic
+				dynamic: qgisDeepness ? false : dynamic,
+				qgis_deepness: Boolean(qgisDeepness)
 			});
 			setOutput(JSON.stringify(res, null, 2));
 			notify("ONNX export complete.", "ok");
@@ -32687,10 +33816,15 @@ function ExportOnnxView({ notify }) {
 								className: "pb-2",
 								children: /* @__PURE__ */ import_jsx_runtime.jsx(SwitchRow, {
 									label: "Dynamic batch / shapes",
-									checked: dynamic,
+									checked: qgisDeepness ? false : dynamic,
 									onChange: setDynamic
 								})
 							})]
+						}),
+						/* @__PURE__ */ import_jsx_runtime.jsx(SwitchRow, {
+							label: "QGIS Deepness Static ONNX (embeds YOLO_Ultralytics_obb metadata)",
+							checked: qgisDeepness,
+							onChange: setQgisDeepness
 						}),
 						/* @__PURE__ */ import_jsx_runtime.jsx("div", {
 							className: "pt-2",
@@ -32760,7 +33894,7 @@ function TestRunnerWindow({ open, onClose, standalone = false, backendOnline, no
 	import_react.useEffect(() => {
 		if (!visible || !backendOnline) return;
 		void pollStatus(true);
-		const iv = setInterval(() => void pollStatus(true), isRunning ? 1500 : 5000);
+		const iv = setInterval(() => { if (isTabVisible()) void pollStatus(true); }, isRunning ? 1500 : 5000);
 		return () => clearInterval(iv);
 	}, [visible, backendOnline, isRunning]);
 
@@ -32884,7 +34018,7 @@ function TestRunnerWindow({ open, onClose, standalone = false, backendOnline, no
 							!standalone && h(Button, {
 								variant: "outline",
 								size: "xs",
-								onClick: () => window.open(`${window.location.pathname}?window=test_runner`, "heliorise_test_runner", "width=1240,height=860"),
+								onClick: () => window.open(`${window.location.pathname}?window=test_runner`, "heliorise_test_runner", "width=1240,height=860,noopener,noreferrer"),
 								title: "Open Test Runner in its own separate browser window",
 								children: "Pop Out Window ↗"
 							}),
@@ -33265,6 +34399,22 @@ function App() {
 	const [pendingReviewClassFilter, setPendingReviewClassFilter] = import_react.useState(null);
 	const [sidebarOpen, setSidebarOpen] = usePersistedState("ui.sidebarOpen", false);
 	const [testRunnerOpen, setTestRunnerOpen] = import_react.useState(false);
+	const [enabledModules, setEnabledModules] = import_react.useState(() => window.__HELIORISE_ENABLED_MODULES__ || {});
+	import_react.useEffect(() => {
+		if (!backendOnline) return;
+		let alive = true;
+		api("/api/v1/modules").then((res) => {
+			if (!alive || !Array.isArray(res?.modules)) return;
+			const map = Object.fromEntries(res.modules.map((m) => [m.module_id, Boolean(m.enabled)]));
+			window.__HELIORISE_ENABLED_MODULES__ = map;
+			setEnabledModules(map);
+		}).catch(() => {});
+		const onUpd = (ev) => {
+			if (ev?.detail && typeof ev.detail === "object") setEnabledModules(ev.detail);
+		};
+		window.addEventListener("heliorise:modules-updated", onUpd);
+		return () => { alive = false; window.removeEventListener("heliorise:modules-updated", onUpd); };
+	}, [backendOnline]);
 	const isStandaloneTestRunner = typeof window !== "undefined" && new URLSearchParams(window.location.search).get("window") === "test_runner";
 	const [srcModalOpen, setSrcModalOpen] = import_react.useState(false);
 	const [shortcutsOpen, setShortcutsOpen] = import_react.useState(false);
@@ -33517,9 +34667,20 @@ function App() {
 			}
 		};
 		void pollRunAlerts();
-		const id = window.setInterval(() => void pollRunAlerts(), 5000);
+		let prevAlertsSig = "";
+		const unsubSse = subscribeUnifiedEvents((snap) => {
+			const sig = `${snap?.active_count ?? 0}|${snap?.recent_terminal_sig || ""}|${(Array.isArray(snap?.active_jobs) ? snap.active_jobs.map((j) => `${j.id}:${j.status}`).join(",") : "")}`;
+			if (sig !== prevAlertsSig) {
+				prevAlertsSig = sig;
+				if (isTabVisible()) void pollRunAlerts();
+			}
+		});
+		const id = window.setInterval(() => {
+			if (isTabVisible() && !isUnifiedEventsConnected()) void pollRunAlerts();
+		}, 5000);
 		return () => {
 			alive = false;
+			unsubSse();
 			window.clearInterval(id);
 		};
 	}, [backendOnline, runAlertsEnabled, notify, playRunStopChime]);
@@ -37702,7 +38863,7 @@ import_client.createRoot(document.getElementById("root")).render(
 }
 
 
-/* v2.9.68.10 — Missing utility classes & guaranteed scrollable log/JSON windows */
+/* v2.9.68.11 — Missing utility classes & guaranteed scrollable log/JSON windows */
 .h-\[180px\] { height: 180px; }
 .h-\[460px\] { height: 460px; }
 .max-h-32 { max-height: 8rem; }
@@ -37738,7 +38899,7 @@ pre::-webkit-scrollbar-thumb:hover {
   background: rgba(34, 211, 238, 0.7);
 }
 
-/* v2.9.68.10 metrics chart & table styles */
+/* v2.9.68.11 metrics chart & table styles */
 .h-\[250px\] { height: 250px; }
 .min-w-\[260px\] { min-width: 260px; }
 .cursor-crosshair { cursor: crosshair; }
@@ -37748,13 +38909,13 @@ pre::-webkit-scrollbar-thumb:hover {
 .border-cyan-500\/25 { border-color: rgba(6, 182, 212, 0.25); }
 .bg-cyan-500\/5 { background-color: rgba(6, 182, 212, 0.05); }
 
-/* v2.9.68.10 — Complete layout utility coverage */
+/* v2.9.68.11 — Complete layout utility coverage */
 .max-w-\[70\%\] { max-width: 70%; }
 .min-w-\[200px\] { min-width: 200px; }
 .min-w-\[240px\] { min-width: 240px; }
 .min-w-\[3\.5rem\] { min-width: 3.5rem; }
 
-/* v2.9.68.10 — Missing MetricsView colors, progress-bar tracks & full-width crisp chart styling */
+/* v2.9.68.11 — Missing MetricsView colors, progress-bar tracks & full-width crisp chart styling */
 .bg-emerald-400 { background-color: #34d399; }
 .bg-slate-800 { background-color: #1e293b; }
 .bg-slate-900\/80 { background-color: rgba(15, 23, 42, 0.8); }
@@ -37768,7 +38929,7 @@ pre::-webkit-scrollbar-thumb:hover {
 .gap-x-4 { column-gap: 1rem; }
 .gap-y-1\.5 { row-gap: 0.375rem; }
 
-/* v2.9.68.10 complete utility coverage (zero missing JSX classes across entire bundle) */
+/* v2.9.68.11 complete utility coverage (zero missing JSX classes across entire bundle) */
 .break-words { overflow-wrap: break-word; word-break: break-word; }
 .bg-cyan-500\/10 { background-color: rgba(6, 182, 212, 0.10); }
 .border-cyan-500\/30 { border-color: rgba(6, 182, 212, 0.30); }
@@ -37797,8 +38958,7 @@ pre::-webkit-scrollbar-thumb:hover {
   .overscroll-none { overscroll-behavior: none; }
 
   /* HR-81-ZERO-MISSING-CSS: Complete utility rules for Classwise UI, Modals, Review, & Settings Storage */
-  .w-64 { width: 16rem; }
-  .max-w-xs { max-width: 20rem; }
+    .max-w-xs { max-width: 20rem; }
   .h-\[82vh\] { height: 82vh; }
   .max-h-\[28rem\] { max-height: 28rem; }
   .mb-1\.5 { margin-bottom: 0.375rem; }
@@ -37820,8 +38980,7 @@ pre::-webkit-scrollbar-thumb:hover {
   .bg-rose-500 { background-color: #f43f5e; }
   .bg-rose-500\/80 { background-color: rgba(244, 63, 94, 0.80); }
   .bg-slate-800\/80 { background-color: rgba(30, 41, 59, 0.80); }
-  .bg-\[var\(--surface-subtle\)\]\/50 { background-color: rgba(30, 41, 59, 0.35); }
-  .border-\[var\(--accent\)\]\/40 { border-color: rgba(14, 165, 233, 0.40); }
+    .border-\[var\(--accent\)\]\/40 { border-color: rgba(14, 165, 233, 0.40); }
   .border-\[var\(--border-default\)\] { border-color: var(--border-default, var(--border-strong, #334155)); }
   .border-amber-400 { border-color: #fbbf24; }
   .border-cyan-500\/45 { border-color: rgba(6, 182, 212, 0.45); }
@@ -37831,6 +38990,10 @@ pre::-webkit-scrollbar-thumb:hover {
   .hover\:bg-\[var\(--surface-primary\)\]\/60:hover { background-color: rgba(15, 23, 42, 0.60); }
   .hover\:border-amber-400\/50:hover { border-color: rgba(251, 191, 36, 0.50); }
   .hover\:border-cyan-400\/50:hover { border-color: rgba(34, 211, 238, 0.50); }
+  .hover\:border-cyan-500\/50:hover { border-color: rgba(6, 182, 212, 0.50); }
+  .hover\:text-cyan-300:hover { color: #67e8f9; }
+  .accent-\[var\(--accent\)\] { accent-color: var(--accent, #22d3ee); }
+  .max-w-\[92\%\] { max-width: 92%; }
   .ring-1 { box-shadow: 0 0 0 1px var(--tw-ring-color, rgba(148, 163, 184, 0.35)); }
   .ring-\[var\(--border-strong\)\] { --tw-ring-color: var(--border-strong, #334155); }
   @media (min-width: 768px) {

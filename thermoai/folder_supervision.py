@@ -7,172 +7,34 @@ import logging
 import copy
 import os
 import random
-import threading
 import weakref
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-_TRAIN_MODEL_OPTIONS_LOCAL = threading.local()
+from .training_math import (
+    PerBatchOneCycleController as PerBatchOneCycleController,
+    _TRAIN_MODEL_OPTIONS_LOCAL as _TRAIN_MODEL_OPTIONS_LOCAL,
+    _UltralyticsEpochNoOpScheduler as _UltralyticsEpochNoOpScheduler,
+    _align_nwd_stride_tensor as _align_nwd_stride_tensor,
+    _extract_manifest_positive_classes as _extract_manifest_positive_classes,
+    _is_negative_only_group_id as _is_negative_only_group_id,
+    _resolve_model_training_options as _resolve_model_training_options,
+    _resolve_untrained_class_head_rows as _resolve_untrained_class_head_rows,
+    active_training_model_options as active_training_model_options,
+    compute_obb_nwd_similarity_numpy as compute_obb_nwd_similarity_numpy,
+    compute_obb_probiou_numpy as compute_obb_probiou_numpy,
+    folder_supervision_manifest_path as folder_supervision_manifest_path,
+)
 
 
-@contextmanager
-def active_training_model_options(
-    *,
-    se_attention: bool = False,
-    nwd_loss: bool = False,
-    hotspot_mining: bool = False,
-    incomplete_label_ignore: bool = False,
-    incomplete_label_warmup_epochs: int | None = None,
-    freeze_bn_stats: bool = False,
-    one_cycle_lr: bool = False,
-    one_cycle_pct_start: float = 0.25,
-):
-    """Bind optional training-time model flags for FolderMaskOBBTrainer.get_model() (thread + DDP env safe)."""
-    import json as _json
-    prev = getattr(_TRAIN_MODEL_OPTIONS_LOCAL, "options", None)
-    prev_env = os.environ.get("SOLARPV_ACTIVE_TRAIN_OPTIONS_JSON")
-    pct_clean = max(0.05, min(0.50, float(one_cycle_pct_start if one_cycle_pct_start is not None else 0.25)))
-    bound = {
-        "se_attention": bool(se_attention),
-        "nwd_loss": bool(nwd_loss),
-        "hotspot_mining": bool(hotspot_mining),
-        "incomplete_label_ignore": bool(incomplete_label_ignore),
-        "incomplete_label_warmup_epochs": (None if incomplete_label_warmup_epochs is None else max(0, int(incomplete_label_warmup_epochs))),
-        "freeze_bn_stats": bool(freeze_bn_stats),
-        "one_cycle_lr": bool(one_cycle_lr),
-        "one_cycle_pct_start": pct_clean,
-    }
-    _TRAIN_MODEL_OPTIONS_LOCAL.options = bound
-    os.environ["SOLARPV_ACTIVE_TRAIN_OPTIONS_JSON"] = _json.dumps(bound)
-    try:
-        yield
-    finally:
-        _TRAIN_MODEL_OPTIONS_LOCAL.options = prev
-        if prev_env is None:
-            os.environ.pop("SOLARPV_ACTIVE_TRAIN_OPTIONS_JSON", None)
-        else:
-            os.environ["SOLARPV_ACTIVE_TRAIN_OPTIONS_JSON"] = prev_env
-
-def folder_supervision_manifest_path(data_yaml: str | Path) -> Path | None:
-    """Resolve a manifest path relative to the dataset YAML, never the process CWD."""
-    yaml_path = Path(data_yaml).expanduser().resolve()
-    raw_text = yaml_path.read_text(encoding="utf-8-sig")
-    raw: Any = None
-    try:
-        import yaml
-        config = yaml.safe_load(raw_text) or {}
-        if isinstance(config, dict):
-            raw = config.get("supervision_manifest")
-    except ImportError:
-        for line in raw_text.splitlines():
-            s = line.strip()
-            if s.startswith("supervision_manifest:"):
-                val = s.split(":", 1)[1].strip()
-                if len(val) >= 2 and val[0] == val[-1] and val[0] in {"'", '"'}:
-                    val = val[1:-1]
-                raw = val or None
-                break
-    if not raw:
-        return None
-    manifest_path = Path(str(raw)).expanduser()
-    if not manifest_path.is_absolute():
-        manifest_path = yaml_path.parent / manifest_path
-    return manifest_path.resolve()
-
+import numpy as np
+from .config import canonical_class_entries
+from .filesystem import canonical_image_key, normalized_path_key as _path_key
+from .training_performance import available_host_memory_bytes, configure_dataloader_prefetch
 
 _DORMANT_CLASS_BIAS = -12.0
 _WAKEUP_PRIOR_BIAS = -4.59511985013459  # log(0.01 / 0.99) -> 1.0% initial foreground prior
-
-
-def _is_negative_only_group_id(gid: Any) -> bool:
-    """Return True for pure-negative supervision groups that never supply positive class labels."""
-    text = str(gid or "")
-    return text in {"all_classes_negative", "hard_negative_2x"} or text.startswith("class_only_neg_2x_")
-
-
-def _extract_manifest_positive_classes(manifest_doc: dict[str, Any] | None, nc_total: int) -> set[int]:
-    """Return positive class indices present in referenced non-negative supervision groups."""
-    dataset_positive: set[int] = set()
-    if not isinstance(manifest_doc, dict) or nc_total <= 0:
-        return dataset_positive
-    cls_names = manifest_doc.get("classes")
-    name_to_idx: dict[str, int] = {}
-    if isinstance(cls_names, list):
-        for idx, cname in enumerate(cls_names):
-            if isinstance(cname, str) and cname.strip() and 0 <= idx < nc_total:
-                name_to_idx[cname.strip()] = idx
-
-    img_groups = manifest_doc.get("image_groups")
-    referenced_gids: set[str] | None = None
-    if isinstance(img_groups, dict) and img_groups:
-        referenced_gids = {str(g) for g in img_groups.values() if isinstance(g, str) and g.strip()}
-
-    g_masks = manifest_doc.get("group_masks")
-    g_abs = manifest_doc.get("group_absent_masks")
-    if isinstance(g_masks, dict):
-        for gid, m_list in g_masks.items():
-            gid_str = str(gid)
-            if not isinstance(m_list, list) or _is_negative_only_group_id(gid_str):
-                continue
-            if referenced_gids is not None and gid_str not in referenced_gids:
-                continue
-            g_set = {
-                int(c) for c in m_list
-                if not isinstance(c, bool) and isinstance(c, (int, float)) and 0 <= int(c) < nc_total
-            }
-            abs_list = g_abs.get(gid) if isinstance(g_abs, dict) else None
-            abs_set = {
-                int(c) for c in (abs_list or [])
-                if not isinstance(c, bool) and isinstance(c, (int, float)) and 0 <= int(c) < nc_total
-            }
-            dataset_positive.update(g_set - abs_set)
-
-    for sf in (manifest_doc.get("source_folders") or []):
-        if isinstance(sf, dict):
-            for k_cp in ("classes_present_indices", "classes_present"):
-                raw_vals = sf.get(k_cp)
-                if isinstance(raw_vals, list):
-                    for val in raw_vals:
-                        if not isinstance(val, bool) and isinstance(val, (int, float)) and 0 <= int(val) < nc_total:
-                            dataset_positive.add(int(val))
-                        elif isinstance(val, str) and val.strip() in name_to_idx:
-                            dataset_positive.add(name_to_idx[val.strip()])
-    return dataset_positive
-
-
-def _resolve_untrained_class_head_rows(
-    manifest_doc: dict[str, Any] | None,
-    nc_total: int,
-    *,
-    is_same_taxonomy_finetune: bool = False,
-    base_trained: set[int] | None = None,
-) -> tuple[list[int], list[int]]:
-    """Compute (unsupervised_rows_to_zero_init, trained_union) from a supervision manifest.
-
-    HR-97-UNTRAINED-CLASS-ZERO-INIT & cp0064 audit fixes:
-    - Pure negative groups (`all_classes_negative`, `hard_negative_2x`, `class_only_neg_2x_*`),
-      unreferenced orphan groups, and confirmed-absent masks (`group_absent_masks`) never protect
-      untrained rows from zero-init (`w=0, b=-12.0`).
-    - Legacy/untagged same-taxonomy fine-tunes lacking `base_trained` metadata return `([], [])`
-      so neither existing learned weights are wiped NOR `heliorise_trained_classes` is narrowed
-      (which would silently suppress previously learned classes under `filter_untrained_classes=True`).
-    """
-    if nc_total <= 0:
-        return [], []
-    base_set = {
-        int(c) for c in (base_trained or ())
-        if not isinstance(c, bool) and isinstance(c, (int, float)) and 0 <= int(c) < nc_total
-    }
-    if is_same_taxonomy_finetune and not base_set:
-        return [], []
-    dataset_positive = _extract_manifest_positive_classes(manifest_doc, nc_total)
-    trained_union = sorted(base_set | dataset_positive)
-    if not trained_union:
-        return [], []
-    protected_active = set(trained_union)
-    unsupervised_rows = [c for c in range(nc_total) if c not in protected_active]
-    return unsupervised_rows, trained_union
 
 
 def _find_class_projection_convs_torch(model: Any) -> list[Any]:
@@ -327,82 +189,7 @@ def _apply_class_head_zero_init_and_wakeup(
     }
 
 
-def _resolve_model_training_options(model: Any = None) -> dict[str, Any]:
-    """Merge durable YAML-persisted model options with DDP env and thread-local options (BUG-07)."""
-    import json as _json
-    merged: dict[str, Any] = {}
-    yaml_dict = getattr(model, "yaml", None) if model is not None else None
-    if isinstance(yaml_dict, dict) and isinstance(yaml_dict.get("heliorise_train_options"), dict):
-        merged.update(yaml_dict["heliorise_train_options"])
-    raw_env = os.environ.get("SOLARPV_ACTIVE_TRAIN_OPTIONS_JSON", "").strip()
-    if raw_env:
-        try:
-            env_opts = _json.loads(raw_env)
-            if isinstance(env_opts, dict):
-                merged.update(env_opts)
-        except ValueError:
-            logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 76")
-    tl_opts = getattr(_TRAIN_MODEL_OPTIONS_LOCAL, "options", None)
-    if isinstance(tl_opts, dict):
-        merged.update(tl_opts)
-    return merged
 
-
-def compute_obb_nwd_similarity_numpy(
-    pred_xywha: np.ndarray,
-    target_xywha: np.ndarray,
-    *,
-    nwd_constant: float = 12.8,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Reference float64/float32 Bures-Wasserstein 2D Gaussian OBB W2^2 and NWD in [0, 1].
-
-    For Sigma = R(theta) diag(w^2 / 4, h^2 / 4) R(theta)^T:
-    det(Sigma) = (w^2 / 4) * (h^2 / 4) = w^2 * h^2 / 16 -> sqrt(det(Sigma_p) * det(Sigma_t)) = |w_p*h_p*w_t*h_t| / 16 (0.0625).
-    """
-    p = np.asarray(pred_xywha, dtype=np.float64)
-    t = np.asarray(target_xywha, dtype=np.float64)
-    p_cos, p_sin = np.cos(p[..., 4]), np.sin(p[..., 4])
-    t_cos, t_sin = np.cos(t[..., 4]), np.sin(t[..., 4])
-    pw2 = 0.25 * np.square(p[..., 2])
-    ph2 = 0.25 * np.square(p[..., 3])
-    tw2 = 0.25 * np.square(t[..., 2])
-    th2 = 0.25 * np.square(t[..., 3])
-    ap = pw2 * np.square(p_cos) + ph2 * np.square(p_sin)
-    bp = pw2 * np.square(p_sin) + ph2 * np.square(p_cos)
-    cp = (pw2 - ph2) * p_sin * p_cos
-    at = tw2 * np.square(t_cos) + th2 * np.square(t_sin)
-    bt = tw2 * np.square(t_sin) + th2 * np.square(t_cos)
-    ct = (tw2 - th2) * t_sin * t_cos
-    tr_prod = ap * at + bp * bt + 2.0 * cp * ct
-    sqrt_det_prod = 0.0625 * (np.abs(p[..., 2]) * np.abs(p[..., 3]) * np.abs(t[..., 2]) * np.abs(t[..., 3]))
-    tr_sqrt = np.sqrt(np.maximum(tr_prod + 2.0 * sqrt_det_prod, 0.0))
-    cov_w2_sq = np.maximum(ap + bp + at + bt - 2.0 * tr_sqrt, 0.0)
-    w2_sq = np.square(p[..., 0] - t[..., 0]) + np.square(p[..., 1] - t[..., 1]) + cov_w2_sq
-    nwd = np.exp(-np.sqrt(np.maximum(w2_sq, 0.0)) / max(1.0, float(nwd_constant)))
-    return w2_sq, nwd
-
-
-def _align_nwd_stride_tensor(stride: Any, fg_mask: Any) -> Any:
-    """Safely align 1D/2D/3D stride tensor to (B, A, 1) before indexing with fg_mask (B, A) (BUG-06)."""
-    bsz, anchors = int(fg_mask.shape[0]), int(fg_mask.shape[1])
-    if stride.ndim == 1:
-        return stride.view(1, anchors, 1).expand(bsz, anchors, 1)
-    if stride.ndim == 2:
-        if tuple(stride.shape) == (bsz, anchors):
-            return stride.unsqueeze(-1)
-        if tuple(stride.shape) == (anchors, 1):
-            return stride.unsqueeze(0).expand(bsz, anchors, 1)
-        if int(stride.shape[0]) == 1 and int(stride.shape[1]) == anchors:
-            return stride.unsqueeze(-1).expand(bsz, anchors, 1)
-        return stride.view(1, anchors, 1).expand(bsz, anchors, 1)
-    return stride.expand(bsz, anchors, 1)
-
-
-from .config import canonical_class_entries
-from .filesystem import normalized_path_key as _path_key
-from .training_performance import available_host_memory_bytes, configure_dataloader_prefetch
-
-import numpy as np
 _HAS_TORCH_ULTRALYTICS = True
 try:
     import torch
@@ -450,7 +237,6 @@ except ImportError:  # pragma: no cover - allows lightweight callers without tor
     RANK = -1
 
 
-
 def enforce_stage_focus_class_mask(
     known_classes: torch.Tensor,
     *,
@@ -494,6 +280,8 @@ def compute_masked_cls_bce(
     absent_classes: torch.Tensor | None = None,
     negative_weights: torch.Tensor | None = None,
     incomplete_label_ignore: bool = False,
+    incomplete_ignore_thresh: float = 0.35,
+    cls_pos_weight: float = 1.0,
 ) -> torch.Tensor:
     """Compute pre-BCE masked classification loss enforcing strict stage-focus class isolation."""
     enforced_known = enforce_stage_focus_class_mask(
@@ -518,13 +306,21 @@ def compute_masked_cls_bce(
                 strict_neg = absent_classes[:, None, :].to(device=prediction.device, dtype=torch.bool)
             else:
                 strict_neg = torch.zeros((enforced_known.shape[0], 1, enforced_known.shape[1]), device=prediction.device, dtype=torch.bool)
-            ignore_unmarked = anchor_unassigned & (t_known <= 0.0) & (prob >= 0.65) & has_pos & (~strict_neg)
+            ign_thr_val = max(0.20, min(0.90, float(incomplete_ignore_thresh if incomplete_ignore_thresh is not None else 0.35)))
+            ignore_unmarked = anchor_unassigned & (t_known <= 0.0) & (prob >= ign_thr_val) & has_pos & (~strict_neg)
         active_bool = active_bool & (~ignore_unmarked)
     weight_scale: torch.Tensor | None = None
-    if isinstance(negative_weights, torch.Tensor) and negative_weights.ndim == 1 and negative_weights.shape[0] == prediction.shape[0]:
-        w_t = negative_weights[:, None, None].to(device=prediction.device, dtype=prediction.dtype).clamp(0.0, 4.0)
+    pos_w_val = max(0.5, min(4.0, float(cls_pos_weight if cls_pos_weight is not None else 1.0)))
+    has_neg_t = isinstance(negative_weights, torch.Tensor) and negative_weights.ndim == 1 and negative_weights.shape[0] == prediction.shape[0]
+    if has_neg_t or abs(pos_w_val - 1.0) > 1e-6:
         t_active_ref = torch.where(active_bool, target_aligned, zeros)
-        weight_scale = torch.where(t_active_ref <= 0.0, w_t, torch.ones_like(prediction))
+        neg_scale = (
+            negative_weights[:, None, None].to(device=prediction.device, dtype=prediction.dtype).clamp(0.0, 4.0)
+            if has_neg_t
+            else torch.ones_like(prediction)
+        )
+        pos_scale = torch.full_like(prediction, pos_w_val) if abs(pos_w_val - 1.0) > 1e-6 else torch.ones_like(prediction)
+        weight_scale = torch.where(t_active_ref > 0.0, pos_scale, neg_scale)
         active_bool = active_bool & (weight_scale > 0.0)
     safe_pred = torch.where(active_bool, prediction, zeros)
     safe_target = torch.where(active_bool, target_aligned, zeros)
@@ -577,21 +373,48 @@ class _MaskAwareBCE:
                         strict_neg = absent[:, None, :].to(device=prediction.device, dtype=torch.bool)
                     else:
                         strict_neg = torch.zeros((known.shape[0], 1, known.shape[1]), device=prediction.device, dtype=torch.bool)
+                    ign_thr = max(
+                        0.20,
+                        min(
+                            0.90,
+                            float(
+                                getattr(live_model, "_incomplete_ignore_thresh", None)
+                                or getattr(self.criterion, "_incomplete_ignore_thresh", 0.35)
+                                or 0.35
+                            ),
+                        ),
+                    )
                     ignore_unmarked = (
-                        anchor_unassigned & (t_known <= 0.0) & (prob >= 0.65) & has_pos & (~strict_neg)
+                        anchor_unassigned & (t_known <= 0.0) & (prob >= ign_thr) & has_pos & (~strict_neg)
                     )
                 active_bool = active_bool & (~ignore_unmarked)
         weight_scale: torch.Tensor | None = None
+        model_ref_pw = getattr(self.criterion, "_model_ref", None)
+        live_model_pw = model_ref_pw() if callable(model_ref_pw) else None
+        raw_cls_pw = (
+            getattr(live_model_pw, "_cls_pos_weight", None)
+            if live_model_pw is not None
+            else None
+        )
+        if raw_cls_pw is None:
+            raw_cls_pw = getattr(self.criterion, "_cls_pos_weight", 1.0)
+        cls_pw = max(0.5, min(4.0, float(raw_cls_pw if raw_cls_pw is not None else 1.0)))
         neg_w = getattr(self.criterion, "_active_negative_weights", None)
-        if (
+        has_nonunit_neg = (
             getattr(self.criterion, "_has_nonunit_negative_weights", False)
             and isinstance(neg_w, torch.Tensor)
             and neg_w.ndim == 1
             and neg_w.shape[0] == prediction.shape[0]
-        ):
-            w_t = neg_w[:, None, None].to(device=prediction.device, dtype=prediction.dtype, non_blocking=True).clamp(0.0, 4.0)
+        )
+        if has_nonunit_neg or abs(cls_pw - 1.0) > 1e-6:
             t_active_ref = torch.where(active_bool, target_aligned, zeros)
-            weight_scale = torch.where(t_active_ref <= 0.0, w_t, torch.ones_like(prediction))
+            neg_scale = (
+                neg_w[:, None, None].to(device=prediction.device, dtype=prediction.dtype, non_blocking=True).clamp(0.0, 4.0)
+                if has_nonunit_neg
+                else torch.ones_like(prediction)
+            )
+            pos_scale = torch.full_like(prediction, cls_pw) if abs(cls_pw - 1.0) > 1e-6 else torch.ones_like(prediction)
+            weight_scale = torch.where(t_active_ref > 0.0, pos_scale, neg_scale)
             active_bool = active_bool & (weight_scale > 0.0)
         # Mask inputs BEFORE binary_cross_entropy_with_logits so NaN/+Inf/-Inf on ignored classes or
         # incomplete-label anchors never trigger IEEE-754 `NaN * 0 = NaN` or ATen `-inf - (-inf) = NaN`.
@@ -904,6 +727,10 @@ class FolderMaskedOBBLoss(v8OBBLoss):
         self._incomplete_label_ignore = bool(getattr(base_model, "_incomplete_label_ignore", False))
         _bm_wu = getattr(base_model, "_incomplete_label_warmup_epochs", None)
         self._incomplete_label_warmup_epochs = 15 if _bm_wu is None else max(0, int(_bm_wu))
+        _bm_ign_thr = getattr(base_model, "_incomplete_ignore_thresh", None)
+        self._incomplete_ignore_thresh = max(0.20, min(0.90, float(_bm_ign_thr if _bm_ign_thr is not None else 0.35)))
+        _bm_cls_pw = getattr(base_model, "_cls_pos_weight", None)
+        self._cls_pos_weight = max(0.5, min(4.0, float(_bm_cls_pw if _bm_cls_pw is not None else 1.45)))
         self.bce = _MaskAwareBCE(self)
         nwd_weight = float(getattr(base_model, "_nwd_loss_weight", 0.0) or 0.0)
         head_layers = getattr(base_model, "model", None)
@@ -911,6 +738,7 @@ class FolderMaskedOBBLoss(v8OBBLoss):
         self.bbox_loss = _NWDProbIoUBboxLoss(head_reg_max, nwd_weight=nwd_weight).to(self.device)
 
     def loss(self, preds: Any, batch: dict[str, torch.Tensor]):
+        """Execute loss on ``FolderMaskedOBBLoss``."""
         known = batch.get("known_classes")
         if known is None:
             raise RuntimeError(
@@ -1045,6 +873,7 @@ class FolderMaskedOBBModel(OBBModel):
 
     def init_criterion(self):
         # Ultralytics calls this lazily during the first loss pass, after moving the model to CUDA/CPU.
+        """Execute init criterion on ``FolderMaskedOBBModel``."""
         return _build_masked_obb_criterion(self)
 
 
@@ -1173,7 +1002,14 @@ class FolderMaskYOLODataset(YOLODataset):
             self.supervision_manifest = load_manifest_file(manifest_path, expected_names=canonical_names)
         except Exception as exc:
             raise RuntimeError(f"Cannot read valid supervision manifest {manifest_path}: {exc}") from exc
-        self.image_groups = self.supervision_manifest["image_groups"]
+        raw_img_groups = self.supervision_manifest["image_groups"]
+        self.image_groups = {}
+        for raw_k, raw_g in raw_img_groups.items():
+            self.image_groups[raw_k] = raw_g
+            self.image_groups[_path_key(raw_k)] = raw_g
+            self.image_groups[canonical_image_key(raw_k)] = raw_g
+        self._supervision_lookup_hits = 0
+        self._supervision_lookup_misses = 0
         self.group_masks = self.supervision_manifest["group_masks"]
         self.group_absent_masks = self.supervision_manifest.get("group_absent_masks") or {}
         self.group_negative_weights = self.supervision_manifest.get("group_negative_weights") or {}
@@ -1192,6 +1028,7 @@ class FolderMaskYOLODataset(YOLODataset):
         self.image_groups = {}
 
     def get_labels(self):
+        """Execute get labels on ``FolderMaskYOLODataset``."""
         labels = super().get_labels()
         class_count = int(self.data.get("nc", len(self.data.get("names", []))))
         if int(self.supervision_manifest.get("class_count", -1)) != class_count:
@@ -1202,12 +1039,18 @@ class FolderMaskYOLODataset(YOLODataset):
         absent_by_group: dict[str, np.ndarray] = {}
         for label in labels:
             image_path = label.get("im_file")
-            group_id = self.image_groups.get(_path_key(image_path))
+            group_id = (
+                self.image_groups.get(canonical_image_key(image_path))
+                or self.image_groups.get(_path_key(image_path))
+            )
             if not group_id:
+                self._supervision_lookup_misses = int(getattr(self, "_supervision_lookup_misses", 0)) + 1
                 raise RuntimeError(
-                    f"No folder-level class mask is registered for image {image_path}. "
+                    f"No folder-level class mask is registered for image {image_path} "
+                    f"(lookup_misses={self._supervision_lookup_misses}). "
                     "Re-scan and prepare the dataset before training."
                 )
+            self._supervision_lookup_hits = int(getattr(self, "_supervision_lookup_hits", 0)) + 1
             active = self.group_masks.get(group_id)
             if not isinstance(active, list) or not active:
                 raise RuntimeError(f"Supervision group {group_id!r} has no active classes")
@@ -1281,6 +1124,7 @@ class FolderMaskYOLODataset(YOLODataset):
     def get_image_and_label(self, index: int, full: bool = False):
         # Secondary images loaded by Mosaic/MixUp/CutMix must not overwrite the primary
         # sample's active group; __getitem__ owns that context for the transform call.
+        """Execute get image and label on ``FolderMaskYOLODataset``."""
         label = super().get_image_and_label(index, full)
         label.pop("supervision_group", None)
         return label
@@ -1292,6 +1136,7 @@ class FolderMaskYOLODataset(YOLODataset):
         return self._indices_by_group.get(self._current_group_id, [])
 
     def build_transforms(self, hyp):
+        """Execute build transforms on ``FolderMaskYOLODataset``."""
         if not self.augment:
             transforms = Compose([LetterBox(new_shape=self.imgsz, scaleup=False)])
         else:
@@ -1344,6 +1189,7 @@ class FolderMaskYOLODataset(YOLODataset):
 
     @staticmethod
     def collate_fn(batch: list[dict]) -> dict:
+        """Execute collate fn on ``FolderMaskYOLODataset``."""
         packed = YOLODataset.collate_fn(batch)
         for mask_key in ("known_classes", "confirmed_absent_classes", "negative_bce_weight", "mining_allowed"):
             masks = packed.get(mask_key)
@@ -1356,6 +1202,7 @@ class FolderMaskOBBValidator(OBBValidator):
     """Ignore predicted classes that are unknown in the validation image's source folder while auditing filtered counts."""
 
     def init_metrics(self, model):
+        """Execute init metrics on ``FolderMaskOBBValidator``."""
         self._val_mask_raw_preds: int = 0
         self._val_mask_filtered_preds: int = 0
         self._val_mask_filtered_by_cls: dict[int, int] = {}
@@ -1363,6 +1210,7 @@ class FolderMaskOBBValidator(OBBValidator):
         return super().init_metrics(model)
 
     def update_metrics(self, preds, batch):
+        """Execute update metrics on ``FolderMaskOBBValidator``."""
         known_batch = batch.get("known_classes")
         if known_batch is None:
             raise RuntimeError("Validation batch has no known_classes tensor")
@@ -1413,6 +1261,7 @@ class FolderMaskOBBValidator(OBBValidator):
         return super().update_metrics(filtered, batch)
 
     def finalize_metrics(self, *args, **kwargs):
+        """Execute finalize metrics on ``FolderMaskOBBValidator``."""
         res = super().finalize_metrics(*args, **kwargs)
         raw_total = int(getattr(self, "_val_mask_raw_preds", 0) or 0)
         filt_total = int(getattr(self, "_val_mask_filtered_preds", 0) or 0)
@@ -1436,133 +1285,6 @@ class FolderMaskOBBValidator(OBBValidator):
                 top_str,
             )
         return res
-
-
-class PerBatchOneCycleController:
-    """Exact Leslie Smith / PyTorch OneCycleLR cosine per-batch controller safe for Ultralytics trainers.
-
-    Updates optimizer param_groups directly on every applied optimizer_step() while clamping safely
-    at total_steps - 1 (never raising ValueError on extra batches or accumulation rounding).
-    """
-
-    def __init__(
-        self,
-        optimizer: Any,
-        *,
-        total_steps: int,
-        pct_start: float = 0.25,
-        div_factor: float = 10.0,
-        final_div_factor: float = 100.0,
-        cycle_momentum: bool = True,
-        base_momentum: float = 0.85,
-        max_momentum: float = 0.95,
-    ) -> None:
-        self.optimizer = optimizer
-        self.total_steps = max(2, int(total_steps))
-        self.pct_start = max(0.05, min(0.50, float(pct_start)))
-        self.div_factor = max(1.0, float(div_factor))
-        self.final_div_factor = max(1.0, float(final_div_factor))
-        self.cycle_momentum = bool(cycle_momentum)
-        self.base_momentum = float(base_momentum)
-        self.max_momentum = float(max_momentum)
-        self._step_up = max(1.0, float(self.pct_start * self.total_steps) - 1.0)
-        self._max_step = float(self.total_steps - 1)
-        self.max_lrs: list[float] = [float(pg.get("initial_lr", pg.get("lr", 1e-3))) for pg in optimizer.param_groups]
-        self.initial_lrs: list[float] = [lr / self.div_factor for lr in self.max_lrs]
-        self.min_lrs: list[float] = [ilr / self.final_div_factor for ilr in self.initial_lrs]
-        self.step_count: int = 0
-        self._apply_step(0)
-
-    @staticmethod
-    def _anneal_cos(start: float, end: float, pct: float) -> float:
-        p = max(0.0, min(1.0, float(pct)))
-        return end + (start - end) / 2.0 * (math.cos(math.pi * p) + 1.0)
-
-    def lr_at(self, step_num: int, group_index: int) -> float:
-        s = float(max(0, min(int(step_num), self.total_steps - 1)))
-        if s <= self._step_up:
-            pct = s / self._step_up if self._step_up > 0.0 else 1.0
-            return self._anneal_cos(self.initial_lrs[group_index], self.max_lrs[group_index], pct)
-        denom = max(1.0, self._max_step - self._step_up)
-        pct = (s - self._step_up) / denom
-        return self._anneal_cos(self.max_lrs[group_index], self.min_lrs[group_index], pct)
-
-    def momentum_at(self, step_num: int) -> float:
-        s = float(max(0, min(int(step_num), self.total_steps - 1)))
-        if s <= self._step_up:
-            pct = s / self._step_up if self._step_up > 0.0 else 1.0
-            return self._anneal_cos(self.max_momentum, self.base_momentum, pct)
-        denom = max(1.0, self._max_step - self._step_up)
-        pct = (s - self._step_up) / denom
-        return self._anneal_cos(self.base_momentum, self.max_momentum, pct)
-
-    def _apply_step(self, step_num: int) -> list[float]:
-        clamped = max(0, min(int(step_num), self.total_steps - 1))
-        mom = self.momentum_at(clamped) if self.cycle_momentum else None
-        applied: list[float] = []
-        for idx, pg in enumerate(self.optimizer.param_groups):
-            lr_val = self.lr_at(clamped, idx)
-            pg["lr"] = lr_val
-            applied.append(lr_val)
-            if mom is not None:
-                if "betas" in pg and isinstance(pg["betas"], tuple) and len(pg["betas"]) == 2:
-                    pg["betas"] = (mom, pg["betas"][1])
-                elif "momentum" in pg:
-                    pg["momentum"] = mom
-        return applied
-
-    def fast_forward(self, step_num: int) -> list[float]:
-        self.step_count = max(0, min(int(step_num), self.total_steps - 1))
-        return self._apply_step(self.step_count)
-
-    def step(self) -> list[float]:
-        self.step_count = min(self.step_count + 1, self.total_steps - 1)
-        return self._apply_step(self.step_count)
-
-    def get_last_lr(self) -> list[float]:
-        return [float(pg.get("lr", 0.0)) for pg in self.optimizer.param_groups]
-
-    def state_dict(self) -> dict[str, Any]:
-        return {
-            "step_count": int(self.step_count),
-            "total_steps": int(self.total_steps),
-            "pct_start": float(self.pct_start),
-            "div_factor": float(self.div_factor),
-            "final_div_factor": float(self.final_div_factor),
-            "max_lrs": list(self.max_lrs),
-        }
-
-    def load_state_dict(self, state: dict[str, Any]) -> None:
-        if isinstance(state, dict) and "step_count" in state:
-            self.fast_forward(int(state["step_count"]))
-
-
-class _UltralyticsEpochNoOpScheduler:
-    """Epoch-level scheduler shim so Ultralytics' epoch-end step()/last_epoch never overwrite per-batch OneCycleLR."""
-
-    def __init__(self, optimizer: Any, controller: PerBatchOneCycleController) -> None:
-        self.optimizer = optimizer
-        self.controller = controller
-        self.last_epoch: int = -1
-
-    def step(self, epoch: int | None = None) -> None:
-        if epoch is not None:
-            self.last_epoch = int(epoch)
-        else:
-            self.last_epoch += 1
-
-    def get_last_lr(self) -> list[float]:
-        return self.controller.get_last_lr()
-
-    def state_dict(self) -> dict[str, Any]:
-        return {"last_epoch": int(self.last_epoch), "one_cycle": self.controller.state_dict()}
-
-    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
-        if isinstance(state_dict, dict):
-            if "last_epoch" in state_dict:
-                self.last_epoch = int(state_dict["last_epoch"])
-            if isinstance(state_dict.get("one_cycle"), dict):
-                self.controller.load_state_dict(state_dict["one_cycle"])
 
 
 class FolderMaskOBBTrainer(OBBTrainer):
@@ -1621,6 +1343,7 @@ class FolderMaskOBBTrainer(OBBTrainer):
         return super()._build_train_pipeline()
 
     def build_dataset(self, img_path: str, mode: str = "train", batch: int | None = None):
+        """Execute build dataset on ``FolderMaskOBBTrainer``."""
         if self.args.single_cls:
             raise RuntimeError("Single-class mode is incompatible with the 41-class folder-supervision workflow.")
         if self.args.classes not in (None, []):
@@ -1731,7 +1454,9 @@ class FolderMaskOBBTrainer(OBBTrainer):
         # and install an epoch no-op shim so Ultralytics' epoch-end scheduler.step() never overwrites per-batch LRs.
         if getattr(self, "args", None) is not None and hasattr(self.args, "warmup_epochs"):
             self.args.warmup_epochs = 0.0
-        self.lf = lambda _epoch: 1.0
+        def _const_one_lr_factor(_epoch: int) -> float:
+            return 1.0
+        self.lf = _const_one_lr_factor
         self.scheduler = _UltralyticsEpochNoOpScheduler(self.optimizer, self._one_cycle_ctrl)
         LOGGER.info(
             "OneCycleLR per-batch scheduler active: total_steps=%d (%d steps/ep x %d ep), pct_start=%.2f, peak_lr=%s",
@@ -1745,6 +1470,7 @@ class FolderMaskOBBTrainer(OBBTrainer):
     def get_model(self, cfg=None, weights=None, verbose=True):
         # Use a module-level model subclass so the custom criterion factory is stable across
         # Windows spawn workers and PyTorch checkpoint serialization.
+        """Execute get model on ``FolderMaskOBBTrainer``."""
         model = self.set_model_names_for_load(
             FolderMaskedOBBModel(
                 cfg, nc=self.data["nc"], ch=self.data["channels"], verbose=verbose and RANK == -1
@@ -1770,6 +1496,8 @@ class FolderMaskOBBTrainer(OBBTrainer):
             (int(i) for i, name in entries if str(name).strip().casefold() == "hotspot"), None
         ) if opts.get("hotspot_mining", False) else None
         model._incomplete_label_ignore = bool(opts.get("incomplete_label_ignore", False))
+        model._incomplete_ignore_thresh = max(0.20, min(0.90, float(opts.get("incomplete_ignore_thresh", 0.35) or 0.35)))
+        model._cls_pos_weight = max(0.5, min(4.0, float(opts.get("cls_pos_weight", 1.45) or 1.45)))
         model._freeze_bn_stats = bool(opts.get("freeze_bn_stats", False))
         model._one_cycle_lr = bool(opts.get("one_cycle_lr", False))
         model._one_cycle_pct_start = max(0.05, min(0.50, float(opts.get("one_cycle_pct_start", 0.25) or 0.25)))
@@ -1780,6 +1508,8 @@ class FolderMaskOBBTrainer(OBBTrainer):
                 "hotspot_mining": bool(opts.get("hotspot_mining", False)),
                 "incomplete_label_ignore": bool(opts.get("incomplete_label_ignore", False)),
                 "incomplete_label_warmup_epochs": opts.get("incomplete_label_warmup_epochs", None),
+                "incomplete_ignore_thresh": float(model._incomplete_ignore_thresh),
+                "cls_pos_weight": float(model._cls_pos_weight),
                 "freeze_bn_stats": bool(opts.get("freeze_bn_stats", False)),
                 "one_cycle_lr": bool(model._one_cycle_lr),
                 "one_cycle_pct_start": float(model._one_cycle_pct_start),
@@ -1886,6 +1616,7 @@ class FolderMaskOBBTrainer(OBBTrainer):
         return model
 
     def get_validator(self):
+        """Execute get validator on ``FolderMaskOBBTrainer``."""
         return FolderMaskOBBValidator(
             self.test_loader, save_dir=self.save_dir,
             args=copy.copy(self.args), _callbacks=self.callbacks,
@@ -1964,6 +1695,7 @@ class FolderMaskOBBTrainer(OBBTrainer):
                     LOGGER.debug("Post-final_eval dataloader teardown skipped", exc_info=True)
 
     def preprocess_batch(self, batch):
+        """Execute preprocess batch on ``FolderMaskOBBTrainer``."""
         if getattr(self, "_one_cycle_ctrl", None) is not None and not self._one_cycle_resume_synced:
             self._one_cycle_resume_synced = True
             start_ep = max(0, int(getattr(self, "start_epoch", 0) or 0))

@@ -12,6 +12,7 @@ from ..vlm_trainer import VLMTrainerError, VLMTrainingManager
 
 
 def build_vlm_training_router(manager: VLMTrainingManager) -> APIRouter:
+    """Execute build vlm training router."""
     router = APIRouter(tags=["vlm_training"])
 
     @router.get("/api/v1/train/vlm/status")

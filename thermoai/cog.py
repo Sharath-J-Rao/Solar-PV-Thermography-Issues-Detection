@@ -2,7 +2,6 @@
 from __future__ import annotations
 import logging
 
-import os
 import tempfile
 from pathlib import Path
 
@@ -84,7 +83,8 @@ def create_cloud_optimized_geotiff(
                 with rasterio.open(src) as original:
                     if original.crs is not None:
                         raise COGError("COG conversion unexpectedly lost the source CRS.")
-        os.replace(temporary_name, dst)
+        from .core.filesystem import atomic_replace_with_retry
+        atomic_replace_with_retry(temporary_name, dst)
         temporary_name = None
         return dst
     except COGError:

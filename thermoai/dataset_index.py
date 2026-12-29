@@ -139,6 +139,9 @@ class DatasetIndexService:
         previous = {str(row["relative_path"]): dict(row) for row in rows}
         self._record_scan_start(root_key, scan_id, started)
 
+        from .dataset_stat_cache import get_shared_dataset_stat_cache
+        _cache_home = getattr(self.store, "path", None) or getattr(self.store, "db_path", None)
+        _stat_cache = get_shared_dataset_stat_cache(_cache_home.parent if isinstance(_cache_home, Path) else root)
         errors: list[dict[str, str]] = []
         discovered: list[dict[str, Any]] = []
         visited_entries = 0
@@ -183,6 +186,11 @@ class DatasetIndexService:
                                     raster, metadata_status, metadata_error = _raster_metadata(candidate)
                                     if raster is not None:
                                         metadata.update(raster)
+                                elif candidate.suffix.casefold() == ".txt" and "labels" in {pt.casefold() for pt in candidate.parts[:-1]}:
+                                    lbl_counts = _stat_cache.get_or_compute_label_counts(candidate)
+                                    if lbl_counts:
+                                        metadata["class_counts"] = lbl_counts
+                                        metadata_status = "ok"
                                 discovered.append({
                                     "relative_path": relative,
                                     "kind": kind,
@@ -213,6 +221,7 @@ class DatasetIndexService:
             self._record_scan_failure(root_key, scan_id, started, str(exc))
             raise
 
+        _stat_cache.flush()
         now = _now()
         status = "partial" if errors else "completed"
         changed_count = sum(not item["unchanged"] for item in discovered)
@@ -302,6 +311,7 @@ class DatasetIndexService:
             )
 
     def get_root_status(self, root: str | Path) -> dict[str, Any] | None:
+        """Execute get root status on ``DatasetIndexService``."""
         resolved_root = resolve_index_root(root, allowed_root=self.allowed_root)
         root_key = os.path.normcase(str(resolved_root)).casefold()
         with closing(self.store.connect()) as connection:
@@ -315,12 +325,14 @@ class DatasetIndexService:
         return self._serialize_scan(row)
 
     def get_scan(self, scan_id: str) -> dict[str, Any] | None:
+        """Execute get scan on ``DatasetIndexService``."""
         with closing(self.store.connect()) as connection:
             row = connection.execute("SELECT * FROM dataset_index_scans WHERE id=?", (scan_id,)).fetchone()
         return self._serialize_scan(row) if row else None
 
     def list_files(self, root: str | Path, *, offset: int = 0, limit: int = 100,
                    include_missing: bool = False) -> dict[str, Any]:
+        """Execute list files on ``DatasetIndexService``."""
         resolved_root = resolve_index_root(root, allowed_root=self.allowed_root)
         root_key = os.path.normcase(str(resolved_root)).casefold()
         offset = max(0, int(offset))

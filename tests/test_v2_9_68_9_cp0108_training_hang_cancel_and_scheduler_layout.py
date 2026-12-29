@@ -1,4 +1,4 @@
-"""Regression guards for v2.9.68.9 (cp0108) — Post-Epoch Training Hang / Stuck Cancel Button & Run Scheduler Layout/Weights Fix:
+r"""Regression guards for v2.9.68.9 (cp0108) — Post-Epoch Training Hang / Stuck Cancel Button & Run Scheduler Layout/Weights Fix:
 1. HR-108-FINAL-EVAL-DATALOADER-DEADLOCK-AND-WORKER-EXIT:
    - Proves `FolderMaskOBBTrainer` overrides `final_eval()` to tear down `train_loader` BEFORE `super().final_eval()`,
      suppress hanging Windows plots/spawned val workers, and tear down remaining DataLoaders in `finally:`.

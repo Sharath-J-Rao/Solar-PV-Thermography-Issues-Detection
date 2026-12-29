@@ -18,6 +18,7 @@ from ..feedback_manager import (
 
 
 def build_feedback_router(*, store: Any, app_home: Path) -> APIRouter:
+    """Execute build feedback router."""
     router = APIRouter(tags=["reviewed_feedback"])
 
     def _pid(project_id: str | None) -> str:

@@ -9,7 +9,8 @@ from ..job_lifecycle import JobLifecycleError, JobLifecycleService
 from ..response_schemas import JobLifecycleResponse
 
 
-def build_router(service: JobLifecycleService) -> APIRouter:
+def build_router(service: JobLifecycleService, *, on_manual_intervention=None) -> APIRouter:
+    """Execute build router."""
     router = APIRouter(tags=["jobs"])
 
     def invoke(operation, job_id: str) -> dict[str, Any]:
@@ -49,7 +50,10 @@ def build_router(service: JobLifecycleService) -> APIRouter:
 
     @router.post("/api/v1/jobs/{job_id}/pause", response_model=JobLifecycleResponse)
     def pause_training_job(job_id: str) -> dict[str, Any]:
-        return invoke(service.pause, job_id)
+        res = invoke(service.pause, job_id)
+        if callable(on_manual_intervention):
+            on_manual_intervention(f"Operator paused job {job_id[:10]}.")
+        return res
 
     @router.post("/api/v1/jobs/{job_id}/resume", response_model=JobLifecycleResponse)
     def resume_training_job(job_id: str) -> dict[str, Any]:
@@ -57,6 +61,9 @@ def build_router(service: JobLifecycleService) -> APIRouter:
 
     @router.post("/api/v1/jobs/{job_id}/cancel", response_model=JobLifecycleResponse)
     def cancel_persisted_job(job_id: str) -> dict[str, Any]:
-        return invoke(service.cancel, job_id)
+        res = invoke(service.cancel, job_id)
+        if callable(on_manual_intervention):
+            on_manual_intervention(f"Operator cancelled job {job_id[:10]}.")
+        return res
 
     return router

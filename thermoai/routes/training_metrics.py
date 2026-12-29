@@ -158,6 +158,7 @@ def build_router(*, settings: SettingsStore,
                         if v == v:
                             return round(v, 5)
                     except (TypeError, ValueError):
+                        logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/routes/training_metrics.py:161", exc_info=True)
                         continue
             for k, val in final_row.items():
                 kl = str(k).strip().lower()
@@ -167,6 +168,7 @@ def build_router(*, settings: SettingsStore,
                         if v == v:
                             return round(v, 5)
                     except (TypeError, ValueError):
+                        logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/routes/training_metrics.py:170", exc_info=True)
                         continue
             return None
 

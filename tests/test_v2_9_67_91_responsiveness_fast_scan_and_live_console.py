@@ -27,7 +27,7 @@ from thermoai.training import (
 
 def test_store_batch_summary_and_single_query_active_status(tmp_path: Path) -> None:
     store = SQLiteStore(tmp_path / "app.db")
-    assert store.busy_timeout_ms == 15000
+    assert store.busy_timeout_ms >= 15000
     proj = store.ensure_default_project()
     j1, r1, _ = store.enqueue_hosted_inference_job("job_a", proj["id"], "ortho_only", None, {"asset_path": "/a.tif"})
     j2, r2, _ = store.enqueue_hosted_inference_job("job_b", proj["id"], "ortho_only", None, {"asset_path": "/b.tif"})

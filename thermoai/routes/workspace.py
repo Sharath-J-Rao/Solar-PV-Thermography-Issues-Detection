@@ -1,7 +1,10 @@
 """Workspace, hosted file-picker, native browse, and folder-path routes."""
 from __future__ import annotations
+import logging
 
 import tempfile
+import threading
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -20,6 +23,7 @@ def build_router(
     dialog_unavailable_cls: type[Exception],
     installation_path_state_files: Callable[[], tuple[Path, Path]],
     atomic_write_path: Callable[[Path, str], None],
+    settings: Any | None = None,
 ) -> APIRouter:
     """Register workspace, hosted file-picker, and footprint-inspection endpoints."""
     router = APIRouter(tags=["workspace"])
@@ -47,6 +51,7 @@ def build_router(
                     if is_dir or is_regular_nonsymlink_file(child):
                         entries.append({"name": child.name, "path": str(child), "directory": is_dir})
                 except (OSError, ValueError):
+                    logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/routes/workspace.py:50", exc_info=True)
                     continue
                 if len(entries) >= 2000:
                     break
@@ -118,5 +123,67 @@ def build_router(
             "data_moved": False,
             "message": "The folder path is saved for the next launch. Existing data was not moved; keep the previous folder until you have copied anything you still need.",
         }
+
+    _workspace_browse_cache: dict[tuple[str, int, bool, bool], tuple[float, dict[str, Any]]] = {}
+    _workspace_browse_lock = threading.Lock()
+
+    @router.get("/api/v1/workspace/browse")
+    def browse_project_directories(path: str = "", include_files: bool = False) -> dict[str, Any]:
+        """List actual directories (and optionally regular non-sensitive files) inside the configured parent folder with short-TTL mtime cache."""
+        from ..mcp_data_access import resolve_configured_data_roots, _is_sensitive_filename
+        settings_dict = settings.get() if settings is not None else {}
+        info = resolve_configured_data_roots(app_home, settings_dict, hosted_data_root=hosted_data_root)
+        root_dir = info.get("data_parent", {}).get("resolved_path")
+        if not isinstance(root_dir, Path) or is_link_or_reparse_point(root_dir) or not is_real_directory(root_dir):
+            raise HTTPException(status_code=422, detail="Configured parent project folder is unavailable.")
+        try:
+            candidate = Path(path).expanduser() if path else root_dir
+            if not candidate.is_absolute():
+                candidate = root_dir / candidate
+            reject_linked_path_components(root_dir, candidate, label="Project directory")
+            directory = resolve_within_root(root_dir, candidate, label="Project directory", must_exist=True)
+            if not is_real_directory(directory):
+                raise ValueError("Not a directory")
+            rel_dir = directory.relative_to(root_dir)
+            if any(_is_sensitive_filename(part) for part in rel_dir.parts):
+                raise PermissionError("Sensitive folder is unavailable")
+            hosted_rel = (deploy_mode == "hosted")
+            inc_files = bool(include_files)
+            dir_mtime_ns = int(directory.stat().st_mtime_ns)
+            cache_key = (str(directory), dir_mtime_ns, hosted_rel, inc_files)
+            now_mono = time.monotonic()
+            with _workspace_browse_lock:
+                hit = _workspace_browse_cache.get(cache_key)
+                if hit is not None and (now_mono - hit[0]) <= 5.0:
+                    return dict(hit[1])
+
+            def _fmt_browse_path(target: Path) -> str:
+                if hosted_rel:
+                    rel = target.relative_to(root_dir).as_posix()
+                    return "." if rel in {"", "."} else rel
+                return str(target)
+
+            entries = []
+            for child in directory.iterdir():
+                if _is_sensitive_filename(child.name):
+                    continue
+                if is_real_directory(child):
+                    entries.append({"name": child.name, "path": _fmt_browse_path(child), "directory": True})
+                elif inc_files and is_regular_nonsymlink_file(child):
+                    entries.append({"name": child.name, "path": _fmt_browse_path(child), "directory": False})
+                if len(entries) >= 2000:
+                    break
+            result_doc = {
+                "path": _fmt_browse_path(directory),
+                "parent": _fmt_browse_path(directory.parent) if directory != root_dir else None,
+                "entries": sorted(entries, key=lambda item: (not bool(item.get("directory")), item["name"].casefold())),
+            }
+            with _workspace_browse_lock:
+                if len(_workspace_browse_cache) >= 256:
+                    _workspace_browse_cache.clear()
+                _workspace_browse_cache[cache_key] = (now_mono, result_doc)
+            return dict(result_doc)
+        except (OSError, ValueError, PathBoundaryError) as exc:
+            raise HTTPException(status_code=403, detail="Directory is unavailable within the project root.") from exc
 
     return router

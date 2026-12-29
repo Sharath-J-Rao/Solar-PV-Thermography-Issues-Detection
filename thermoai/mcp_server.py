@@ -7,6 +7,7 @@ from __future__ import annotations
 import logging
 
 import argparse
+import asyncio
 import json
 import os
 import re
@@ -333,6 +334,7 @@ def _copilot_approval_message(action: dict[str, Any]) -> str:
                 try:
                     index = int(item.get("class_index"))
                 except (TypeError, ValueError):
+                    logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/mcp_server.py:336", exc_info=True)
                     continue
                 grouped[index] = grouped.get(index, 0) + 1
         destinations = ", ".join(f"class {index}: {count}" for index, count in sorted(grouped.items()))
@@ -406,6 +408,7 @@ class JSONLAuditLog:
 
     def write(self, tool: str, event: str, *, resource_id: str | None = None,
               http_status: int | None = None, outcome: str = "ok") -> None:
+        """Execute write on ``JSONLAuditLog``."""
         if is_link_or_reparse_point(self.path):
             raise MCPConfigurationError("SolarPV MCP audit file became a link or reparse point.")
         if self.path.exists() and not is_regular_nonsymlink_file(self.path):
@@ -448,6 +451,7 @@ class MCPProcessPresence:
         self.marker: Path | None = None
 
     def start(self) -> None:
+        """Execute start on ``MCPProcessPresence``."""
         identity = process_identity_for_pid(os.getpid())
         if not identity:
             raise MCPConfigurationError("Could not verify this MCP server process identity.")
@@ -471,6 +475,7 @@ class MCPProcessPresence:
         self.marker = marker
 
     def stop(self) -> None:
+        """Execute stop on ``MCPProcessPresence``."""
         marker, self.marker = self.marker, None
         if marker is None:
             return
@@ -486,10 +491,151 @@ class _RejectRedirectHandler(urllib.request.HTTPRedirectHandler):
         return None
 
 
-class SolarPVApiClient:
-    """Bounded client for a running SolarPV REST API."""
+_MCP_HEAVY_POST_PATHS: frozenset[str] = frozenset({
+    "/api/v1/train",
+    "/api/v1/train/prepare",
+    "/api/v1/train/preflight",
+    "/api/v1/train/ai/chat",
+    "/api/v1/train/ai/review/analyze",
+    "/api/v1/train/ai/experiments/compare",
+    "/api/v1/dataset/inspect",
+    "/api/v1/dataset/discover-pairs",
+    "/api/v1/dataset/make",
+    "/api/v1/dataset/make-folder",
+    "/api/v1/dataset/make-job",
+    "/api/v1/dataset/make-folder-job",
+    "/api/v1/annotation/export-dataset",
+    "/api/v1/annotation/export-folder-dataset",
+    "/api/v1/system/preflight",
+    "/api/v1/system/mcp-source/project-files",
+    "/api/v1/models/compare",
+    "/api/v1/models/export",
+    "/api/v1/model/export-onnx",
+    "/api/v1/tests/run-all",
+    "/api/v1/tests/rerun-failed",
+    "/api/v1/system/test-runner/start",
+    "/api/v1/backup/restore",
+    "/api/v1/detect",
+    "/api/v1/detect/discover-batch-pairs",
+    "/api/v1/detect/batch-folder-job",
+    "/api/v1/vlm/chat",
+    "/api/v1/vlm/compare",
+})
 
-    def __init__(self, api_url: str | None = None, token: str | None = None, *, timeout: float = 30.0,
+_MCP_MEDIUM_GET_PATHS: frozenset[str] = frozenset({
+    "/api/v1/train/metrics",
+    "/api/v1/train/live-metrics",
+    "/api/v1/backup",
+    "/api/v1/support/bundle",
+    "/api/v1/tests/status",
+    "/api/v1/system/test-runner/status",
+    "/api/v1/detect/runs/compare",
+    "/api/v1/vlm/export-sft-rag",
+})
+
+
+def resolve_mcp_keepalive_interval_seconds(raw_value: float | str | None = None) -> float:
+    """REV33-MCP-01: Resolve bounded MCP keepalive progress heartbeat interval (1..120s, default 15s)."""
+    cand = raw_value if raw_value is not None else os.environ.get("SOLARPV_MCP_KEEPALIVE_SECONDS", "15.0")
+    try:
+        val = float(str(cand).strip() or "15.0")
+    except (TypeError, ValueError):
+        val = 15.0
+    return max(1.0, min(120.0, val))
+
+
+def resolve_mcp_timeout_for_request(
+    method: str,
+    path: str,
+    base_timeout: float,
+    *,
+    override_timeout: float | None = None,
+) -> float:
+    """REV33-MCP-01: Compute endpoint-appropriate timeout so heavy MCP tools do not hit premature 30s timeouts."""
+    import math as _mcp_math
+
+    try:
+        base_f = float(base_timeout)
+        if not _mcp_math.isfinite(base_f):
+            base_f = 30.0
+    except (TypeError, ValueError):
+        base_f = 30.0
+    if override_timeout is not None:
+        try:
+            ov_f = float(override_timeout)
+            if _mcp_math.isfinite(ov_f):
+                return max(0.5, min(600.0, ov_f))
+        except (TypeError, ValueError):
+            logging.getLogger(__name__).debug("Ignoring invalid override_timeout=%r; using route default", override_timeout)
+    m = str(method or "GET").upper()
+    p = str(path or "").strip().split("?", 1)[0].rstrip("/")
+    is_heavy_post = m == "POST" and (
+        p in _MCP_HEAVY_POST_PATHS
+        or p.startswith("/api/v1/train/vlm/")
+        or p.endswith("/maintenance")
+        or p.endswith("/export-geojson")
+        or p.endswith("/export-kml")
+        or p.endswith("/vlm-review")
+    )
+    if is_heavy_post:
+        return min(600.0, max(base_f, 300.0))
+    if m == "GET" and (p in _MCP_MEDIUM_GET_PATHS or p.endswith("/missed-diagnostics-log")):
+        return min(600.0, max(base_f, 90.0))
+    return max(0.5, min(600.0, base_f))
+
+
+async def run_with_mcp_keepalive(
+    ctx: Any,
+    fn: Callable[..., Any],
+    *args: Any,
+    keepalive_interval_seconds: float | None = None,
+    keepalive_label: str = "SolarPV MCP operation",
+    **kwargs: Any,
+) -> Any:
+    """REV33-MCP-01: Offload blocking service calls to a thread while emitting periodic MCP keepalive heartbeats."""
+    import asyncio as _asyncio
+
+    hb_interval = resolve_mcp_keepalive_interval_seconds(keepalive_interval_seconds)
+    task = _asyncio.create_task(_asyncio.to_thread(fn, *args, **kwargs))
+    tick = 0
+    try:
+        while not task.done():
+            done, _ = await _asyncio.wait({task}, timeout=hb_interval)
+            if done:
+                break
+            tick += 1
+            msg = f"{keepalive_label} in progress (keepalive #{tick})..."
+            report_fn = getattr(ctx, "report_progress", None) if ctx is not None else None
+            info_fn = getattr(ctx, "info", None) if ctx is not None else None
+            try:
+                if callable(report_fn):
+                    res = report_fn(float(tick), None, msg)
+                    if hasattr(res, "__await__"):
+                        await res
+                elif callable(info_fn):
+                    res = info_fn(msg)
+                    if hasattr(res, "__await__"):
+                        await res
+            except TypeError:
+                try:
+                    if callable(report_fn):
+                        res = report_fn(float(tick))
+                        if hasattr(res, "__await__"):
+                            await res
+                except Exception:
+                    logging.getLogger(__name__).debug("MCP keepalive progress fallback skipped", exc_info=True)
+            except Exception:
+                logging.getLogger(__name__).debug("MCP keepalive heartbeat notification skipped", exc_info=True)
+        return await task
+    except _asyncio.CancelledError:
+        task.cancel()
+        raise
+
+
+class SolarPVApiClient:
+    """Bounded client for a running SolarPV REST API with heavy-op timeouts and idempotent GET retry."""
+
+    def __init__(self, api_url: str | None = None, token: str | None = None, *, timeout: float | None = None,
                  audit: JSONLAuditLog | None = None,
                  opener: Callable[..., Any] | None = None):
         self.token = str(token if token is not None else os.environ.get("SOLARPV_API_TOKEN", "")).strip() or None
@@ -497,9 +643,17 @@ class SolarPVApiClient:
             api_url if api_url is not None else os.environ.get("SOLARPV_MCP_API_URL", "http://127.0.0.1:8765"),
             self.token,
         )
-        if not 0.5 <= float(timeout) <= 600.0:
+        if timeout is None:
+            env_to = os.environ.get("SOLARPV_MCP_API_TIMEOUT", "").strip()
+            try:
+                eff_init_to = float(env_to) if env_to else 30.0
+            except ValueError as exc:
+                raise MCPConfigurationError("SOLARPV_MCP_API_TIMEOUT must be a valid number in 0.5..600.") from exc
+        else:
+            eff_init_to = float(timeout)
+        if not 0.5 <= eff_init_to <= 600.0:
             raise MCPConfigurationError("MCP API timeout must be within 0.5..600 seconds.")
-        self.timeout = float(timeout)
+        self.timeout = eff_init_to
         self.audit = audit or JSONLAuditLog()
         self._opener = opener or urllib.request.build_opener(
             urllib.request.ProxyHandler({}), _RejectRedirectHandler(),
@@ -511,7 +665,9 @@ class SolarPVApiClient:
                 review_query: dict[str, Any] | None = None,
                 queue_limit: int | None = None,
                 query_params: dict[str, Any] | None = None,
-                allow_text: bool = False) -> Any:
+                allow_text: bool = False,
+                timeout: float | None = None) -> Any:
+        """Execute request on ``SolarPVApiClient``."""
         method = str(method or "").upper()
         if method not in {"GET", "POST", "PUT", "PATCH", "DELETE"}:
             raise ValueError("Unsupported SolarPV API method.")
@@ -557,26 +713,27 @@ class SolarPVApiClient:
         request = urllib.request.Request(url, data=data, headers=headers, method=method.upper())
         if sensitive:
             self.audit.write(tool, "started", resource_id=resource_id)
+        eff_timeout = resolve_mcp_timeout_for_request(method, path, self.timeout, override_timeout=timeout)
+        max_attempts = 2 if method == "GET" else 1
         try:
-            _heavy_sync_path = method == "POST" and (
-                path in {
-                    "/api/v1/train/ai/review/analyze",
-                    "/api/v1/dataset/inspect",
-                    "/api/v1/dataset/make",
-                    "/api/v1/dataset/make-folder",
-                    "/api/v1/train/prepare",
-                    "/api/v1/train/preflight",
-                    "/api/v1/system/preflight",
-                    "/api/v1/system/mcp-source/project-files",
-                    "/api/v1/models/export",
-                    "/api/v1/model/export-onnx",
-                }
-                or path.startswith("/api/v1/train/vlm/")
-            )
-            eff_timeout = max(self.timeout, 300.0) if _heavy_sync_path else self.timeout
-            with self._opener.open(request, timeout=eff_timeout) as response:
-                status = int(response.status)
-                body = response.read(_MAX_RESPONSE_BYTES + 1)
+            import time as _mcp_time
+            last_transient: Exception | None = None
+            for attempt in range(max_attempts):
+                try:
+                    with self._opener.open(request, timeout=eff_timeout) as response:
+                        status = int(response.status)
+                        body = response.read(_MAX_RESPONSE_BYTES + 1)
+                    break
+                except (TimeoutError, ConnectionResetError, BrokenPipeError) as t_exc:
+                    last_transient = t_exc
+                    if attempt + 1 < max_attempts:
+                        _mcp_time.sleep(0.25)
+                        continue
+                    raise
+            else:
+                if last_transient is not None:
+                    raise last_transient
+                raise TimeoutError("SolarPV API request exhausted retry budget.")
             if len(body) > _MAX_RESPONSE_BYTES:
                 raise MCPServiceError("SolarPV API response exceeds the MCP response size limit.")
             if not body:
@@ -602,11 +759,23 @@ class SolarPVApiClient:
                     if isinstance(detail, str):
                         raise MCPServiceError(f"SolarPV API request failed with HTTP {exc.code}: {detail[:500]}") from None
                 except (ValueError, AttributeError, OSError):
-                    pass
+                    logging.getLogger(__name__).debug("Ignoring unreadable project-files HTTP error body")
             raise MCPServiceError(f"SolarPV API request failed with HTTP {exc.code}.") from None
-        except urllib.error.URLError:
+        except TimeoutError:
+            if sensitive:
+                self.audit.write(tool, "failed", resource_id=resource_id, outcome="timeout")
+            raise MCPServiceError(
+                f"SolarPV API request timed out after {eff_timeout:g}s on {method} {path}. "
+                "For long operations, poll solarpv_get_job_status or raise SOLARPV_MCP_API_TIMEOUT."
+            ) from None
+        except urllib.error.URLError as url_exc:
             if sensitive:
                 self.audit.write(tool, "failed", resource_id=resource_id, outcome="connection_error")
+            if isinstance(getattr(url_exc, "reason", None), TimeoutError):
+                raise MCPServiceError(
+                    f"SolarPV API request timed out after {eff_timeout:g}s on {method} {path}. "
+                    "For long operations, poll solarpv_get_job_status or raise SOLARPV_MCP_API_TIMEOUT."
+                ) from None
             raise MCPServiceError("Could not connect to the SolarPV API. Start the app and check its MCP URL.") from None
         except Exception:
             if sensitive:
@@ -720,6 +889,7 @@ class SolarPVMCPService:
         self.client = client
 
     def health(self) -> dict[str, Any]:
+        """Execute health on ``SolarPVMCPService``."""
         payload = self.client.request("GET", "/api/v1/healthz", tool="health")
         return _select(payload, ("status", "version", "profile", "class_count", "storage"))
 
@@ -744,15 +914,25 @@ class SolarPVMCPService:
     def get_saved_workspace_status(self) -> dict[str, Any]:
         """Report which web-app workspace folders are configured (booleans + basenames only; never raw paths)."""
         saved = self._fetch_saved_paths()
-        return {
+        out: dict[str, Any] = {
             key: {
                 "configured": bool(val),
                 "label": _display_basename(val, fallback="not set") if val else "not set",
             }
             for key, val in saved.items()
         }
+        enabled_modules: list[str] = []
+        try:
+            mod_res = self.client.request("GET", "/api/v1/modules", tool="get_saved_workspace_status")
+            if isinstance(mod_res, dict) and isinstance(mod_res.get("enabled_modules"), list):
+                enabled_modules = [str(m) for m in mod_res["enabled_modules"]][:64]
+        except Exception:
+            logging.getLogger(__name__).debug("Optional /api/v1/modules lookup skipped in workspace status", exc_info=True)
+        out["enabled_modules"] = enabled_modules
+        return out
 
     def list_training_runs(self, mode: str = "all") -> list[dict[str, Any]]:
+        """Execute list training runs on ``SolarPVMCPService``."""
         norm_mode = str(mode or "all").strip().casefold()
         if norm_mode not in {"all", "standard", "normal", "sequential"}:
             raise ValueError("mode must be 'all', 'standard', or 'sequential'.")
@@ -767,6 +947,7 @@ class SolarPVMCPService:
         return summaries
 
     def get_live_training_metrics(self) -> dict[str, Any]:
+        """Execute get live training metrics on ``SolarPVMCPService``."""
         payload = self.client.request("GET", "/api/v1/train/live-metrics", tool="get_live_training_metrics")
         if not isinstance(payload, dict):
             raise MCPServiceError("SolarPV API returned invalid live metrics.")
@@ -776,6 +957,7 @@ class SolarPVMCPService:
 
     def get_training_metrics(self, run_name: str, max_epochs: int = 100,
                              stage_index: int | None = None) -> dict[str, Any]:
+        """Execute get training metrics on ``SolarPVMCPService``."""
         name = _safe_metrics_run_name(run_name)
         if not 1 <= max_epochs <= 100:
             raise ValueError("max_epochs must be between 1 and 100.")
@@ -786,17 +968,20 @@ class SolarPVMCPService:
         return _metrics_summary(payload, max_epochs, stage_index=stage_index)
 
     def list_projects(self) -> list[dict[str, Any]]:
+        """Execute list projects on ``SolarPVMCPService``."""
         payload = self.client.request("GET", "/api/v1/projects", tool="list_projects")
         if not isinstance(payload, list):
             raise MCPServiceError("SolarPV API returned an invalid project list.")
         return [_select(item, ("id", "name", "profile", "created_at", "updated_at")) for item in payload[:_MAX_LIST_ITEMS]]
 
     def get_project_summary(self, project_id: str) -> dict[str, Any]:
+        """Execute get project summary on ``SolarPVMCPService``."""
         project_id = _safe_id(project_id, "project_id")
         payload = self.client.request("GET", f"/api/v1/projects/{project_id}/summary", tool="get_project_summary", resource_id=project_id)
         return _sanitize_mcp_value(payload)
 
     def get_accelerator_queue(self, limit: int = 100) -> dict[str, Any]:
+        """Execute get accelerator queue on ``SolarPVMCPService``."""
         safe_limit = max(1, min(250, int(limit)))
         payload = self.client.request(
             "GET", "/api/v1/queue/accelerator", queue_limit=safe_limit, tool="get_accelerator_queue"
@@ -804,11 +989,13 @@ class SolarPVMCPService:
         return _sanitize_mcp_value(payload)
 
     def head_object(self, uri: str) -> dict[str, Any]:
+        """Execute head object on ``SolarPVMCPService``."""
         safe_uri = _bounded_text(uri, "uri", maximum=2048)
         payload = self.client.request("POST", "/api/v1/storage/head", payload={"uri": safe_uri}, tool="head_object")
         return _sanitize_mcp_value(payload)
 
     def list_datasets(self, project_id: str) -> list[dict[str, Any]]:
+        """Execute list datasets on ``SolarPVMCPService``."""
         project_id = _safe_id(project_id, "project_id")
         payload = self.client.request("GET", f"/api/v1/projects/{project_id}/datasets", tool="list_datasets", resource_id=project_id)
         if not isinstance(payload, list):
@@ -817,6 +1004,7 @@ class SolarPVMCPService:
                 for item in payload[:_MAX_LIST_ITEMS]]
 
     def list_jobs(self, project_id: str) -> list[dict[str, Any]]:
+        """Execute list jobs on ``SolarPVMCPService``."""
         project_id = _safe_id(project_id, "project_id")
         payload = self.client.request("GET", f"/api/v1/projects/{project_id}/jobs", tool="list_jobs", resource_id=project_id)
         if not isinstance(payload, list):
@@ -824,11 +1012,13 @@ class SolarPVMCPService:
         return [_job_summary(item) for item in payload[:_MAX_LIST_ITEMS]]
 
     def get_job_status(self, job_id: str) -> dict[str, Any]:
+        """Execute get job status on ``SolarPVMCPService``."""
         job_id = _safe_id(job_id, "job_id")
         payload = self.client.request("GET", f"/api/v1/jobs/{job_id}/status", tool="get_job_status", resource_id=job_id)
         return _job_summary(payload)
 
     def get_inference_summary(self, job_id: str) -> dict[str, Any]:
+        """Execute get inference summary on ``SolarPVMCPService``."""
         job_id = _safe_id(job_id, "job_id")
         payload = self.client.request("GET", f"/api/v1/detect/{job_id}/summary", tool="get_inference_summary", resource_id=job_id)
         result = _select(payload, ("id", "job_id", "project_id", "run_id", "kind", "status", "phase", "message", "created_at", "updated_at"))
@@ -933,6 +1123,7 @@ class SolarPVMCPService:
 
     def add_review_detection(self, job_id: str, asset_path: str, class_index: int,
                              polygon: list[list[float]], *, confirmed: bool, notes: str = "") -> dict[str, Any]:
+        """Execute add review detection on ``SolarPVMCPService``."""
         if confirmed is not True:
             raise PermissionError("Missed issue requires explicit approval.")
         result = self.client.request("POST", "/api/v1/train/ai/review/add",
@@ -945,6 +1136,7 @@ class SolarPVMCPService:
         return _sanitize_mcp_value(result)
 
     def list_visual_patterns(self, job_id: str) -> dict[str, Any]:
+        """Execute list visual patterns on ``SolarPVMCPService``."""
         job_id = _safe_id(job_id, "job_id")
         result = self.client.request("GET", f"/api/v1/detect/{job_id}/vlm-patterns",
                                      tool="list_visual_patterns", resource_id=job_id)
@@ -953,6 +1145,7 @@ class SolarPVMCPService:
         return _sanitize_mcp_value(result)
 
     def delete_visual_pattern(self, job_id: str, pattern_id: str, *, confirmed: bool) -> dict[str, Any]:
+        """Execute delete visual pattern on ``SolarPVMCPService``."""
         if confirmed is not True:
             raise PermissionError("Deleting a saved visual pattern requires explicit approval.")
         job_id = _safe_id(job_id, "job_id")
@@ -966,6 +1159,7 @@ class SolarPVMCPService:
     def save_visual_pattern(self, job_id: str, detection_ids: list[str], name: str,
                             description: str, *, confirmed: bool,
                             target_class_index: int | None = None) -> dict[str, Any]:
+        """Execute save visual pattern on ``SolarPVMCPService``."""
         if confirmed is not True:
             raise PermissionError("Visual pattern saving requires explicit approval.")
         if not 1 <= len(detection_ids) <= 8 or len(set(detection_ids)) != len(detection_ids):
@@ -1005,6 +1199,7 @@ class SolarPVMCPService:
                 "fallback_used": bool(payload.get("fallback_used"))}
 
     def execute_copilot_action(self, action_token: str, conversation_id: str, *, action_name: str) -> Any:
+        """Execute execute copilot action on ``SolarPVMCPService``."""
         if not re.fullmatch(r"[0-9a-f]{32}", str(action_token)):
             raise ValueError("Invalid Co-Pilot action token.")
         conversation = _conversation_id(conversation_id)
@@ -1017,6 +1212,7 @@ class SolarPVMCPService:
         )
 
     def decline_copilot_action(self, action_token: str, conversation_id: str, *, action_name: str) -> Any:
+        """Execute decline copilot action on ``SolarPVMCPService``."""
         if not re.fullmatch(r"[0-9a-f]{32}", str(action_token)):
             raise ValueError("Invalid Co-Pilot action token.")
         conversation = _conversation_id(conversation_id)
@@ -1033,6 +1229,7 @@ class SolarPVMCPService:
                                           data_yaml: str | None = None,
                                           dataset_parent: str | None = None,
                                           current_config: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Execute create ai training recommendation on ``SolarPVMCPService``."""
         safe_pid = _safe_id(project_id, "project_id") if project_id else None
         if not data_yaml and not dataset_parent:
             raise ValueError("Provide data_yaml or dataset_parent.")
@@ -1091,6 +1288,7 @@ class SolarPVMCPService:
         }
 
     def start_ai_recommended_training(self, recommendation_id: str, *, confirmed: bool) -> dict[str, Any]:
+        """Execute start ai recommended training on ``SolarPVMCPService``."""
         recommendation_id = _safe_id(recommendation_id, "recommendation_id")
         if confirmed is not True:
             raise PermissionError("Starting AI-recommended training requires explicit user approval.")
@@ -1191,6 +1389,7 @@ class SolarPVMCPService:
                        validation_fraction: float = 0.2, split_seed: int = 42,
                        split_strategy: str = "image", validation_dataset_dir: str | None = None,
                        include_reviewed_missed_issues: bool = False,
+                       feedback_only_training: bool = False,
                        technology_filter: str = "all",
                        sequential_class_finetuning: bool = False,
                        use_saved_folders: bool = False,
@@ -1209,7 +1408,14 @@ class SolarPVMCPService:
                        sequential_consolidation_lr0: float | None = None,
                        sequential_stage_freeze: int | None = None,
                        imgsz_h: int | None = None,
-                       imgsz_w: int | None = None) -> dict[str, Any]:
+                       imgsz_w: int | None = None,
+                       cls_pw: float | None = None,
+                       se_attention: bool = False,
+                       thermal_aug: bool = False,
+                       hotspot_mining: bool = False,
+                       incomplete_label_ignore: bool = False,
+                       include_grayscale_mirrors: bool = False) -> dict[str, Any]:
+        """Execute start training on ``SolarPVMCPService``."""
         if confirmed is not True:
             raise PermissionError("Training requires an explicit confirmed=true approval from the MCP host user.")
         if use_saved_folders and not data_yaml and not dataset_parent:
@@ -1234,7 +1440,8 @@ class SolarPVMCPService:
             "split_seed": split_seed,
             "split_strategy": split_strategy,
             "validation_dataset_dir": _bounded_text(validation_dataset_dir, "validation_dataset_dir") if validation_dataset_dir else None,
-            "include_reviewed_missed_issues": bool(include_reviewed_missed_issues),
+            "include_reviewed_missed_issues": bool(include_reviewed_missed_issues or feedback_only_training),
+            "feedback_only_training": bool(feedback_only_training),
             "technology_filter": _bounded_text(technology_filter, "technology_filter", 40) if technology_filter else "all",
             **({"sequential_class_finetuning": True} if sequential_class_finetuning else {}),
             **({"one_cycle_lr": True} if one_cycle_lr else {}),
@@ -1255,6 +1462,18 @@ class SolarPVMCPService:
             **({"imgsz_w": int(imgsz_w)} if imgsz_w is not None else {}),
         }
         # The API owns full Pydantic, path, dataset and worker-side validation.
+        if se_attention:
+            request["se_attention"] = True
+        if thermal_aug:
+            request["thermal_aug"] = True
+        if hotspot_mining:
+            request["hotspot_mining"] = True
+        if incomplete_label_ignore:
+            request["incomplete_label_ignore"] = True
+        if include_grayscale_mirrors:
+            request["include_grayscale_mirrors"] = True
+        if cls_pw is not None:
+            request.setdefault("params", {})["ClsPw"] = max(0.25, min(5.0, float(cls_pw)))
         payload = self.client.request("POST", "/api/v1/train", payload=request,
                                       tool="start_training", sensitive=True)
         return _select(payload, ("job_id", "run_id", "project_id", "status", "message"))
@@ -1264,7 +1483,17 @@ class SolarPVMCPService:
                         weights_path: str | None = None,
                         reflectance_map_path: str | None = None,
                         hybrid_missed_defect_pipeline: bool = True,
-                        filter_untrained_classes: bool = True) -> dict[str, Any]:
+                        filter_untrained_classes: bool = True,
+                        enable_yoloe_pass2: bool | None = None,
+                        yoloe_weights_path: str | None = None,
+                        enable_legacy_heuristic_pass2: bool = False,
+                        create_export_zip: bool | None = None,
+                        auto_vlm_review: bool = True,
+                        auto_vlm_gate_mode: str = "smart",
+                        auto_vlm_min_apply_conf: float = 0.80,
+                        force_grayscale: bool = False,
+                        grayscale_fallback: bool = True) -> dict[str, Any]:
+        """Execute start inference on ``SolarPVMCPService``."""
         if confirmed is not True:
             raise PermissionError("Inference requires an explicit confirmed=true approval from the MCP host user.")
         mode = _bounded_text(mode, "mode", 64)
@@ -1278,6 +1507,15 @@ class SolarPVMCPService:
             "weights_path": _bounded_text(weights_path, "weights_path") if weights_path else None,
             "hybrid_missed_defect_pipeline": bool(hybrid_missed_defect_pipeline),
             "filter_untrained_classes": bool(filter_untrained_classes),
+            **({"enable_yoloe_pass2": bool(enable_yoloe_pass2)} if enable_yoloe_pass2 is not None else {}),
+            **({"yoloe_weights_path": _bounded_text(yoloe_weights_path, "yoloe_weights_path", maximum=1024)} if yoloe_weights_path else {}),
+            "enable_legacy_heuristic_pass2": bool(enable_legacy_heuristic_pass2),
+            **({"create_export_zip": bool(create_export_zip)} if create_export_zip is not None else {}),
+            "auto_vlm_review": bool(auto_vlm_review),
+            "auto_vlm_gate_mode": str(auto_vlm_gate_mode or "smart").strip().lower(),
+            "auto_vlm_min_apply_conf": max(0.50, min(1.0, float(auto_vlm_min_apply_conf))),
+            "force_grayscale": bool(force_grayscale),
+            "grayscale_fallback": bool(grayscale_fallback),
         }
         if not request["asset_path"] and not request["raw_folder_path"]:
             raise ValueError("Inference needs asset_path or raw_folder_path.")
@@ -1289,6 +1527,7 @@ class SolarPVMCPService:
                                  module_type: str, asset_path: str | None = None,
                                  raw_folder_path: str | None = None,
                                  reflectance_map_path: str | None = None) -> dict[str, Any]:
+        """Execute detect from training job on ``SolarPVMCPService``."""
         if confirmed is not True:
             raise PermissionError("Inference requires explicit approval.")
         job_id = _safe_id(job_id, "job_id")
@@ -1306,6 +1545,7 @@ class SolarPVMCPService:
                                 "source_training_job_id", "source_model_id"))
 
     def cancel_job(self, job_id: str, *, confirmed: bool) -> dict[str, Any]:
+        """Execute cancel job on ``SolarPVMCPService``."""
         job_id = _safe_id(job_id, "job_id")
         if confirmed is not True:
             raise PermissionError("Cancelling a job requires an explicit confirmed=true approval from the MCP host user.")
@@ -1323,10 +1563,12 @@ class SolarPVMCPService:
         return _job_summary(payload)
 
     def get_active_batch_folder_job(self) -> dict[str, Any]:
+        """Execute get active batch folder job on ``SolarPVMCPService``."""
         payload = self.client.request("GET", "/api/v1/detect/batch-folder-job/active", tool="get_active_batch_folder_job")
         return _sanitize_mcp_value(payload) if isinstance(payload, dict) else {"active": False, "batch": None}
 
     def get_batch_folder_job_status(self, batch_id: str) -> dict[str, Any]:
+        """Execute get batch folder job status on ``SolarPVMCPService``."""
         safe_bid = _safe_id(batch_id, "batch_id")
         payload = self.client.request("GET", f"/api/v1/detect/batch-folder-job/{safe_bid}/status",
                                       tool="get_batch_folder_job_status", resource_id=safe_bid)
@@ -1340,6 +1582,7 @@ class SolarPVMCPService:
         skip_completed_same_issues: bool = True,
         selected_tif_paths: list[str] | None = None,
     ) -> dict[str, Any]:
+        """Execute start batch folder detection on ``SolarPVMCPService``."""
         if confirmed is not True:
             raise PermissionError("Batch Folder detection requires explicit host-user approval.")
         if use_saved_folders and not source_root:
@@ -1367,6 +1610,7 @@ class SolarPVMCPService:
         return _sanitize_mcp_value(payload) if isinstance(payload, dict) else {}
 
     def cancel_batch_folder_job(self, batch_id: str, *, confirmed: bool, mode: str = "after_current") -> dict[str, Any]:
+        """Execute cancel batch folder job on ``SolarPVMCPService``."""
         if confirmed is not True:
             raise PermissionError("Cancelling a Batch Folder job requires explicit host-user approval.")
         safe_bid = _safe_id(batch_id, "batch_id")
@@ -1380,6 +1624,7 @@ class SolarPVMCPService:
         self, job_id: str, detection_ids: list[str], *, confirmed: bool,
         status: str = "confirmed", excluded: bool | None = None, notes: str = "",
     ) -> dict[str, Any]:
+        """Execute bulk review detections on ``SolarPVMCPService``."""
         if confirmed is not True:
             raise PermissionError("Bulk review requires explicit host-user approval.")
         safe_jid = _safe_id(job_id, "job_id")
@@ -1402,6 +1647,7 @@ class SolarPVMCPService:
         return _select(payload, ("job_id", "status", "excluded", "updated_count", "skipped_count", "active_detection_count"))
 
     def get_missed_diagnostics_log(self, job_id: str) -> dict[str, Any]:
+        """Execute get missed diagnostics log on ``SolarPVMCPService``."""
         safe_jid = _safe_id(job_id, "job_id")
         payload = self.client.request("GET", f"/api/v1/detect/{safe_jid}/missed-diagnostics-log",
                                       tool="get_missed_diagnostics_log", resource_id=safe_jid)
@@ -1434,14 +1680,17 @@ class SolarPVMCPService:
         return bool(self.read_settings_mcp_policy().get("unattended_local", False))
 
     def get_vlm_training_status(self) -> dict[str, Any]:
+        """Execute get vlm training status on ``SolarPVMCPService``."""
         payload = self.client.request("GET", "/api/v1/train/vlm/status", tool="get_vlm_training_status")
         return _sanitize_mcp_value(payload) if isinstance(payload, dict) else {}
 
     def get_vlm_learning_insights(self) -> dict[str, Any]:
+        """Execute get vlm learning insights on ``SolarPVMCPService``."""
         payload = self.client.request("GET", "/api/v1/train/vlm/learning-insights", tool="get_vlm_learning_insights")
         return _sanitize_mcp_value(payload) if isinstance(payload, dict) else {}
 
     def prepare_vlm_training(self, config: dict[str, Any] | None = None, *, confirmed: bool) -> dict[str, Any]:
+        """Execute prepare vlm training on ``SolarPVMCPService``."""
         if confirmed is not True:
             raise PermissionError("Preparing VLM training workspace requires confirmed=true approval.")
         payload = self.client.request(
@@ -1452,6 +1701,7 @@ class SolarPVMCPService:
         return _sanitize_mcp_value(payload) if isinstance(payload, dict) else {}
 
     def start_vlm_training(self, config: dict[str, Any] | None = None, *, confirmed: bool) -> dict[str, Any]:
+        """Execute start vlm training on ``SolarPVMCPService``."""
         if confirmed is not True:
             raise PermissionError("Starting VLM LoRA/QLoRA fine-tuning requires confirmed=true approval.")
         payload = self.client.request(
@@ -1462,6 +1712,7 @@ class SolarPVMCPService:
         return _sanitize_mcp_value(payload) if isinstance(payload, dict) else {}
 
     def build_vlm_ollama_model(self, config: dict[str, Any] | None = None, *, confirmed: bool) -> dict[str, Any]:
+        """Execute build vlm ollama model on ``SolarPVMCPService``."""
         if confirmed is not True:
             raise PermissionError("Building an Ollama VLM domain model requires confirmed=true approval.")
         payload = self.client.request(
@@ -1472,6 +1723,7 @@ class SolarPVMCPService:
         return _sanitize_mcp_value(payload) if isinstance(payload, dict) else {}
 
     def cancel_vlm_training(self, *, confirmed: bool) -> dict[str, Any]:
+        """Execute cancel vlm training on ``SolarPVMCPService``."""
         if confirmed is not True:
             raise PermissionError("Cancelling VLM training requires confirmed=true approval.")
         payload = self.client.request(
@@ -1481,6 +1733,7 @@ class SolarPVMCPService:
         return _sanitize_mcp_value(payload) if isinstance(payload, dict) else {}
 
     def install_vlm_lora_deps(self, *, confirmed: bool) -> dict[str, Any]:
+        """Execute install vlm lora deps on ``SolarPVMCPService``."""
         if confirmed is not True:
             raise PermissionError("Installing VLM LoRA dependencies requires confirmed=true approval.")
         payload = self.client.request(
@@ -1523,10 +1776,12 @@ class SolarPVMCPService:
         return _sanitize_mcp_value(payload) if isinstance(payload, dict) else {}
 
     def get_gpu_status(self) -> dict[str, Any]:
+        """Execute get gpu status on ``SolarPVMCPService``."""
         payload = self.client.request("GET", "/api/v1/system/gpu-status", tool="get_gpu_status")
         return _sanitize_mcp_value(payload) if isinstance(payload, dict) else {}
 
     def inspect_dataset(self, dataset_path: str, *, verify_images: bool = True, max_images: int = 10000) -> dict[str, Any]:
+        """Execute inspect dataset on ``SolarPVMCPService``."""
         payload = self.client.request(
             "POST",
             "/api/v1/dataset/inspect",
@@ -1540,6 +1795,7 @@ class SolarPVMCPService:
         return _sanitize_mcp_value(payload) if isinstance(payload, dict) else {}
 
     def prepare_vlm_dataset_from_yolo(self, config: dict[str, Any], *, confirmed: bool) -> dict[str, Any]:
+        """Execute prepare vlm dataset from yolo on ``SolarPVMCPService``."""
         if confirmed is not True:
             raise PermissionError("Preparing a VLM dataset from YOLO-OBB annotations requires confirmed=true approval.")
         payload = self.client.request(
@@ -1552,6 +1808,7 @@ class SolarPVMCPService:
         return _sanitize_mcp_value(payload) if isinstance(payload, dict) else {}
 
     def test_model(self, config: dict[str, Any]) -> dict[str, Any]:
+        """Execute test model on ``SolarPVMCPService``."""
         payload = self.client.request(
             "POST",
             "/api/v1/train/vlm/evaluate",
@@ -1561,6 +1818,7 @@ class SolarPVMCPService:
         return _sanitize_mcp_value(payload) if isinstance(payload, dict) else {}
 
     def compare_models(self, config: dict[str, Any]) -> dict[str, Any]:
+        """Execute compare models on ``SolarPVMCPService``."""
         payload = self.client.request(
             "POST",
             "/api/v1/models/compare",
@@ -1570,6 +1828,7 @@ class SolarPVMCPService:
         return _sanitize_mcp_value(payload) if isinstance(payload, dict) else {}
 
     def export_model(self, config: dict[str, Any], *, confirmed: bool) -> dict[str, Any]:
+        """Execute export model on ``SolarPVMCPService``."""
         if confirmed is not True:
             raise PermissionError("Exporting a model requires confirmed=true approval.")
         payload = self.client.request(
@@ -1582,6 +1841,7 @@ class SolarPVMCPService:
         return _sanitize_mcp_value(payload) if isinstance(payload, dict) else {}
 
     def register_model(self, config: dict[str, Any], *, confirmed: bool) -> dict[str, Any]:
+        """Execute register model on ``SolarPVMCPService``."""
         if confirmed is not True:
             raise PermissionError("Registering a model requires confirmed=true approval.")
         payload = self.client.request(
@@ -1594,10 +1854,12 @@ class SolarPVMCPService:
         return _sanitize_mcp_value(payload) if isinstance(payload, dict) else {}
 
     def get_scheduler_status(self) -> dict[str, Any]:
+        """Execute get scheduler status on ``SolarPVMCPService``."""
         payload = self.client.request("GET", "/api/v1/train/scheduler/status", tool="get_scheduler_status")
         return _sanitize_mcp_value(payload) if isinstance(payload, dict) else {}
 
     def intervene_scheduler_copilot(self, *, reason: str, confirmed: bool) -> dict[str, Any]:
+        """Execute intervene scheduler copilot on ``SolarPVMCPService``."""
         if confirmed is not True:
             raise PermissionError("Human Intervention requires confirmed=true approval.")
         payload = self.client.request(
@@ -1610,6 +1872,7 @@ class SolarPVMCPService:
         return _sanitize_mcp_value(payload) if isinstance(payload, dict) else {}
 
     def add_scheduler_run(self, config: dict[str, Any], *, confirmed: bool) -> dict[str, Any]:
+        """Execute add scheduler run on ``SolarPVMCPService``."""
         if confirmed is not True:
             raise PermissionError("Adding a sequential training run requires confirmed=true approval.")
         payload = self.client.request(
@@ -1622,6 +1885,7 @@ class SolarPVMCPService:
         return _sanitize_mcp_value(payload) if isinstance(payload, dict) else {}
 
     def start_training_scheduler(self, config: dict[str, Any], *, confirmed: bool) -> dict[str, Any]:
+        """Execute start training scheduler on ``SolarPVMCPService``."""
         if confirmed is not True:
             raise PermissionError("Starting the sequential training scheduler requires confirmed=true approval.")
         payload = self.client.request(
@@ -1634,6 +1898,7 @@ class SolarPVMCPService:
         return _sanitize_mcp_value(payload) if isinstance(payload, dict) else {}
 
     def stop_training_scheduler(self, *, cancel_active_job: bool = False, confirmed: bool) -> dict[str, Any]:
+        """Execute stop training scheduler on ``SolarPVMCPService``."""
         if confirmed is not True:
             raise PermissionError("Stopping the sequential training scheduler requires confirmed=true approval.")
         payload = self.client.request(
@@ -1646,6 +1911,7 @@ class SolarPVMCPService:
         return _sanitize_mcp_value(payload) if isinstance(payload, dict) else {}
 
     def skip_scheduler_run(self, *, confirmed: bool) -> dict[str, Any]:
+        """Execute skip scheduler run on ``SolarPVMCPService``."""
         if confirmed is not True:
             raise PermissionError("Skipping the active scheduled run requires confirmed=true approval.")
         payload = self.client.request(
@@ -1658,10 +1924,12 @@ class SolarPVMCPService:
         return _sanitize_mcp_value(payload) if isinstance(payload, dict) else {}
 
     def get_settings(self) -> dict[str, Any]:
+        """Execute get settings on ``SolarPVMCPService``."""
         payload = self.client.request("GET", "/api/v1/settings", tool="get_settings")
         return _sanitize_mcp_value(payload) if isinstance(payload, dict) else {}
 
     def update_settings(self, values: dict[str, Any], *, confirmed: bool) -> dict[str, Any]:
+        """Execute update settings on ``SolarPVMCPService``."""
         if confirmed is not True:
             raise PermissionError("Updating application settings requires confirmed=true approval.")
         ai_sec = (values or {}).get("AI_COPILOT") if isinstance(values, dict) else None
@@ -1676,10 +1944,12 @@ class SolarPVMCPService:
         return _sanitize_mcp_value(payload) if isinstance(payload, dict) else {}
 
     def get_ui_state(self) -> dict[str, Any]:
+        """Execute get ui state on ``SolarPVMCPService``."""
         payload = self.client.request("GET", "/api/v1/ui-state", tool="get_ui_state")
         return _sanitize_mcp_value(payload) if isinstance(payload, dict) else {}
 
     def update_ui_state(self, state_patch: dict[str, Any], *, confirmed: bool) -> dict[str, Any]:
+        """Execute update ui state on ``SolarPVMCPService``."""
         if confirmed is not True:
             raise PermissionError("Updating UI state requires confirmed=true approval.")
         payload = self.client.request(
@@ -1688,6 +1958,7 @@ class SolarPVMCPService:
         return _sanitize_mcp_value(payload) if isinstance(payload, dict) else {}
 
     def create_project(self, name: str, settings_doc: dict[str, Any] | None = None, *, confirmed: bool) -> dict[str, Any]:
+        """Execute create project on ``SolarPVMCPService``."""
         if confirmed is not True:
             raise PermissionError("Creating a project requires confirmed=true approval.")
         payload = self.client.request(
@@ -1700,10 +1971,12 @@ class SolarPVMCPService:
         return _sanitize_mcp_value(payload) if isinstance(payload, dict) else {}
 
     def list_models(self) -> dict[str, Any]:
+        """Execute list models on ``SolarPVMCPService``."""
         payload = self.client.request("GET", "/api/v1/models", tool="list_models")
         return _sanitize_mcp_value(payload) if isinstance(payload, dict) else {"models": _sanitize_mcp_value(payload)}
 
     def set_active_model(self, model_path: str, *, confirmed: bool) -> dict[str, Any]:
+        """Execute set active model on ``SolarPVMCPService``."""
         if confirmed is not True:
             raise PermissionError("Changing the active inference model requires confirmed=true approval.")
         payload = self.client.request(
@@ -1716,6 +1989,7 @@ class SolarPVMCPService:
         return _sanitize_mcp_value(payload) if isinstance(payload, dict) else {}
 
     def save_scheduler_lists(self, lists_payload: list[dict[str, Any]], *, confirmed: bool) -> dict[str, Any]:
+        """Execute save scheduler lists on ``SolarPVMCPService``."""
         if confirmed is not True:
             raise PermissionError("Saving sequential run lists requires confirmed=true approval.")
         payload = self.client.request(
@@ -1727,20 +2001,32 @@ class SolarPVMCPService:
         )
         return _sanitize_mcp_value(payload) if isinstance(payload, dict) else {}
 
-    def resume_scheduler_copilot(self, *, confirmed: bool) -> dict[str, Any]:
+    def resume_scheduler_copilot(self, *, confirmed: bool, resume_interrupted_queue: bool = False) -> dict[str, Any]:
+        """Execute resume scheduler copilot on ``SolarPVMCPService``."""
         if confirmed is not True:
             raise PermissionError("Resuming Autonomous Copilot requires confirmed=true approval.")
-        payload = self.client.request(
-            "POST", "/api/v1/train/scheduler/copilot/resume", payload={}, tool="resume_scheduler_copilot", sensitive=True,
-        )
+        if resume_interrupted_queue:
+            payload = self.client.request(
+                "POST",
+                "/api/v1/train/scheduler/resume-interrupted",
+                payload={"reattach_copilot": True},
+                tool="resume_scheduler_copilot",
+                sensitive=True,
+            )
+        else:
+            payload = self.client.request(
+                "POST", "/api/v1/train/scheduler/copilot/resume", payload={}, tool="resume_scheduler_copilot", sensitive=True,
+            )
         return _sanitize_mcp_value(payload) if isinstance(payload, dict) else {}
 
     def list_vlm_rag_rules(self, project_id: str | None = None) -> dict[str, Any]:
+        """Execute list vlm rag rules on ``SolarPVMCPService``."""
         qp = {"project_id": _safe_id(project_id, "project_id")} if project_id else None
         payload = self.client.request("GET", "/api/v1/vlm/rag/rules", tool="list_vlm_rag_rules", query_params=qp)
         return _sanitize_mcp_value(payload) if isinstance(payload, dict) else {"rules": _sanitize_mcp_value(payload)}
 
     def save_vlm_rag_rule(self, rule_payload: dict[str, Any], *, confirmed: bool) -> dict[str, Any]:
+        """Execute save vlm rag rule on ``SolarPVMCPService``."""
         if confirmed is not True:
             raise PermissionError("Saving a VLM RAG rule requires confirmed=true approval.")
         payload = self.client.request(
@@ -1749,6 +2035,7 @@ class SolarPVMCPService:
         return _sanitize_mcp_value(payload) if isinstance(payload, dict) else {}
 
     def delete_vlm_rag_rule(self, rule_id: str, *, project_id: str | None = None, confirmed: bool) -> dict[str, Any]:
+        """Execute delete vlm rag rule on ``SolarPVMCPService``."""
         if confirmed is not True:
             raise PermissionError("Deleting a VLM RAG rule requires confirmed=true approval.")
         safe_rid = _safe_id(rule_id, "rule_id")
@@ -1759,11 +2046,13 @@ class SolarPVMCPService:
         return _sanitize_mcp_value(payload) if isinstance(payload, dict) else {}
 
     def list_training_feedback(self, project_id: str | None = None) -> dict[str, Any]:
+        """Execute list training feedback on ``SolarPVMCPService``."""
         qp = {"project_id": _safe_id(project_id, "project_id")} if project_id else None
         payload = self.client.request("GET", "/api/v1/train/feedback", tool="list_training_feedback", query_params=qp)
         return _sanitize_mcp_value(payload) if isinstance(payload, dict) else {}
 
     def clear_training_feedback(self, pools: list[str], *, project_id: str | None = None, confirmed: bool) -> dict[str, Any]:
+        """Execute clear training feedback on ``SolarPVMCPService``."""
         if confirmed is not True:
             raise PermissionError("Clearing training feedback pools requires confirmed=true approval.")
         body: dict[str, Any] = {"pools": [str(p).strip() for p in pools if str(p).strip()]}
@@ -1775,6 +2064,7 @@ class SolarPVMCPService:
         return _sanitize_mcp_value(payload) if isinstance(payload, dict) else {}
 
     def run_all_tests(self, *, filter_expr: str | None = None, confirmed: bool) -> dict[str, Any]:
+        """Execute run all tests on ``SolarPVMCPService``."""
         if confirmed is not True:
             raise PermissionError("Running the full test suite requires confirmed=true approval.")
         body = {"filter_expr": filter_expr} if filter_expr else {}
@@ -1782,6 +2072,7 @@ class SolarPVMCPService:
         return _sanitize_mcp_value(payload) if isinstance(payload, dict) else {}
 
     def get_test_runner_status(self) -> dict[str, Any]:
+        """Execute get test runner status on ``SolarPVMCPService``."""
         payload = self.client.request("GET", "/api/v1/tests/status", tool="get_test_runner_status")
         return _sanitize_mcp_value(payload) if isinstance(payload, dict) else {}
 
@@ -1817,23 +2108,42 @@ class SolarPVMCPService:
         )
         return _sanitize_mcp_value(res) if isinstance(res, dict) else {"result": _sanitize_mcp_value(res)}
 
-    def write_data_file(self, folder_key: str, relative_path: str, content: str, *, confirmed: bool) -> dict[str, Any]:
+    def write_data_file(
+        self,
+        folder_key: str,
+        relative_path: str,
+        content: str | None = None,
+        *,
+        search_text: str | None = None,
+        replace_text: str | None = None,
+        replace_all: bool = False,
+        confirmed: bool,
+    ) -> dict[str, Any]:
+        """Execute write data file on ``SolarPVMCPService``."""
         if confirmed is not True:
             raise PermissionError("Writing data files requires full MCP connector approval.")
+        body: dict[str, Any] = {
+            "folder_key": str(folder_key or "").strip(),
+            "relative_path": _bounded_text(relative_path, "relative_path", maximum=500),
+            "replace_all": bool(replace_all),
+        }
+        if content is not None:
+            body["content"] = str(content)
+        if search_text is not None:
+            body["search_text"] = str(search_text)
+        if replace_text is not None:
+            body["replace_text"] = str(replace_text)
         res = self.client.request(
             "POST",
             "/api/v1/system/mcp-data/write-file",
-            payload={
-                "folder_key": str(folder_key or "").strip(),
-                "relative_path": _bounded_text(relative_path, "relative_path", maximum=500),
-                "content": str(content),
-            },
+            payload=body,
             tool="write_data_file",
             sensitive=True,
         )
         return _sanitize_mcp_value(res) if isinstance(res, dict) else {}
 
     def read_source_file(self, relative_path: str, *, start_line: int = 1, end_line: int = 400, confirmed: bool) -> dict[str, Any]:
+        """Execute read source file on ``SolarPVMCPService``."""
         if confirmed is not True:
             raise PermissionError("Reading application source requires full MCP connector approval.")
         res = self.client.request(
@@ -1859,6 +2169,7 @@ class SolarPVMCPService:
         replace_all: bool = False,
         confirmed: bool,
     ) -> dict[str, Any]:
+        """Execute edit source file on ``SolarPVMCPService``."""
         if confirmed is not True:
             raise PermissionError("Editing application source requires full MCP connector approval.")
         body: dict[str, Any] = {
@@ -1881,6 +2192,7 @@ class SolarPVMCPService:
         return _sanitize_mcp_value(res) if isinstance(res, dict) else {}
 
     def delete_source_file(self, relative_path: str, *, confirmed: bool) -> dict[str, Any]:
+        """Execute delete source file on ``SolarPVMCPService``."""
         if confirmed is not True:
             raise PermissionError("Deleting application source requires full MCP connector approval.")
         res = self.client.request(
@@ -1893,6 +2205,7 @@ class SolarPVMCPService:
         return _sanitize_mcp_value(res) if isinstance(res, dict) else {}
 
     def reload_workers(self, *, force: bool = False, confirmed: bool) -> dict[str, Any]:
+        """Execute reload workers on ``SolarPVMCPService``."""
         if confirmed is not True:
             raise PermissionError("Reloading worker processes requires full MCP connector approval.")
         res = self.client.request(
@@ -1905,6 +2218,7 @@ class SolarPVMCPService:
         return _sanitize_mcp_value(res) if isinstance(res, dict) else {}
 
     def apply_settings_preset(self, preset_name: str, *, confirmed: bool) -> dict[str, Any]:
+        """Execute apply settings preset on ``SolarPVMCPService``."""
         if confirmed is not True:
             raise PermissionError("Applying a settings preset requires confirmed=true approval.")
         safe_preset = _safe_id(preset_name, "preset_name")
@@ -1919,6 +2233,7 @@ class SolarPVMCPService:
         return _sanitize_mcp_value(res) if isinstance(res, dict) else {}
 
     def delete_training_run(self, run_name: str, *, confirmed: bool) -> dict[str, Any]:
+        """Execute delete training run on ``SolarPVMCPService``."""
         if confirmed is not True:
             raise PermissionError("Deleting a training run requires confirmed=true approval.")
         safe_rn = _safe_metrics_run_name(run_name)
@@ -1932,6 +2247,7 @@ class SolarPVMCPService:
         return _sanitize_mcp_value(res) if isinstance(res, dict) else {}
 
     def delete_data_file(self, folder_key: str, relative_path: str, *, confirmed: bool) -> dict[str, Any]:
+        """Execute delete data file on ``SolarPVMCPService``."""
         if confirmed is not True:
             raise PermissionError("Deleting data files requires full MCP connector approval.")
         res = self.client.request(
@@ -1947,6 +2263,7 @@ class SolarPVMCPService:
         return _sanitize_mcp_value(res) if isinstance(res, dict) else {}
 
     def list_source_files(self, *, subpath: str = "", limit: int = 300, confirmed: bool) -> dict[str, Any]:
+        """Execute list source files on ``SolarPVMCPService``."""
         if confirmed is not True:
             raise PermissionError("Listing application source files requires full MCP connector approval.")
         res = self.client.request(
@@ -1959,6 +2276,7 @@ class SolarPVMCPService:
         return _sanitize_mcp_value(res) if isinstance(res, dict) else {}
 
     def search_source(self, query: str, *, subpath: str = "thermoai", max_matches: int = 60, case_sensitive: bool = False, confirmed: bool) -> dict[str, Any]:
+        """Execute search source on ``SolarPVMCPService``."""
         if confirmed is not True:
             raise PermissionError("Searching application source requires full MCP connector approval.")
         res = self.client.request(
@@ -1976,6 +2294,7 @@ class SolarPVMCPService:
         return _sanitize_mcp_value(res) if isinstance(res, dict) else {}
 
     def get_system_logs(self, *, lines: int = 200) -> dict[str, Any]:
+        """Execute get system logs on ``SolarPVMCPService``."""
         res = self.client.request(
             "GET",
             "/api/v1/system/logs",
@@ -1985,6 +2304,7 @@ class SolarPVMCPService:
         return _sanitize_mcp_value(res) if isinstance(res, dict) else {"logs": _sanitize_mcp_value(res)}
 
     def get_worker_logs(self, *, kind: str = "train", lines: int = 200) -> dict[str, Any]:
+        """Execute get worker logs on ``SolarPVMCPService``."""
         safe_kind = str(kind or "train").strip().lower()
         if safe_kind not in {"train", "detect", "missed"}:
             safe_kind = "train"
@@ -1997,6 +2317,7 @@ class SolarPVMCPService:
         return _sanitize_mcp_value(res) if isinstance(res, dict) else {"logs": _sanitize_mcp_value(res)}
 
     def get_training_log(self, *, run_name: str | None = None, job_id: str | None = None, lines: int = 200) -> dict[str, Any]:
+        """Execute get training log on ``SolarPVMCPService``."""
         qp: dict[str, Any] = {}
         if run_name:
             qp["run_name"] = _safe_metrics_run_name(run_name)
@@ -2120,6 +2441,12 @@ def resolve_mcp_transport_config(argv: list[str] | None = None) -> dict[str, Any
         default=os.environ.get("SOLARPV_MCP_ALLOW_REMOTE", "").strip().casefold() in {"1", "true", "yes", "on"},
         help="Explicitly allow binding HTTP MCP transport to a non-loopback address (use behind HTTPS/OAuth/Cloudflare Tunnel).",
     )
+    parser.add_argument(
+        "--keepalive-seconds",
+        type=float,
+        default=resolve_mcp_keepalive_interval_seconds(),
+        help="Periodic MCP keepalive progress heartbeat interval in seconds during long tool calls (default: 15.0).",
+    )
     args = parser.parse_args(argv if argv is not None else [])
     transport = str(args.transport or "stdio").strip().lower()
     host = str(args.host or "127.0.0.1").strip()
@@ -2140,6 +2467,7 @@ def resolve_mcp_transport_config(argv: list[str] | None = None) -> dict[str, Any
         "streamable_http_path": http_path,
         "stateless_http": bool(args.stateless_http),
         "allow_remote": bool(args.allow_remote),
+        "keepalive_seconds": resolve_mcp_keepalive_interval_seconds(args.keepalive_seconds),
     }
 
 
@@ -2180,7 +2508,7 @@ def create_mcp_server(
         client_obj = getattr(service, "client", None)
         api_url = getattr(client_obj, "api_url", "") or getattr(client_obj, "base_url", "")
         s_pol = (
-            service.read_settings_mcp_policy()
+            await asyncio.to_thread(service.read_settings_mcp_policy)
             if hasattr(service, "read_settings_mcp_policy")
             else {"mode": "off", "unattended_local": False, "allow_remote": False}
         )
@@ -2243,17 +2571,17 @@ def create_mcp_server(
         return pol
 
     @server.tool()
-    def solarpv_health() -> dict[str, Any]:
+    async def solarpv_health() -> dict[str, Any]:
         """Read the health/version contract of the configured SolarPV API."""
-        return service.health()
+        return await asyncio.to_thread(service.health)
 
     @server.tool()
-    def solarpv_get_mcp_policy() -> dict[str, Any]:
+    async def solarpv_get_mcp_policy() -> dict[str, Any]:
         """Read whether optional loopback-only MCP auto-approval is off, scoped, or full."""
         client_obj = getattr(service, "client", None)
         api_url = getattr(client_obj, "api_url", "") or getattr(client_obj, "base_url", "")
         s_pol = (
-            service.read_settings_mcp_policy()
+            await asyncio.to_thread(service.read_settings_mcp_policy)
             if hasattr(service, "read_settings_mcp_policy")
             else {"mode": "off", "unattended_local": False, "allow_remote": False}
         )
@@ -2274,70 +2602,70 @@ def create_mcp_server(
         }
 
     @server.tool()
-    def solarpv_get_saved_workspace_status() -> dict[str, Any]:
+    async def solarpv_get_saved_workspace_status() -> dict[str, Any]:
         """Check whether TrainingInputFolder, TestingDataFolder, DetectInputFolder, WeightsFolder, and BaseModel are saved in web-app settings (returns booleans and folder names only)."""
-        return service.get_saved_workspace_status()
+        return await asyncio.to_thread(service.get_saved_workspace_status)
 
     @server.tool()
-    def solarpv_list_training_runs(mode: str = "all") -> list[dict[str, Any]]:
+    async def solarpv_list_training_runs(mode: str = "all") -> list[dict[str, Any]]:
         """List standard and/or sequential training runs (`mode`: 'all', 'standard', or 'sequential') with stage counts and final metrics."""
-        return service.list_training_runs(mode=mode)
+        return await asyncio.to_thread(service.list_training_runs, mode=mode)
 
     @server.tool()
-    def solarpv_get_live_training_metrics() -> dict[str, Any]:
+    async def solarpv_get_live_training_metrics() -> dict[str, Any]:
         """Read current training telemetry without changing the job."""
-        return service.get_live_training_metrics()
+        return await asyncio.to_thread(service.get_live_training_metrics)
 
     @server.tool()
-    def solarpv_get_training_metrics(run_name: str, max_epochs: int = 100,
+    async def solarpv_get_training_metrics(run_name: str, max_epochs: int = 100,
                                      stage_index: int | None = None) -> dict[str, Any]:
         """Read normal or sequential per-stage training metrics, loss curves, and consolidated Hotspot/Cell Failure classwise accuracy."""
-        return service.get_training_metrics(run_name, max_epochs, stage_index=stage_index)
+        return await asyncio.to_thread(service.get_training_metrics, run_name, max_epochs, stage_index=stage_index)
 
     @server.tool()
-    def solarpv_list_projects() -> list[dict[str, Any]]:
+    async def solarpv_list_projects() -> list[dict[str, Any]]:
         """List up to 100 SolarPV projects using path-free summary fields."""
-        return service.list_projects()
+        return await asyncio.to_thread(service.list_projects)
 
     @server.tool()
-    def solarpv_get_project_summary(project_id: str) -> dict[str, Any]:
+    async def solarpv_get_project_summary(project_id: str) -> dict[str, Any]:
         """Return project-level run and detection summary statistics."""
-        return service.get_project_summary(project_id)
+        return await asyncio.to_thread(service.get_project_summary, project_id)
 
     @server.tool()
-    def solarpv_get_accelerator_queue(limit: int = 100) -> dict[str, Any]:
+    async def solarpv_get_accelerator_queue(limit: int = 100) -> dict[str, Any]:
         """Inspect the bounded GPU/accelerator queue status."""
-        return service.get_accelerator_queue(limit=limit)
+        return await asyncio.to_thread(service.get_accelerator_queue, limit=limit)
 
     @server.tool()
-    def solarpv_head_object(uri: str) -> dict[str, Any]:
+    async def solarpv_head_object(uri: str) -> dict[str, Any]:
         """Inspect metadata for a local, s3://, or gs:// object URI."""
-        return service.head_object(uri)
+        return await asyncio.to_thread(service.head_object, uri)
 
     @server.tool()
-    def solarpv_list_datasets(project_id: str) -> list[dict[str, Any]]:
+    async def solarpv_list_datasets(project_id: str) -> list[dict[str, Any]]:
         """List up to 100 registered datasets for a project; local file paths are omitted."""
-        return service.list_datasets(project_id)
+        return await asyncio.to_thread(service.list_datasets, project_id)
 
     @server.tool()
-    def solarpv_list_jobs(project_id: str) -> list[dict[str, Any]]:
+    async def solarpv_list_jobs(project_id: str) -> list[dict[str, Any]]:
         """List up to 100 persisted jobs for a project without request/result payloads."""
-        return service.list_jobs(project_id)
+        return await asyncio.to_thread(service.list_jobs, project_id)
 
     @server.tool()
-    def solarpv_get_job_status(job_id: str) -> dict[str, Any]:
+    async def solarpv_get_job_status(job_id: str) -> dict[str, Any]:
         """Read a compact job status/progress summary."""
-        return service.get_job_status(job_id)
+        return await asyncio.to_thread(service.get_job_status, job_id)
 
     @server.tool()
-    def solarpv_get_inference_summary(job_id: str) -> dict[str, Any]:
+    async def solarpv_get_inference_summary(job_id: str) -> dict[str, Any]:
         """Read a compact inference result summary without detections or imagery."""
-        return service.get_inference_summary(job_id)
+        return await asyncio.to_thread(service.get_inference_summary, job_id)
 
     @server.tool()
-    def solarpv_list_visual_patterns(job_id: str) -> dict[str, Any]:
+    async def solarpv_list_visual_patterns(job_id: str) -> dict[str, Any]:
         """List saved visual patterns for the inference job's project."""
-        return service.list_visual_patterns(job_id)
+        return await asyncio.to_thread(service.list_visual_patterns, job_id)
 
     @server.tool()
     async def solarpv_delete_visual_pattern(ctx: Context, job_id: str, pattern_id: str) -> dict[str, Any]:
@@ -2347,7 +2675,7 @@ def create_mcp_server(
         if not await _approved(ctx, f"Delete saved visual pattern {safe_pat} from the project for job {safe_job}?", tool="delete_visual_pattern", resource_id=safe_pat):
             _record_declined("delete_visual_pattern", safe_pat)
             return {"status": "cancelled"}
-        return service.delete_visual_pattern(safe_job, safe_pat, confirmed=True)
+        return await asyncio.to_thread(service.delete_visual_pattern, safe_job, safe_pat, confirmed=True)
 
     @server.tool()
     async def solarpv_save_visual_pattern(ctx: Context, job_id: str, detection_ids: list[str],
@@ -2366,7 +2694,7 @@ def create_mcp_server(
         if not await _approved(ctx, f"Save project visual pattern {name!r} from job {job_id}, references {', '.join(detection_ids)}, target model class {target_class_index}? Description: {description}", tool="save_visual_pattern", resource_id=job_id):
             _record_declined("save_visual_pattern", job_id)
             return {"status": "cancelled"}
-        return service.save_visual_pattern(job_id, detection_ids, name, description,
+        return await asyncio.to_thread(service.save_visual_pattern, job_id, detection_ids, name, description,
                                            confirmed=True, target_class_index=target_class_index)
 
     @server.tool()
@@ -2385,7 +2713,7 @@ def create_mcp_server(
         if not await _approved(ctx, f"Add missed issue to job {job_id}, image {_display_basename(asset_path)}, model class {class_index}, polygon {polygon}? This also saves reviewed training feedback.", tool="add_detection", resource_id=job_id):
             _record_declined("add_detection", job_id)
             return {"status": "cancelled"}
-        return service.add_review_detection(job_id, asset_path, class_index, polygon, confirmed=True, notes=notes)
+        return await asyncio.to_thread(service.add_review_detection, job_id, asset_path, class_index, polygon, confirmed=True, notes=notes)
 
     @server.tool()
     async def solarpv_batch_reclassify_detections(ctx: Context, job_id: str, conversation_id: str,
@@ -2413,7 +2741,7 @@ def create_mcp_server(
         if not await _approved(ctx, f"Apply {len(changes)} VLM-proposed corrections to job {job_id}, proposal {proposal_id}? Model class transitions: {summary}", tool="batch_reclassify_detections", resource_id=job_id):
             _record_declined("batch_reclassify_detections", job_id)
             return {"status": "cancelled"}
-        return service.batch_review_detections(job_id, conversation_id, proposal_id, changes, confirmed=True)
+        return await asyncio.to_thread(service.batch_review_detections, job_id, conversation_id, proposal_id, changes, confirmed=True)
 
     @server.tool()
     async def solarpv_reclassify_detection(ctx: Context, job_id: str, detection_id: str,
@@ -2426,7 +2754,7 @@ def create_mcp_server(
         if not await _approved(ctx, f"Reclassify detection {detection_id} in job {job_id} to model class {class_index}?", tool="reclassify_detection", resource_id=job_id):
             _record_declined("reclassify_detection", job_id)
             return {"status": "cancelled"}
-        return service.mutate_review_detection(job_id, detection_id, confirmed=True, class_index=class_index)
+        return await asyncio.to_thread(service.mutate_review_detection, job_id, detection_id, confirmed=True, class_index=class_index)
 
     @server.tool()
     async def solarpv_remove_detection(ctx: Context, job_id: str, detection_id: str) -> dict[str, Any]:
@@ -2436,7 +2764,7 @@ def create_mcp_server(
         if not await _approved(ctx, f"Exclude detection {detection_id} from job {job_id} and its downstream results?", tool="remove_detection", resource_id=job_id):
             _record_declined("remove_detection", job_id)
             return {"status": "cancelled"}
-        return service.mutate_review_detection(job_id, detection_id, confirmed=True)
+        return await asyncio.to_thread(service.mutate_review_detection, job_id, detection_id, confirmed=True)
 
     @server.tool()
     async def solarpv_analyze_review_crops(ctx: Context, job_id: str, detection_ids: list[str],
@@ -2451,15 +2779,15 @@ def create_mcp_server(
         if not await _approved(ctx, f"Send {len(detection_ids)} selected detection crops from job {safe_job} to the configured VLM provider for analysis? No detections will be changed.", tool="analyze_review_crops", resource_id=safe_job):
             _record_declined("analyze_review_crops", safe_job)
             return {"status": "cancelled", "message": "Crop sharing was not approved."}
-        return service.analyze_review_crops(safe_job, detection_ids, instruction,
+        return await asyncio.to_thread(service.analyze_review_crops, safe_job, detection_ids, instruction,
                                             confirmed=True, pattern_id=pattern_id)
 
     @server.tool()
-    def solarpv_list_detections(job_id: str, limit: int = 100,
+    async def solarpv_list_detections(job_id: str, limit: int = 100,
                                 cursor: str | None = None, model_index: int | None = None,
                                 review_status: str | None = None) -> dict[str, Any]:
         """List active detections from a completed job (filterable by review_status='needs_review'); use next_cursor for subsequent pages."""
-        return service.list_detections(job_id, limit=limit, cursor=cursor, model_index=model_index, review_status=review_status)
+        return await asyncio.to_thread(service.list_detections, job_id, limit=limit, cursor=cursor, model_index=model_index, review_status=review_status)
 
     @server.tool()
     async def solarpv_start_make_data(
@@ -2473,12 +2801,12 @@ def create_mcp_server(
         if not await _approved(ctx, f"Create a training dataset from {name} and its GeoJSON? This writes training tiles to the configured API data folder.", tool="start_make_data"):
             _record_declined("start_make_data")
             return {"status": "cancelled", "message": "User did not approve Make Data."}
-        return service.start_make_data(
+        return await run_with_mcp_keepalive(ctx, lambda: service.start_make_data(
             confirmed=True, tif_path=tif_path, geojson_path=geojson_path,
             out_dir=out_dir, module_type=module_type, tile_width=tile_width,
             tile_height=tile_height, overlap=overlap, min_area_px=min_area_px,
             geojson_crs=geojson_crs, create_grayscale_mirror=create_grayscale_mirror,
-        )
+        ), keepalive_label="start_make_data")
 
     @server.tool()
     async def solarpv_start_batch_make_data(
@@ -2494,14 +2822,14 @@ def create_mcp_server(
         if not await _approved(ctx, f"Build independently georeferenced training datasets from {source}?", tool="start_batch_make_data"):
             _record_declined("start_batch_make_data")
             return {"status": "cancelled", "message": "User did not approve batch Make Data."}
-        return service.start_batch_make_data(
+        return await run_with_mcp_keepalive(ctx, lambda: service.start_batch_make_data(
             confirmed=True, source_root=source_root, out_dir=out_dir,
             module_type=module_type, master_geojson_path=master_geojson_path,
             allow_folder_master_geojson=allow_folder_master_geojson,
             map_selected_classes_to_hotspot=map_selected_classes_to_hotspot,
             tile_width=tile_width, tile_height=tile_height, overlap=overlap, min_area_px=min_area_px,
             geojson_crs=geojson_crs, create_grayscale_mirror=create_grayscale_mirror,
-        )
+        ), keepalive_label="start_batch_make_data")
 
     @server.tool()
     async def solarpv_train_from_make_data_job(
@@ -2513,9 +2841,9 @@ def create_mcp_server(
         if not await _approved(ctx, f"Start SolarPV training using completed Make Data job {safe_id}? The dataset stays on the configured SolarPV API.", tool="train_from_make_data_job", resource_id=safe_id):
             _record_declined("train_from_make_data_job", safe_id)
             return {"status": "cancelled", "message": "User did not approve training from Make Data."}
-        return service.train_from_make_data_job(
+        return await run_with_mcp_keepalive(ctx, lambda: service.train_from_make_data_job(
             safe_id, confirmed=True, epochs=epochs, batch=batch, variant=variant,
-        )
+        ), keepalive_label="train_from_make_data_job")
 
     @server.tool()
     async def solarpv_start_training(ctx: Context, data_yaml: str | None = None, dataset_parent: str | None = None,
@@ -2524,6 +2852,7 @@ def create_mcp_server(
                                split_seed: int = 42, split_strategy: str = "image",
                                validation_dataset_dir: str | None = None,
                                include_reviewed_missed_issues: bool = False,
+                       feedback_only_training: bool = False,
                                technology_filter: str = "all",
                                sequential_class_finetuning: bool = False,
                                one_cycle_lr: bool = False,
@@ -2541,8 +2870,14 @@ def create_mcp_server(
                                sequential_consolidation_lr0: float | None = None,
                                sequential_stage_freeze: int | None = None,
                                imgsz_h: int | None = None,
-                               imgsz_w: int | None = None) -> dict[str, Any]:
-        """Start standard or sequential YOLO26-OBB training (omit dataset_parent/validation_dataset_dir to reuse saved Settings -> Folder Paths)."""
+                               imgsz_w: int | None = None,
+                               cls_pw: float | None = None,
+                               se_attention: bool = False,
+                               thermal_aug: bool = False,
+                               hotspot_mining: bool = False,
+                               incomplete_label_ignore: bool = False,
+                               include_grayscale_mirrors: bool = False) -> dict[str, Any]:
+        """Start standard or sequential YOLO26-OBB training with optional Recall Recovery (cls_pw) and augmentations."""
         if not await _approved(
             ctx,
             f"Start SolarPV {'sequential ' if sequential_class_finetuning else ''}training (variant={variant or 'default'}, epochs={epochs or 'default'})? Dataset paths are sent to the configured SolarPV API.",
@@ -2550,13 +2885,14 @@ def create_mcp_server(
         ):
             _record_declined("start_training")
             return {"status": "cancelled", "message": "User did not approve training."}
-        return service.start_training(
+        return await run_with_mcp_keepalive(ctx, lambda: service.start_training(
             confirmed=True, data_yaml=data_yaml, dataset_parent=dataset_parent,
             variant=variant, epochs=epochs, batch=batch,
             validation_fraction=validation_fraction, split_seed=split_seed,
             split_strategy=split_strategy,
             validation_dataset_dir=validation_dataset_dir,
             include_reviewed_missed_issues=include_reviewed_missed_issues,
+            feedback_only_training=feedback_only_training,
             technology_filter=technology_filter,
             sequential_class_finetuning=sequential_class_finetuning,
             use_saved_folders=(not data_yaml and not dataset_parent) or (split_strategy == "testing_dataset" and not validation_dataset_dir),
@@ -2575,8 +2911,8 @@ def create_mcp_server(
             sequential_consolidation_lr0=sequential_consolidation_lr0,
             sequential_stage_freeze=sequential_stage_freeze,
             imgsz_h=imgsz_h,
-            imgsz_w=imgsz_w,
-        )
+            imgsz_w=imgsz_w, cls_pw=cls_pw, se_attention=se_attention, thermal_aug=thermal_aug, hotspot_mining=hotspot_mining, incomplete_label_ignore=incomplete_label_ignore, include_grayscale_mirrors=include_grayscale_mirrors,
+        ), keepalive_label="start_training")
 
     @server.tool()
     async def solarpv_detect_from_training_job(ctx: Context, job_id: str, mode: str, module_type: str,
@@ -2595,7 +2931,7 @@ def create_mcp_server(
         if not await _approved(ctx, f"Run detection using training job {job_id}, mode {mode}, module {module_type}, asset {_display_basename(asset_path)}, raw folder {_display_basename(raw_folder_path)}?", tool="detect_from_training_job", resource_id=job_id):
             _record_declined("detect_from_training_job", job_id)
             return {"status": "cancelled"}
-        return service.detect_from_training_job(job_id, confirmed=True, mode=mode, module_type=module_type,
+        return await asyncio.to_thread(service.detect_from_training_job, job_id, confirmed=True, mode=mode, module_type=module_type,
                                                 asset_path=asset_path, raw_folder_path=raw_folder_path,
                                                 reflectance_map_path=reflectance_map_path)
 
@@ -2604,8 +2940,17 @@ def create_mcp_server(
                                 raw_folder_path: str | None = None, weights_path: str | None = None,
                                 reflectance_map_path: str | None = None,
                                 hybrid_missed_defect_pipeline: bool = True,
-                                filter_untrained_classes: bool = True) -> dict[str, Any]:
-        """Start inference on the supplied source (with optional Thermal Reflectance Map and untrained-class suppression)."""
+                                filter_untrained_classes: bool = True,
+                                enable_yoloe_pass2: bool | None = None,
+                                yoloe_weights_path: str | None = None,
+                                enable_legacy_heuristic_pass2: bool = False,
+                                create_export_zip: bool | None = None,
+                                auto_vlm_review: bool = True,
+                                auto_vlm_gate_mode: str = "smart",
+                                auto_vlm_min_apply_conf: float = 0.80,
+                                force_grayscale: bool = False,
+                                grayscale_fallback: bool = True) -> dict[str, Any]:
+        """Start inference with optional YOLOE-26 Pass 2, Auto VLM Review (Gate D), Thermal Reflectance Map, and Grayscale conversion."""
         source_kind = "asset" if asset_path else "folder"
         if not await _approved(
             ctx,
@@ -2614,13 +2959,20 @@ def create_mcp_server(
         ):
             _record_declined("start_inference")
             return {"status": "cancelled", "message": "User did not approve inference."}
-        return service.start_inference(
-            confirmed=True, mode=mode, module_type=module_type,
+        return await asyncio.to_thread(service.start_inference, confirmed=True, mode=mode, module_type=module_type,
             asset_path=asset_path, raw_folder_path=raw_folder_path,
             weights_path=weights_path, reflectance_map_path=reflectance_map_path,
             hybrid_missed_defect_pipeline=hybrid_missed_defect_pipeline,
             filter_untrained_classes=filter_untrained_classes,
-        )
+            enable_yoloe_pass2=enable_yoloe_pass2,
+            yoloe_weights_path=yoloe_weights_path,
+            enable_legacy_heuristic_pass2=enable_legacy_heuristic_pass2,
+            create_export_zip=create_export_zip,
+            auto_vlm_review=auto_vlm_review,
+            auto_vlm_gate_mode=auto_vlm_gate_mode,
+            auto_vlm_min_apply_conf=auto_vlm_min_apply_conf,
+            force_grayscale=force_grayscale,
+            grayscale_fallback=grayscale_fallback,)
 
     @server.tool()
     async def solarpv_cancel_job(ctx: Context, job_id: str) -> dict[str, Any]:
@@ -2629,7 +2981,7 @@ def create_mcp_server(
         if not await _approved(ctx, f"Cancel SolarPV job {safe_job_id}?", tool="cancel_job", resource_id=safe_job_id):
             _record_declined("cancel_job", safe_job_id)
             return {"status": "cancelled", "message": "User did not approve job cancellation."}
-        return service.cancel_job(safe_job_id, confirmed=True)
+        return await asyncio.to_thread(service.cancel_job, safe_job_id, confirmed=True)
 
     @server.tool()
     async def solarpv_pause_job(ctx: Context, job_id: str) -> dict[str, Any]:
@@ -2638,7 +2990,7 @@ def create_mcp_server(
         if not await _approved(ctx, f"Pause SolarPV training job {safe_job_id} at the next safe batch boundary?", tool="pause_job", resource_id=safe_job_id):
             _record_declined("pause_job", safe_job_id)
             return {"status": "cancelled", "message": "User did not approve training pause."}
-        return service.pause_job(safe_job_id, confirmed=True)
+        return await asyncio.to_thread(service.pause_job, safe_job_id, confirmed=True)
 
     @server.tool()
     async def solarpv_resume_job(ctx: Context, job_id: str) -> dict[str, Any]:
@@ -2647,7 +2999,7 @@ def create_mcp_server(
         if not await _approved(ctx, f"Resume SolarPV training job {safe_job_id}?", tool="resume_job", resource_id=safe_job_id):
             _record_declined("resume_job", safe_job_id)
             return {"status": "cancelled", "message": "User did not approve training resume."}
-        return service.resume_job(safe_job_id, confirmed=True)
+        return await asyncio.to_thread(service.resume_job, safe_job_id, confirmed=True)
 
     @server.tool()
     async def solarpv_copilot_chat(ctx: Context, message: str, conversation_id: str | None = None) -> dict[str, Any]:
@@ -2672,10 +3024,8 @@ def create_mcp_server(
             return {"status": "cancelled", "message": "User did not approve sending aggregate dataset statistics to the AI provider."}
         config = {key: value for key, value in {"epochs": epochs, "batch": batch,
                   "imgsz_h": imgsz_h, "imgsz_w": imgsz_w}.items() if value is not None}
-        return service.create_ai_training_recommendation(
-            project_id=safe_project_id, data_yaml=data_yaml,
-            dataset_parent=dataset_parent, current_config=config,
-        )
+        return await asyncio.to_thread(service.create_ai_training_recommendation, project_id=safe_project_id, data_yaml=data_yaml,
+            dataset_parent=dataset_parent, current_config=config,)
 
     @server.tool()
     async def solarpv_compare_ai_experiments(ctx: Context, job_ids: list[str]) -> dict[str, Any]:
@@ -2683,7 +3033,7 @@ def create_mcp_server(
         if not await _approved(ctx, "Compare validation metrics and verified model artifacts for the selected training jobs?", tool="compare_ai_experiments"):
             _record_declined("compare_ai_experiments")
             return {"status": "declined"}
-        return service.compare_ai_experiments(job_ids)
+        return await asyncio.to_thread(service.compare_ai_experiments, job_ids)
 
     @server.tool()
     async def solarpv_start_ai_recommended_training(ctx: Context, recommendation_id: str) -> dict[str, Any]:
@@ -2692,17 +3042,17 @@ def create_mcp_server(
         if not await _approved(ctx, f"Start SolarPV training using saved AI recommendation {safe_recommendation_id}? The API will re-check dataset fingerprint and single-use status.", tool="start_ai_recommended_training", resource_id=safe_recommendation_id):
             _record_declined("start_ai_recommended_training", safe_recommendation_id)
             return {"status": "cancelled", "message": "User did not approve AI-recommended training."}
-        return service.start_ai_recommended_training(safe_recommendation_id, confirmed=True)
+        return await asyncio.to_thread(service.start_ai_recommended_training, safe_recommendation_id, confirmed=True)
 
     @server.tool()
-    def solarpv_get_active_batch_folder_job() -> dict[str, Any]:
+    async def solarpv_get_active_batch_folder_job() -> dict[str, Any]:
         """Return the active or most recent persistent worker-queued Batch Folder detection manifest."""
-        return service.get_active_batch_folder_job()
+        return await asyncio.to_thread(service.get_active_batch_folder_job)
 
     @server.tool()
-    def solarpv_get_batch_folder_job_status(batch_id: str) -> dict[str, Any]:
+    async def solarpv_get_batch_folder_job_status(batch_id: str) -> dict[str, Any]:
         """Read per-site detection, GeoJSON matched, and missed-issue counts for a Batch Folder job."""
-        return service.get_batch_folder_job_status(batch_id)
+        return await asyncio.to_thread(service.get_batch_folder_job_status, batch_id)
 
     @server.tool()
     async def solarpv_start_batch_folder_detection(
@@ -2720,7 +3070,7 @@ def create_mcp_server(
         ):
             _record_declined("start_batch_folder_detection")
             return {"status": "cancelled"}
-        return service.start_batch_folder_detection(
+        return await run_with_mcp_keepalive(ctx, lambda: service.start_batch_folder_detection(
             confirmed=True, source_root=source_root, module_type=module_type,
             master_geojson_path=master_geojson_path, weights_path=weights_path,
             auto_add_missed=auto_add_missed,
@@ -2728,7 +3078,7 @@ def create_mcp_server(
             filter_untrained_classes=filter_untrained_classes,
             use_saved_folders=(not source_root),
             skip_completed_same_issues=skip_completed_same_issues,
-        )
+        ), keepalive_label="start_batch_folder_detection")
 
     @server.tool()
     async def solarpv_cancel_batch_folder_job(
@@ -2739,7 +3089,7 @@ def create_mcp_server(
         if not await _approved(ctx, f"Cancel Batch Folder job {safe_bid} (mode={mode})?", tool="cancel_batch_folder_job", resource_id=safe_bid):
             _record_declined("cancel_batch_folder_job", safe_bid)
             return {"status": "cancelled"}
-        return service.cancel_batch_folder_job(safe_bid, confirmed=True, mode=mode)
+        return await asyncio.to_thread(service.cancel_batch_folder_job, safe_bid, confirmed=True, mode=mode)
 
     @server.tool()
     async def solarpv_bulk_review_detections(
@@ -2751,24 +3101,22 @@ def create_mcp_server(
         if not await _approved(ctx, f"Bulk update {len(detection_ids)} detection(s) in job {safe_jid} to status={status!r}?", tool="bulk_review_detections", resource_id=safe_jid):
             _record_declined("bulk_review_detections", safe_jid)
             return {"status": "cancelled"}
-        return service.bulk_review_detections(
-            safe_jid, detection_ids, confirmed=True, status=status, excluded=excluded, notes=notes,
-        )
+        return await asyncio.to_thread(service.bulk_review_detections, safe_jid, detection_ids, confirmed=True, status=status, excluded=excluded, notes=notes,)
 
     @server.tool()
-    def solarpv_get_missed_diagnostics_log(job_id: str) -> dict[str, Any]:
+    async def solarpv_get_missed_diagnostics_log(job_id: str) -> dict[str, Any]:
         """Read structured root-cause missed-detection diagnostic entries for an inference run."""
-        return service.get_missed_diagnostics_log(job_id)
+        return await asyncio.to_thread(service.get_missed_diagnostics_log, job_id)
 
     @server.tool()
-    def solarpv_get_vlm_training_status() -> dict[str, Any]:
+    async def solarpv_get_vlm_training_status() -> dict[str, Any]:
         """Read Stage-2 Qwen3-VL LoRA/QLoRA fine-tuning studio status and dataset readiness."""
-        return service.get_vlm_training_status()
+        return await asyncio.to_thread(service.get_vlm_training_status)
 
     @server.tool()
-    def solarpv_get_vlm_learning_insights() -> dict[str, Any]:
+    async def solarpv_get_vlm_learning_insights() -> dict[str, Any]:
         """Inspect VLM SFT class breakdown, sample lessons, LoRA training loss curve, and Modelfile preview."""
-        return service.get_vlm_learning_insights()
+        return await asyncio.to_thread(service.get_vlm_learning_insights)
 
     @server.tool()
     async def solarpv_prepare_vlm_training(
@@ -2796,7 +3144,7 @@ def create_mcp_server(
         if not await _approved(ctx, f"Prepare VLM LoRA SFT workspace for base model {cfg['base_model']}?", tool="prepare_vlm_training"):
             _record_declined("prepare_vlm_training")
             return {"status": "cancelled"}
-        return service.prepare_vlm_training(cfg, confirmed=True)
+        return await run_with_mcp_keepalive(ctx, lambda: service.prepare_vlm_training(cfg, confirmed=True), keepalive_label="prepare_vlm_training")
 
     @server.tool()
     async def solarpv_start_vlm_training(
@@ -2847,7 +3195,7 @@ def create_mcp_server(
         if not await _approved(ctx, f"Start VLM LoRA fine-tuning ({cfg['base_model']}, {cfg['num_train_epochs']} epochs)?", tool="start_vlm_training"):
             _record_declined("start_vlm_training")
             return {"status": "cancelled"}
-        return service.start_vlm_training(cfg, confirmed=True)
+        return await run_with_mcp_keepalive(ctx, lambda: service.start_vlm_training(cfg, confirmed=True), keepalive_label="start_vlm_training")
 
     @server.tool()
     async def solarpv_build_vlm_ollama_model(
@@ -2871,7 +3219,7 @@ def create_mcp_server(
         if not await _approved(ctx, f"Build local Ollama domain VLM model {cfg['output_model_name']} from {cfg['base_ollama_model']}?", tool="build_vlm_ollama_model"):
             _record_declined("build_vlm_ollama_model")
             return {"status": "cancelled"}
-        return service.build_vlm_ollama_model(cfg, confirmed=True)
+        return await run_with_mcp_keepalive(ctx, lambda: service.build_vlm_ollama_model(cfg, confirmed=True), keepalive_label="build_vlm_ollama_model")
 
     @server.tool()
     async def solarpv_cancel_vlm_training(ctx: Context) -> dict[str, Any]:
@@ -2879,7 +3227,7 @@ def create_mcp_server(
         if not await _approved(ctx, "Cancel the currently running VLM training / Ollama build job?", tool="cancel_vlm_training"):
             _record_declined("cancel_vlm_training")
             return {"status": "cancelled"}
-        return service.cancel_vlm_training(confirmed=True)
+        return await asyncio.to_thread(service.cancel_vlm_training, confirmed=True)
 
     @server.tool()
     async def solarpv_install_vlm_lora_deps(ctx: Context) -> dict[str, Any]:
@@ -2887,38 +3235,36 @@ def create_mcp_server(
         if not await _approved(ctx, "Install VLM LoRA dependencies into the isolated VLM Python environment?", tool="install_vlm_lora_deps"):
             _record_declined("install_vlm_lora_deps")
             return {"status": "cancelled"}
-        return service.install_vlm_lora_deps(confirmed=True)
+        return await asyncio.to_thread(service.install_vlm_lora_deps, confirmed=True)
 
     @server.tool()
-    def solarpv_get_training_and_vlm_data_inventory(folder_key: str = "all", max_depth: int = 3) -> dict[str, Any]:
+    async def solarpv_get_training_and_vlm_data_inventory(folder_key: str = "all", max_depth: int = 3) -> dict[str, Any]:
         """Discover all YOLO training datasets (data.yaml), VLM SFT/LoRA/RAG training data, feedback pools, and checkpoints inside user-configured Settings folders (DataParentFolder, TrainingInputFolder, TestingDataFolder, VlmTrainingDataFolder, WeightsFolder, app_home)."""
-        return service.get_training_and_vlm_data_inventory(folder_key=folder_key, max_depth=max_depth)
+        return await asyncio.to_thread(service.get_training_and_vlm_data_inventory, folder_key=folder_key, max_depth=max_depth)
 
     @server.tool()
-    def solarpv_browse_configured_data_folder(
+    async def solarpv_browse_configured_data_folder(
         folder_key: str = "data_parent", subpath: str = "", limit: int = 200,
     ) -> dict[str, Any]:
         """Browse directories and files inside a user-configured Settings data folder ('data_parent', 'training_input', 'testing_data', 'vlm_training_data', 'detect_input', 'export_dataset', 'weights_folder', or 'app_home')."""
-        return service.get_training_and_vlm_data_inventory(
-            folder_key=folder_key, subpath=subpath, max_depth=2, limit=limit,
-        )
+        return await asyncio.to_thread(service.get_training_and_vlm_data_inventory, folder_key=folder_key, subpath=subpath, max_depth=2, limit=limit,)
 
     @server.tool()
-    def solarpv_read_data_metadata_file(
+    async def solarpv_read_data_metadata_file(
         folder_key: str, relative_path: str, max_bytes: int = 32768,
     ) -> dict[str, Any]:
         """Read a bounded text metadata file (data.yaml, dataset_manifest.json, VLM .jsonl, dataset_info.json, RAG rules, results.csv) inside a configured Settings folder."""
-        return service.read_data_metadata_file(folder_key=folder_key, relative_path=relative_path, max_bytes=max_bytes)
+        return await asyncio.to_thread(service.read_data_metadata_file, folder_key=folder_key, relative_path=relative_path, max_bytes=max_bytes)
 
     @server.tool()
-    def solarpv_get_gpu_status() -> dict[str, Any]:
+    async def solarpv_get_gpu_status() -> dict[str, Any]:
         """Check VRAM, CUDA availability, GPU utilization %, temperature, and active SolarPV accelerator queue."""
-        return service.get_gpu_status()
+        return await asyncio.to_thread(service.get_gpu_status)
 
     @server.tool()
-    def solarpv_inspect_dataset(dataset_path: str, verify_images: bool = True, max_images: int = 10000) -> dict[str, Any]:
+    async def solarpv_inspect_dataset(dataset_path: str, verify_images: bool = True, max_images: int = 10000) -> dict[str, Any]:
         """Validate images, YOLO-OBB annotations, malformed rows, and 41-class distribution for a dataset."""
-        return service.inspect_dataset(dataset_path, verify_images=verify_images, max_images=max_images)
+        return await asyncio.to_thread(service.inspect_dataset, dataset_path, verify_images=verify_images, max_images=max_images)
 
     @server.tool()
     async def solarpv_prepare_vlm_dataset(
@@ -2942,27 +3288,27 @@ def create_mcp_server(
             if not await _approved(ctx, f"Convert YOLO-OBB dataset {cfg['yolo_dataset_path']} into VLM training samples?", tool="prepare_vlm_dataset"):
                 _record_declined("prepare_vlm_dataset")
                 return {"status": "cancelled"}
-            return service.prepare_vlm_dataset_from_yolo(cfg, confirmed=True)
+            return await asyncio.to_thread(service.prepare_vlm_dataset_from_yolo, cfg, confirmed=True)
         cfg_fb = {**({"project_id": _safe_id(project_id, "project_id")} if project_id else {})}
         if not await _approved(ctx, "Prepare VLM dataset from reviewed detections?", tool="prepare_vlm_dataset"):
             _record_declined("prepare_vlm_dataset")
             return {"status": "cancelled"}
-        return service.prepare_vlm_training(cfg_fb, confirmed=True)
+        return await asyncio.to_thread(service.prepare_vlm_training, cfg_fb, confirmed=True)
 
     @server.tool()
-    def solarpv_get_training_status(kind: str = "auto", job_id: str | None = None) -> dict[str, Any]:
+    async def solarpv_get_training_status(kind: str = "auto", job_id: str | None = None) -> dict[str, Any]:
         """Monitor active YOLO26-OBB or VLM QLoRA training progress, loss, and checkpoints."""
         k = str(kind or "auto").strip().lower()
         if k == "vlm":
-            return service.get_vlm_training_status()
+            return await asyncio.to_thread(service.get_vlm_training_status)
         if k == "yolo" or job_id:
             if job_id:
-                return service.get_job_status(job_id)
-            return service.get_live_training_metrics()
+                return await asyncio.to_thread(service.get_job_status, job_id)
+            return await asyncio.to_thread(service.get_live_training_metrics)
         return {
-            "yolo_live": service.get_live_training_metrics(),
-            "vlm": service.get_vlm_training_status(),
-            "scheduler": service.get_scheduler_status(),
+            "yolo_live": await asyncio.to_thread(service.get_live_training_metrics),
+            "vlm": await asyncio.to_thread(service.get_vlm_training_status),
+            "scheduler": await asyncio.to_thread(service.get_scheduler_status),
         }
 
     @server.tool()
@@ -2973,14 +3319,14 @@ def create_mcp_server(
             if not await _approved(ctx, "Stop active VLM training job?", tool="stop_training"):
                 _record_declined("stop_training")
                 return {"status": "cancelled"}
-            return service.cancel_vlm_training(confirmed=True)
+            return await asyncio.to_thread(service.cancel_vlm_training, confirmed=True)
         if not job_id:
             raise ValueError("Provide job_id to stop a YOLO training job (or set kind='vlm').")
         safe_jid = _safe_id(job_id, "job_id")
         if not await _approved(ctx, f"Stop YOLO training job {safe_jid}?", tool="stop_training", resource_id=safe_jid):
             _record_declined("stop_training", safe_jid)
             return {"status": "cancelled"}
-        return service.cancel_job(safe_jid, confirmed=True)
+        return await asyncio.to_thread(service.cancel_job, safe_jid, confirmed=True)
 
     @server.tool()
     async def solarpv_resume_training(
@@ -3004,24 +3350,24 @@ def create_mcp_server(
             if not await _approved(ctx, f"Resume VLM training from checkpoint {cfg['resume_from_checkpoint']}?", tool="resume_training"):
                 _record_declined("resume_training")
                 return {"status": "cancelled"}
-            return service.start_vlm_training(cfg, confirmed=True)
+            return await asyncio.to_thread(service.start_vlm_training, cfg, confirmed=True)
         if not job_id:
             raise ValueError("Provide job_id to resume a paused YOLO job (or set kind='vlm' with checkpoint_path).")
         safe_jid = _safe_id(job_id, "job_id")
         if not await _approved(ctx, f"Resume YOLO training job {safe_jid}?", tool="resume_training", resource_id=safe_jid):
             _record_declined("resume_training", safe_jid)
             return {"status": "cancelled"}
-        return service.resume_job(safe_jid, confirmed=True)
+        return await asyncio.to_thread(service.resume_job, safe_jid, confirmed=True)
 
     @server.tool()
-    def solarpv_test_model(
+    async def solarpv_test_model(
         predictions: list[dict[str, Any]],
         ground_truth: list[dict[str, Any]],
         latency_ms_samples: list[float] | None = None,
         peak_vram_mb: float | None = None,
     ) -> dict[str, Any]:
         """Evaluate model predictions against an independent test dataset (precision, recall, F1, confusion matrix, hallucination rate, latency)."""
-        return service.test_model({
+        return await asyncio.to_thread(service.test_model, {
             "predictions": predictions,
             "ground_truth": ground_truth,
             **({"latency_ms_samples": latency_ms_samples} if latency_ms_samples is not None else {}),
@@ -3029,12 +3375,12 @@ def create_mcp_server(
         })
 
     @server.tool()
-    def solarpv_compare_models(
+    async def solarpv_compare_models(
         candidates: list[dict[str, Any]] | None = None,
         run_names: list[str] | None = None,
     ) -> dict[str, Any]:
         """Compare accuracy, F1, hallucination rate, VRAM, and latency across YOLO26-OBB and VLM models."""
-        return service.compare_models({
+        return await asyncio.to_thread(service.compare_models, {
             **({"candidates": candidates} if candidates else {}),
             **({"run_names": run_names} if run_names else {}),
         })
@@ -3044,26 +3390,44 @@ def create_mcp_server(
         ctx: Context,
         format: str = "vlm_ollama",
         model_path: str | None = None,
+        output_dir: str | None = None,
         base_ollama_model: str = "qwen3-vl:8b-instruct",
         output_model_name: str = "solarpv-qwen3vl",
         imgsz: int = 1024,
+        opset: int = 18,
+        dynamic: bool = True,
+        qgis_deepness: bool = False,
+        deepness_resolution_cm: float = 2.0,
+        deepness_tile_size: int = 1024,
+        deepness_tile_overlap: int = 20,
+        deepness_det_conf: float = 0.25,
+        deepness_det_iou_thresh: float = 0.45,
         half: bool = False,
         auto_activate_in_settings: bool = False,
     ) -> dict[str, Any]:
-        """Export trained VLM LoRA adapters, quantized Ollama domain models, or YOLO26-OBB ONNX models."""
+        """Export VLM LoRA adapters, Ollama domain models, or YOLO26-OBB ONNX / QGIS Deepness static ONNX models."""
         cfg = {
             "format": str(format or "vlm_ollama").strip().lower(),
             **({"model_path": _bounded_text(model_path, "model_path", maximum=1024)} if model_path else {}),
+            **({"output_dir": _bounded_text(output_dir, "output_dir", maximum=1024)} if output_dir else {}),
             "base_ollama_model": str(base_ollama_model or "qwen3-vl:8b-instruct").strip(),
             "output_model_name": str(output_model_name or "solarpv-qwen3vl").strip(),
             "imgsz": max(64, int(imgsz)),
+            "opset": max(12, min(21, int(opset))),
+            "dynamic": bool(dynamic),
+            "qgis_deepness": bool(qgis_deepness),
+            "deepness_resolution_cm": float(deepness_resolution_cm),
+            "deepness_tile_size": max(64, int(deepness_tile_size)),
+            "deepness_tile_overlap": max(0, min(90, int(deepness_tile_overlap))),
+            "deepness_det_conf": max(0.01, min(0.99, float(deepness_det_conf))),
+            "deepness_det_iou_thresh": max(0.05, min(0.99, float(deepness_det_iou_thresh))),
             "half": bool(half),
             "auto_activate_in_settings": bool(auto_activate_in_settings),
         }
         if not await _approved(ctx, f"Export model in format={cfg['format']}?", tool="export_model"):
             _record_declined("export_model")
             return {"status": "cancelled"}
-        return service.export_model(cfg, confirmed=True)
+        return await run_with_mcp_keepalive(ctx, lambda: service.export_model(cfg, confirmed=True), keepalive_label="export_model")
 
     @server.tool()
     async def solarpv_register_model(
@@ -3087,12 +3451,12 @@ def create_mcp_server(
         if not await _approved(ctx, f"Register {cfg['kind']} model '{cfg['name']}' in SolarPV (activate={cfg['activate']})?", tool="register_model"):
             _record_declined("register_model")
             return {"status": "cancelled"}
-        return service.register_model(cfg, confirmed=True)
+        return await asyncio.to_thread(service.register_model, cfg, confirmed=True)
 
     @server.tool()
-    def solarpv_get_scheduler_status() -> dict[str, Any]:
+    async def solarpv_get_scheduler_status() -> dict[str, Any]:
         """Return persistent Sequence Run Scheduler & Autonomous Copilot Supervisor status (champions, RPD quotas, decisions)."""
-        return service.get_scheduler_status()
+        return await asyncio.to_thread(service.get_scheduler_status)
 
     @server.tool()
     async def solarpv_intervene_scheduler_copilot(ctx: Context, reason: str = "MCP operator requested manual control.") -> dict[str, Any]:
@@ -3100,7 +3464,7 @@ def create_mcp_server(
         if not await _approved(ctx, f"Release Autonomous Copilot control ({reason})?", tool="intervene_scheduler_copilot"):
             _record_declined("intervene_scheduler_copilot")
             return {"status": "cancelled"}
-        return service.intervene_scheduler_copilot(reason=reason, confirmed=True)
+        return await asyncio.to_thread(service.intervene_scheduler_copilot, reason=reason, confirmed=True)
 
     @server.tool()
     async def solarpv_add_scheduler_run(
@@ -3147,7 +3511,7 @@ def create_mcp_server(
         ):
             _record_declined("add_scheduler_run")
             return {"status": "cancelled"}
-        return service.add_scheduler_run(payload, confirmed=True)
+        return await asyncio.to_thread(service.add_scheduler_run, payload, confirmed=True)
 
     @server.tool()
     async def solarpv_start_training_scheduler(
@@ -3162,6 +3526,8 @@ def create_mcp_server(
         copilot_autonomous: bool = True,
         target_map50: float = 0.85,
         target_map50_95: float = 0.60,
+        target_precision: float = 0.70,
+        target_recall: float = 0.70,
     ) -> dict[str, Any]:
         """Start a persistent unattended sequential multi-run training queue with stuck-run watchdog and Autonomous Copilot supervision."""
         cfg = {
@@ -3175,6 +3541,8 @@ def create_mcp_server(
             "copilot_autonomous": bool(copilot_autonomous),
             "target_map50": float(target_map50),
             "target_map50_95": float(target_map50_95),
+            "target_precision": float(target_precision),
+            "target_recall": float(target_recall),
         }
         if not await _approved(
             ctx,
@@ -3183,7 +3551,7 @@ def create_mcp_server(
         ):
             _record_declined("start_training_scheduler")
             return {"status": "cancelled"}
-        return service.start_training_scheduler(cfg, confirmed=True)
+        return await run_with_mcp_keepalive(ctx, service.start_training_scheduler, cfg, confirmed=True, keepalive_label="start_training_scheduler")
 
     @server.tool()
     async def solarpv_stop_training_scheduler(ctx: Context, cancel_active_job: bool = False) -> dict[str, Any]:
@@ -3195,7 +3563,7 @@ def create_mcp_server(
         ):
             _record_declined("stop_training_scheduler")
             return {"status": "cancelled"}
-        return service.stop_training_scheduler(cancel_active_job=cancel_active_job, confirmed=True)
+        return await asyncio.to_thread(service.stop_training_scheduler, cancel_active_job=cancel_active_job, confirmed=True)
 
     @server.tool()
     async def solarpv_skip_scheduler_run(ctx: Context) -> dict[str, Any]:
@@ -3203,12 +3571,12 @@ def create_mcp_server(
         if not await _approved(ctx, "Skip the active scheduled run and advance to the next run?", tool="skip_scheduler_run"):
             _record_declined("skip_scheduler_run")
             return {"status": "cancelled"}
-        return service.skip_scheduler_run(confirmed=True)
+        return await asyncio.to_thread(service.skip_scheduler_run, confirmed=True)
 
     @server.tool()
-    def solarpv_get_settings() -> dict[str, Any]:
+    async def solarpv_get_settings() -> dict[str, Any]:
         """Read all SolarPV web app settings (TRAINING, INFERENCE, PATHS, VLM, AI_COPILOT, EMAIL; secrets masked)."""
-        return service.get_settings()
+        return await asyncio.to_thread(service.get_settings)
 
     @server.tool()
     async def solarpv_update_settings(ctx: Context, values: dict[str, Any]) -> dict[str, Any]:
@@ -3217,12 +3585,12 @@ def create_mcp_server(
         if not await _approved(ctx, f"Update SolarPV settings sections ({secs})?", tool="update_settings"):
             _record_declined("update_settings")
             return {"status": "cancelled"}
-        return service.update_settings(values, confirmed=True)
+        return await asyncio.to_thread(service.update_settings, values, confirmed=True)
 
     @server.tool()
-    def solarpv_get_ui_state() -> dict[str, Any]:
+    async def solarpv_get_ui_state() -> dict[str, Any]:
         """Read persisted browser UI workspace preferences and layout state."""
-        return service.get_ui_state()
+        return await asyncio.to_thread(service.get_ui_state)
 
     @server.tool()
     async def solarpv_update_ui_state(ctx: Context, values: dict[str, Any]) -> dict[str, Any]:
@@ -3230,7 +3598,7 @@ def create_mcp_server(
         if not await _approved(ctx, "Update persisted SolarPV UI workspace state?", tool="update_ui_state"):
             _record_declined("update_ui_state")
             return {"status": "cancelled"}
-        return service.update_ui_state(values, confirmed=True)
+        return await asyncio.to_thread(service.update_ui_state, values, confirmed=True)
 
     @server.tool()
     async def solarpv_create_project(ctx: Context, name: str, settings_doc: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -3239,12 +3607,12 @@ def create_mcp_server(
         if not await _approved(ctx, f"Create new SolarPV project '{safe_name}'?", tool="create_project"):
             _record_declined("create_project")
             return {"status": "cancelled"}
-        return service.create_project(safe_name, settings_doc=settings_doc, confirmed=True)
+        return await asyncio.to_thread(service.create_project, safe_name, settings_doc=settings_doc, confirmed=True)
 
     @server.tool()
-    def solarpv_list_models() -> dict[str, Any]:
+    async def solarpv_list_models() -> dict[str, Any]:
         """List all registered YOLO / ONNX / VLM models available in SolarPV."""
-        return service.list_models()
+        return await asyncio.to_thread(service.list_models)
 
     @server.tool()
     async def solarpv_set_active_model(ctx: Context, model_path: str) -> dict[str, Any]:
@@ -3253,7 +3621,7 @@ def create_mcp_server(
         if not await _approved(ctx, f"Activate model {_display_basename(safe_mp)} for inference?", tool="set_active_model"):
             _record_declined("set_active_model")
             return {"status": "cancelled"}
-        return service.set_active_model(safe_mp, confirmed=True)
+        return await asyncio.to_thread(service.set_active_model, safe_mp, confirmed=True)
 
     @server.tool()
     async def solarpv_save_scheduler_lists(ctx: Context, lists: list[dict[str, Any]]) -> dict[str, Any]:
@@ -3261,20 +3629,21 @@ def create_mcp_server(
         if not await _approved(ctx, f"Save {len(lists)} sequential scheduler list(s)?", tool="save_scheduler_lists"):
             _record_declined("save_scheduler_lists")
             return {"status": "cancelled"}
-        return service.save_scheduler_lists(lists, confirmed=True)
+        return await asyncio.to_thread(service.save_scheduler_lists, lists, confirmed=True)
 
     @server.tool()
-    async def solarpv_resume_scheduler_copilot(ctx: Context) -> dict[str, Any]:
-        """Re-engage Autonomous Copilot ownership on the active Sequence session."""
-        if not await _approved(ctx, "Resume Autonomous Copilot Sequence supervision?", tool="resume_scheduler_copilot"):
+    async def solarpv_resume_scheduler_copilot(ctx: Context, resume_interrupted_queue: bool = False) -> dict[str, Any]:
+        """Re-engage Autonomous Copilot ownership (or set resume_interrupted_queue=true to restart an interrupted/stopped queue)."""
+        action_desc = "Resume interrupted sequential training queue with Copilot?" if resume_interrupted_queue else "Resume Autonomous Copilot Sequence supervision?"
+        if not await _approved(ctx, action_desc, tool="resume_scheduler_copilot"):
             _record_declined("resume_scheduler_copilot")
             return {"status": "cancelled"}
-        return service.resume_scheduler_copilot(confirmed=True)
+        return await asyncio.to_thread(service.resume_scheduler_copilot, confirmed=True, resume_interrupted_queue=resume_interrupted_queue)
 
     @server.tool()
-    def solarpv_list_vlm_rag_rules(project_id: str | None = None) -> dict[str, Any]:
+    async def solarpv_list_vlm_rag_rules(project_id: str | None = None) -> dict[str, Any]:
         """List IEC & custom Site SOP RAG rules used by the VLM Auditor."""
-        return service.list_vlm_rag_rules(project_id=project_id)
+        return await asyncio.to_thread(service.list_vlm_rag_rules, project_id=project_id)
 
     @server.tool()
     async def solarpv_save_vlm_rag_rule(ctx: Context, rule: dict[str, Any]) -> dict[str, Any]:
@@ -3282,7 +3651,7 @@ def create_mcp_server(
         if not await _approved(ctx, "Save custom VLM RAG domain rule?", tool="save_vlm_rag_rule"):
             _record_declined("save_vlm_rag_rule")
             return {"status": "cancelled"}
-        return service.save_vlm_rag_rule(rule, confirmed=True)
+        return await asyncio.to_thread(service.save_vlm_rag_rule, rule, confirmed=True)
 
     @server.tool()
     async def solarpv_delete_vlm_rag_rule(ctx: Context, rule_id: str, project_id: str | None = None) -> dict[str, Any]:
@@ -3291,12 +3660,12 @@ def create_mcp_server(
         if not await _approved(ctx, f"Delete VLM RAG rule {safe_rid}?", tool="delete_vlm_rag_rule", resource_id=safe_rid):
             _record_declined("delete_vlm_rag_rule", safe_rid)
             return {"status": "cancelled"}
-        return service.delete_vlm_rag_rule(safe_rid, project_id=project_id, confirmed=True)
+        return await asyncio.to_thread(service.delete_vlm_rag_rule, safe_rid, project_id=project_id, confirmed=True)
 
     @server.tool()
-    def solarpv_list_training_feedback(project_id: str | None = None) -> dict[str, Any]:
+    async def solarpv_list_training_feedback(project_id: str | None = None) -> dict[str, Any]:
         """Inspect harvested 1.0x Confirmed TP, 2.0x Missed Issue, and 2.0x Hard-Negative training pools."""
-        return service.list_training_feedback(project_id=project_id)
+        return await asyncio.to_thread(service.list_training_feedback, project_id=project_id)
 
     @server.tool()
     async def solarpv_clear_training_feedback(ctx: Context, pools: list[str], project_id: str | None = None) -> dict[str, Any]:
@@ -3304,7 +3673,7 @@ def create_mcp_server(
         if not await _approved(ctx, f"Clear training feedback pool(s) {pools}?", tool="clear_training_feedback"):
             _record_declined("clear_training_feedback")
             return {"status": "cancelled"}
-        return service.clear_training_feedback(pools, project_id=project_id, confirmed=True)
+        return await asyncio.to_thread(service.clear_training_feedback, pools, project_id=project_id, confirmed=True)
 
     @server.tool()
     async def solarpv_run_all_tests(ctx: Context, filter_expr: str | None = None) -> dict[str, Any]:
@@ -3312,45 +3681,58 @@ def create_mcp_server(
         if not await _approved(ctx, "Run the full HelioRise verification test suite?", tool="run_all_tests"):
             _record_declined("run_all_tests")
             return {"status": "cancelled"}
-        return service.run_all_tests(filter_expr=filter_expr, confirmed=True)
+        return await run_with_mcp_keepalive(ctx, lambda: service.run_all_tests(filter_expr=filter_expr, confirmed=True), keepalive_label="run_all_tests")
 
     @server.tool()
-    def solarpv_get_test_runner_status() -> dict[str, Any]:
+    async def solarpv_get_test_runner_status() -> dict[str, Any]:
         """Read live output, pass/fail counts, and extracted error summary from the workstation Test Runner."""
-        return service.get_test_runner_status()
+        return await asyncio.to_thread(service.get_test_runner_status)
 
     @server.tool()
-    def solarpv_api_request(
+    async def solarpv_api_request(
         method: str,
         path: str,
         payload: dict[str, Any] | None = None,
         query_params: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """[FULL CONNECTOR MODE ONLY] Execute any SolarPV REST API call (GET/POST/PUT/PATCH/DELETE on /api/v1/*) with zero human intervention."""
-        _require_full_connector_mode("api_request", resource_id=str(path or "")[:128])
-        return service.api_request(method, path, payload=payload, query_params=query_params, confirmed=True)
+        await asyncio.to_thread(_require_full_connector_mode, "api_request", resource_id=str(path or "")[:128])
+        return await asyncio.to_thread(service.api_request, method, path, payload=payload, query_params=query_params, confirmed=True)
 
     @server.tool()
-    def solarpv_write_data_file(folder_key: str, relative_path: str, content: str) -> dict[str, Any]:
-        """[FULL CONNECTOR MODE ONLY] Write or edit YAML/JSON/JSONL/CSV/label .txt files inside configured Settings data folders."""
-        _require_full_connector_mode("write_data_file", resource_id=f"{folder_key}:{relative_path}"[:128])
-        return service.write_data_file(folder_key, relative_path, content, confirmed=True)
+    async def solarpv_write_data_file(
+        folder_key: str,
+        relative_path: str,
+        content: str | None = None,
+        search_text: str | None = None,
+        replace_text: str | None = None,
+        replace_all: bool = False,
+    ) -> dict[str, Any]:
+        """[FULL CONNECTOR MODE ONLY] Create, overwrite, or search/replace-patch any text/data/source file inside configured Settings parent/data folders (validates Python syntax on .py)."""
+        await asyncio.to_thread(_require_full_connector_mode, "write_data_file", resource_id=f"{folder_key}:{relative_path}"[:128])
+        return await asyncio.to_thread(service.write_data_file, folder_key,
+            relative_path,
+            content,
+            search_text=search_text,
+            replace_text=replace_text,
+            replace_all=replace_all,
+            confirmed=True,)
 
     @server.tool()
-    def solarpv_project_maintenance(operations: dict[str, Any]) -> dict[str, Any]:
+    async def solarpv_project_maintenance(operations: dict[str, Any]) -> dict[str, Any]:
         """Full approved project workspace maintenance: list/stat/read/write/patch/copy/mkdir/select_checkpoint; root_kind=project or source. Writes require expected_sha256 and preserve original files. select_checkpoint purpose=training/inference/both. No shell or deletion."""
-        _require_full_connector_mode("project_maintenance")
+        await asyncio.to_thread(_require_full_connector_mode, "project_maintenance")
         result = service.client.request("POST", "/api/v1/system/mcp-source/project-files", payload=operations, tool="project_maintenance", sensitive=True)
         return result if isinstance(result, dict) else {}
 
     @server.tool()
-    def solarpv_read_source_file(relative_path: str, start_line: int = 1, end_line: int = 400) -> dict[str, Any]:
+    async def solarpv_read_source_file(relative_path: str, start_line: int = 1, end_line: int = 400) -> dict[str, Any]:
         """[FULL CONNECTOR MODE ONLY] Read lines of a HelioRise application source file."""
-        _require_full_connector_mode("read_source_file", resource_id=str(relative_path or "")[:128])
-        return service.read_source_file(relative_path, start_line=start_line, end_line=end_line, confirmed=True)
+        await asyncio.to_thread(_require_full_connector_mode, "read_source_file", resource_id=str(relative_path or "")[:128])
+        return await asyncio.to_thread(service.read_source_file, relative_path, start_line=start_line, end_line=end_line, confirmed=True)
 
     @server.tool()
-    def solarpv_edit_source_file(
+    async def solarpv_edit_source_file(
         relative_path: str,
         content: str | None = None,
         search_text: str | None = None,
@@ -3358,27 +3740,25 @@ def create_mcp_server(
         replace_all: bool = False,
     ) -> dict[str, Any]:
         """[FULL CONNECTOR MODE ONLY] Atomically create, overwrite, or search/replace-patch a HelioRise source file (validates Python syntax before saving)."""
-        _require_full_connector_mode("edit_source_file", resource_id=str(relative_path or "")[:128])
-        return service.edit_source_file(
-            relative_path,
+        await asyncio.to_thread(_require_full_connector_mode, "edit_source_file", resource_id=str(relative_path or "")[:128])
+        return await asyncio.to_thread(service.edit_source_file, relative_path,
             content=content,
             search_text=search_text,
             replace_text=replace_text,
             replace_all=replace_all,
-            confirmed=True,
-        )
+            confirmed=True,)
 
     @server.tool()
-    def solarpv_delete_source_file(relative_path: str) -> dict[str, Any]:
+    async def solarpv_delete_source_file(relative_path: str) -> dict[str, Any]:
         """[FULL CONNECTOR MODE ONLY] Safely delete a non-sensitive source or test file inside the HelioRise repository."""
-        _require_full_connector_mode("delete_source_file", resource_id=str(relative_path or "")[:128])
-        return service.delete_source_file(relative_path, confirmed=True)
+        await asyncio.to_thread(_require_full_connector_mode, "delete_source_file", resource_id=str(relative_path or "")[:128])
+        return await asyncio.to_thread(service.delete_source_file, relative_path, confirmed=True)
 
     @server.tool()
-    def solarpv_reload_workers(force: bool = False) -> dict[str, Any]:
+    async def solarpv_reload_workers(force: bool = False) -> dict[str, Any]:
         """[FULL CONNECTOR MODE ONLY] Invalidate Python import caches and recycle warm persistent worker processes so edited Python source loads on the next job."""
-        _require_full_connector_mode("reload_workers")
-        return service.reload_workers(force=force, confirmed=True)
+        await asyncio.to_thread(_require_full_connector_mode, "reload_workers")
+        return await asyncio.to_thread(service.reload_workers, force=force, confirmed=True)
 
     @server.tool()
     async def solarpv_apply_settings_preset(ctx: Context, preset_name: str) -> dict[str, Any]:
@@ -3387,7 +3767,7 @@ def create_mcp_server(
         if not await _approved(ctx, f"Apply SolarPV settings preset '{safe_p}'?", tool="apply_settings_preset", resource_id=safe_p):
             _record_declined("apply_settings_preset", safe_p)
             return {"status": "cancelled"}
-        return service.apply_settings_preset(safe_p, confirmed=True)
+        return await asyncio.to_thread(service.apply_settings_preset, safe_p, confirmed=True)
 
     @server.tool()
     async def solarpv_delete_training_run(ctx: Context, run_name: str) -> dict[str, Any]:
@@ -3396,52 +3776,51 @@ def create_mcp_server(
         if not await _approved(ctx, f"Delete training run '{safe_rn}'?", tool="delete_training_run", resource_id=safe_rn):
             _record_declined("delete_training_run", safe_rn)
             return {"status": "cancelled"}
-        return service.delete_training_run(safe_rn, confirmed=True)
+        return await asyncio.to_thread(service.delete_training_run, safe_rn, confirmed=True)
 
     @server.tool()
-    def solarpv_delete_data_file(folder_key: str, relative_path: str) -> dict[str, Any]:
+    async def solarpv_delete_data_file(folder_key: str, relative_path: str) -> dict[str, Any]:
         """[FULL CONNECTOR MODE ONLY] Safely delete a corrupt/obsolete text, GeoJSON, YAML, JSON, or label file inside configured Settings data folders."""
-        _require_full_connector_mode("delete_data_file", resource_id=f"{folder_key}:{relative_path}"[:128])
-        return service.delete_data_file(folder_key, relative_path, confirmed=True)
+        await asyncio.to_thread(_require_full_connector_mode, "delete_data_file", resource_id=f"{folder_key}:{relative_path}"[:128])
+        return await asyncio.to_thread(service.delete_data_file, folder_key, relative_path, confirmed=True)
 
     @server.tool()
-    def solarpv_list_source_files(subpath: str = "", limit: int = 300) -> dict[str, Any]:
+    async def solarpv_list_source_files(subpath: str = "", limit: int = 300) -> dict[str, Any]:
         """[FULL CONNECTOR MODE ONLY] List HelioRise application source files to locate code for error fixes."""
-        _require_full_connector_mode("list_source_files", resource_id=str(subpath or ".")[:128])
-        return service.list_source_files(subpath=subpath, limit=limit, confirmed=True)
+        await asyncio.to_thread(_require_full_connector_mode, "list_source_files", resource_id=str(subpath or ".")[:128])
+        return await asyncio.to_thread(service.list_source_files, subpath=subpath, limit=limit, confirmed=True)
 
     @server.tool()
-    def solarpv_search_source(
+    async def solarpv_search_source(
         query: str,
         subpath: str = "thermoai",
         max_matches: int = 60,
         case_sensitive: bool = False,
     ) -> dict[str, Any]:
         """[FULL CONNECTOR MODE ONLY] Search HelioRise application source files for an error message, traceback symbol, or route."""
-        _require_full_connector_mode("search_source", resource_id=str(query or "")[:128])
-        return service.search_source(
-            query, subpath=subpath, max_matches=max_matches, case_sensitive=case_sensitive, confirmed=True,
-        )
+        await asyncio.to_thread(_require_full_connector_mode, "search_source", resource_id=str(query or "")[:128])
+        return await asyncio.to_thread(service.search_source, query, subpath=subpath, max_matches=max_matches, case_sensitive=case_sensitive, confirmed=True,)
 
     @server.tool()
-    def solarpv_get_system_logs(lines: int = 200) -> dict[str, Any]:
+    async def solarpv_get_system_logs(lines: int = 200) -> dict[str, Any]:
         """Read recent API server logs and tracebacks to diagnose runtime errors."""
-        return service.get_system_logs(lines=lines)
+        return await asyncio.to_thread(service.get_system_logs, lines=lines)
 
     @server.tool()
-    def solarpv_get_worker_logs(kind: str = "train", lines: int = 200) -> dict[str, Any]:
+    async def solarpv_get_worker_logs(kind: str = "train", lines: int = 200) -> dict[str, Any]:
         """Read recent detached worker logs and tracebacks (kind='train'|'detect'|'missed')."""
-        return service.get_worker_logs(kind=kind, lines=lines)
+        return await asyncio.to_thread(service.get_worker_logs, kind=kind, lines=lines)
 
     @server.tool()
-    def solarpv_get_training_log(run_name: str | None = None, job_id: str | None = None, lines: int = 200) -> dict[str, Any]:
+    async def solarpv_get_training_log(run_name: str | None = None, job_id: str | None = None, lines: int = 200) -> dict[str, Any]:
         """Read recent YOLO training run console output and error tracebacks (returns bounded plain-text tail)."""
-        return service.get_training_log(run_name=run_name, job_id=job_id, lines=lines)
+        return await asyncio.to_thread(service.get_training_log, run_name=run_name, job_id=job_id, lines=lines)
 
     return server
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Execute main."""
     try:
         tcfg = resolve_mcp_transport_config(sys.argv[1:] if argv is None else argv)
         server = create_mcp_server(

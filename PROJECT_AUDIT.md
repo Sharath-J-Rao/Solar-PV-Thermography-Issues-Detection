@@ -1,9 +1,1298 @@
 # PROJECT_AUDIT.md — HelioRise
 
-## Desired Outcome & Active Requirement Checklist (`v2.9.68.10` / `cp0126`)
-- [x] Verify parent checkpoint `HelioRise_v2.9.68.10_cp0125.zip` (`v2.9.68.10` / `cp0125`, SHA-256 `a0e2661f72257636dc2b0164dfc1e92d732ff39e149bd84c4fc0998be010e305`) central directory, path safety, CRC, and 862-file `FILE_MANIFEST.json` digests.
-- [x] Strictly localize ALL MCP access (including `Auto-approve all tools (full)` and `solarpv_api_request`) to `PATHS.DataParentFolder` + configured SolarPV workspace (`SOLARPV_HOME`) + `app_root` (for `mcp-source/*`), blocking outside host folders, `PATHS` repointing escapes, OS browse endpoints, and MCP policy self-escalation (`HR-126`).
-- [ ] Execute 2 consecutive zero-defect whole-codebase audit passes (`HR-127` next) & WS14 target-host acceptance (`HR-WS14-BOOT` + `HR-P1`–`HR-P4`).
+## Version Increment `v2.11.1.1` & `CP255-P1-U2` Multi-Site Positive-Only VLM Collector (`cp0257`)
+- **Desired Outcome:** Advance application version cleanly to `v2.11.1.1` per user direction and deliver `CP255-P1-U2` (multi-site dataset discovery, stable local site/scan UUIDs, strictly positive-only idempotent incremental Batch-to-VLM collector with zero silent caps, site-level splits, and Plug-and-Play `ConnectorRegistry` integration) while keeping existing `tests/` untouched per Section 19.
+- **Completed in `cp0257`:**
+  - [x] **`VERSION-BUMP-V2.11.1.1`:** Updated all 17 authoritative versioned files + replaced `BUILD_INFO_v2.11.0.0.json` with `BUILD_INFO_v2.11.1.1.json`.
+  - [x] **`CP255-P1-U2-MULTISITE-DISCOVERY-AND-POSITIVE-ONLY-VLM-COLLECTOR`:** Created `thermoai/vlm_corpus_collector.py` (`resolve_local_site_and_scan_identity`, `discover_local_multisite_datasets`, `SiteVLMCorpusCollector`, `build_site_level_vlm_splits`), registered `site_vlm_collector` in `thermoai/connectors/registry.py`, wired fault-isolated `_collect_batch_vlm_corpus_stage()` into `thermoai/inference_job_runner.py`, and added the module to `.github/workflows/ci.yml`.
+- **Clean-Pass Counter:** Reset to `0/2` after code edits.
+- **Rollback:** Restore `HelioRise_v2.11.0.0_cp0256.zip` (`95970188f2af5d70697431f475b2334ad1174134d7675dd295b9843a35916797`).
+
+## Release `2.11.1.1` (`cp0257`) — 2026-12-29
+- **Delivered archive:** `HelioRise_v2.11.1.1_cp0257.zip` (parent `HelioRise_v2.11.0.0_cp0256.zip`, SHA-256 `95970188f2af5d70697431f475b2334ad1174134d7675dd295b9843a35916797`)
+- **Last verified build:** `HelioRise_v2.11.1.1_cp0257.zip` (`3/3` permitted sandbox checks PASS: site/scan UUID stability, multi-site discovery, positive-only idempotent collection, cursor-paged SQLite ingestion, zero-leakage site splits, Plug-and-Play toggle, `7/7` CI ceilings PASS, `0` interprocedural signature bugs across 161 prod files, `589/589` read-only static contracts, 17/17 files `v2.11.1.1` + Preflight, clean-extraction smoke, `271/271` `tests/test_*.py` untouched; WS14 pytest/CUDA/QGIS/official linters pending)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `VERSION-BUMP-V2.11.1.1`, `CP255-P1-U2-MULTISITE-DISCOVERY-AND-POSITIVE-ONLY-VLM-COLLECTOR`
+- **Next action:** Reply `continue` for `cp0258` (`CP255-P1-U3`: pre-consolidation raw class capture, automatic local site memory & shared GPU reservation for VLM training), or confirm `DECISION-03`.
+
+---
+
+## Release `2.11.0.0` (`cp0256`) — 2026-12-29
+- **Delivered archive:** `HelioRise_v2.11.0.0_cp0256.zip` (parent `HelioRise_v2.11.0.0_cp0255.zip`, SHA-256 `4aad4e019e4a0cab3464d525791a1e7e83a451ea6160b0fbe21b9a8f476b18da`)
+- **Last verified build:** `HelioRise_v2.11.0.0_cp0256.zip` (`3/3` permitted sandbox checks PASS: `AUD-06`/`AUD-07`/`AUD-12` + Plug-and-Play registry runtime verified, `7/7` CI ceilings PASS, `0` interprocedural signature bugs across 160 prod files, `589/589` read-only static contracts, Preflight `v2.11.0.0`, clean-extraction smoke, `271/271` `tests/test_*.py` untouched; WS14 pytest/CUDA/QGIS/official linters pending)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `CP255-P0-REVALIDATION-REGISTER`, `CP255-P0-PLUG-AND-PLAY-MAP`, `CP255-AUD-06-VLM-HIERARCHY-WHITELIST`, `CP255-AUD-07-STRICT-VLM-TECH-CONTEXT`, `CP255-AUD-12-OLLAMA-MODELFILE-TAXONOMY`
+- **Next action:** Confirm `DECISION-03` (`AUD-01` positive-only scope vs frozen `test_v2_9_67_38`) or reply `continue` for `cp0257` (multi-site discovery, site/scan UUID resolver & incremental positive-only Batch-to-VLM collector).
+
+---
+
+## Release `2.11.0.0` (`cp0255`) — 2026-12-28
+- **Delivered archive:** `HelioRise_v2.11.0.0_cp0255.zip` (parent `HelioRise_v2.11.0.0_cp0254.zip`, SHA-256 `4ba3ec16abecffa0c1d5e08990e6ae6582f1d98c93eae457855077b9694dfa45`)
+- **Last verified build:** `HelioRise_v2.11.0.0_cp0255.zip` (`3/3` permitted sandbox checks PASS: `BUG-255-01` canvas fix + all 6 YOLOE priorities verified at runtime, `7/7` CI ceilings PASS, `0` interprocedural signature bugs across 160 prod files, `589/589` read-only static contracts, Preflight `v2.11.0.0`, clean-extraction smoke, `271/271` `tests/test_*.py` untouched; WS14 browser/pytest/CUDA/linters pending)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `BUG-255-01-REVIEW-CANVAS-VIEWPORT-HD-OVERLAY`, `YOLOE-REC-01-EXEMPLAR-SELECTION`, `YOLOE-REC-02-PROMPTS-PER-CLASS`, `YOLOE-REC-03-CANDIDATE-OBB-VALIDATION`, `YOLOE-REC-04-GLOBAL-CROSS-TILE-DEDUP`, `YOLOE-REC-05-DETECTION-COUNTERS`, `YOLOE-REC-06-RECOVERY-RECALL-METRICS`
+- **Next action:** Reply `continue` for `cp0256` Clean Verification Sweep #1 (`1/2`), or test on WS14 (`PEND-08`).
+
+---
+
+## Release `2.11.0.0` (`cp0254`) — 2026-12-28
+- **Delivered archive:** `HelioRise_v2.11.0.0_cp0254.zip` (parent `HelioRise_v2.10.0.0_cp0253.zip`, SHA-256 `f30a58a977f8a853b0f6191b68b9ccfe714c56258aba97c9b622db61935c1419`)
+- **Last verified build:** `HelioRise_v2.11.0.0_cp0254.zip` (`3/3` permitted sandbox checks PASS: `v2.11.0.0` version sync across 17/17 files + Preflight + 8 MiB MCP runtime guard + 0 `SyntaxWarning`s across 3 authorized test files + `7/7` CI ceilings + `0` interprocedural signature bugs + `589/589` read-only static contracts + clean-extraction import smoke; 271/274 remaining `tests/` files untouched; WS14 pytest/Node 20+/CUDA/official linters UNRUN/PENDING)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `DECISION-01-CLOSED-MCP-8MB`, `DECISION-02-CLOSED-SSE-UI-TEST-AND-RAW-DOCSTRING`, `VERSION-BUMP-V2.11.0.0`
+- **Next action:** Reply `continue` for `cp0255` Post-Release Clean Sweep #1 (`1/2`), or run WS14 `PEND-08` (`python -m pytest -q`).
+
+---
+
+## Release `2.10.0.0` (`cp0253`) — 2026-12-28
+- **Delivered archive:** `HelioRise_v2.10.0.0_cp0253.zip` (parent `HelioRise_v2.10.0.0_cp0252.zip`, SHA-256 `4acc256a48d79651d75f35abea25a7083c5a318c7a75548fb753e0824012332a`)
+- **Last verified build:** `HelioRise_v2.10.0.0_cp0253.zip` (`3/3` permitted sandbox checks PASS: all 3 newly discovered High bugs reproduced->fixed->verified, `7/7` CI ceilings PASS, `0` interprocedural signature bugs across 160 prod files, `589/589` read-only static contracts, Preflight `v2.10.0.0`, clean-extraction import smoke, `271/271` `tests/test_*.py` untouched; full pytest/CUDA/official linters UNRUN/PENDING on WS14)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `BUG-253-01-STANDALONE-SQLITESTORE-CRASH`, `BUG-253-02-SQLITE-DEAD-THREAD-POOL-LEAK`, `BUG-253-03-AUTO-VLM-NAN-AND-BAD-CLASS-CRASH`, `SENIOR-DIFF-REVIEW-V296810-VS-CP0252`
+- **Next action:** Reply `continue` for `cp0254` Post-Fix Clean Sweep #1 (`1/2`), or confirm `DECISION-01`/`DECISION-02`.
+
+---
+
+## Release `2.10.0.0` (`cp0252`) — 2026-12-27
+- **Delivered archive:** `HelioRise_v2.10.0.0_cp0252.zip` (parent `HelioRise_v2.10.0.0_cp0251.zip`, SHA-256 `f1cba47d72d1e291c16f770ed832d36a2ea1117b30d7208202e60327f674a866`)
+- **Last verified build:** `HelioRise_v2.10.0.0_cp0252.zip` (`3/3` permitted sandbox checks PASS: all 4 Wave-4 stage helpers unit-tested at runtime, `7/7` ratcheted CI ceilings PASS, `0` interprocedural signature bugs across 160 prod files, `589/589` read-only static contracts, Preflight `v2.10.0.0`, clean-extraction import smoke, `271/271` `tests/test_*.py` untouched; full pytest/CUDA/official linters UNRUN/PENDING on WS14)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `REM-01C-RADIOMETRY-STAGE-EXTRACT-W4`, `REM-01C-VLM-CHAT-STAGE-EXTRACT-W4`
+- **Next action:** Reply `continue` for `cp0253` (Post-Wave-4 Independent Clean Verification Sweep #1 `1/2`), or confirm `DECISION-01`/`DECISION-02`.
+
+---
+
+## Release `2.10.0.0` (`cp0251`) — 2026-12-27
+- **Delivered archive:** `HelioRise_v2.10.0.0_cp0251.zip` (parent `HelioRise_v2.10.0.0_cp0250.zip`, SHA-256 `33850ab1c68c13b5c363a16240e2ee5bd3fdaa3feac1040e7e3dde20d7625f63`)
+- **Last verified build:** `HelioRise_v2.10.0.0_cp0251.zip` (Post-Wave-3 Clean Sweep #2 `2/2` CLOSED: `8/8` permitted sandbox checks PASS, `0` failed, `3` pending WS14, `271/271` `tests/test_*.py` untouched)
+- **Status:** `CHECKPOINT` (Awaiting WS14 `PEND-08` target-host verification & `DECISION-01`/`DECISION-02` before `VERIFIED`)
+- **Completed IDs:** `PEND-09-POST-WAVE3-CLEAN-SWEEP-2-CP0251-CLOSED`
+- **Next action:** Confirm `DECISION-01` (MCP 8 MiB vs 2 MiB) & `DECISION-02` (update Node UI test on WS14), run WS14 `PEND-08`, or reply `continue` for optional `cp0252` Wave 4 complexity reduction.
+
+---
+
+## Release `2.10.0.0` (`cp0250`) — 2026-12-27
+- **Delivered archive:** `HelioRise_v2.10.0.0_cp0250.zip` (parent `HelioRise_v2.10.0.0_cp0249.zip`, SHA-256 `d2579f120233aafa4059521514cfc20f3d8b1d5777c135b03308ed6d552b4dc9`)
+- **Last verified build:** `HelioRise_v2.10.0.0_cp0250.zip` (Post-Wave-3 Clean Sweep #1 `1/2`: `8/8` permitted sandbox checks PASS, `0` failed, `3` pending WS14, `271/271` `tests/test_*.py` untouched)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `PEND-09-POST-WAVE3-CLEAN-SWEEP-1-CP0250-PASSED`
+- **Next action:** Reply `continue` for `cp0251`: Post-Wave-3 Independent Clean Verification Sweep #2 (`2/2`), or confirm `DECISION-01`/`DECISION-02`.
+
+---
+
+## Release `2.10.0.0` (`cp0249`) — 2026-12-27
+- **Delivered archive:** `HelioRise_v2.10.0.0_cp0249.zip` (parent `HelioRise_v2.10.0.0_cp0248.zip`, SHA-256 `3655bb3154105595706289fbc8e8ad68be464d825d9958f29b855ccf996ee5f0`)
+- **Last verified build:** `HelioRise_v2.10.0.0_cp0249.zip` (`3/3` permitted sandbox checks PASS: all 4 Wave-3 stage helpers unit-tested at runtime, `7/7` ratcheted CI ceilings PASS, `0` interprocedural signature bugs across 160 prod files, `589/589` read-only static contracts, Preflight `v2.10.0.0`, clean-extraction import smoke, `271/271` `tests/test_*.py` untouched; full pytest/CUDA/official linters UNRUN/PENDING on WS14)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `REM-01C-MISSED-GEOJSON-STAGE-EXTRACT-W3`
+- **Next action:** Reply `continue` for `cp0250` (Post-Wave-3 Independent Clean Verification Sweep #1 `1/2`), or confirm `DECISION-01`/`DECISION-02`.
+
+---
+
+## Release `2.10.0.0` (`cp0248`) — 2026-12-27
+- **Delivered archive:** `HelioRise_v2.10.0.0_cp0248.zip` (parent `HelioRise_v2.10.0.0_cp0247.zip`, SHA-256 `4b2a149a95381229e2a08acab8366b9e69d89caf51b0d11dd6c383440357b588`)
+- **Last verified build:** `HelioRise_v2.10.0.0_cp0248.zip` (Post-Wave-2 Clean Sweep #2 `2/2` CLOSED: `8/8` permitted sandbox checks PASS, `0` failed, `3` pending WS14, `271/271` `tests/test_*.py` untouched)
+- **Status:** `CHECKPOINT` (Awaiting WS14 `PEND-08` target-host verification & `DECISION-01`/`DECISION-02` before `VERIFIED`)
+- **Completed IDs:** `PEND-09-POST-WAVE2-CLEAN-SWEEP-2-CP0248-CLOSED`
+- **Next action:** Confirm `DECISION-01` (8 MiB vs 2 MiB MCP limit) & `DECISION-02` (update Node UI test on WS14), or reply `continue` for `cp0249` (`AUDIT-FOLLOWUP-04` Wave 3: `missed_geojson_import.py` decomposition).
+
+---
+
+## Release `2.10.0.0` (`cp0247`) — 2026-12-27
+- **Delivered archive:** `HelioRise_v2.10.0.0_cp0247.zip` (parent `HelioRise_v2.10.0.0_cp0246.zip`, SHA-256 `752cf4bc09ef64e6d696ea6581de01d17f961912baf51181f8c70ac8f877fb0e`)
+- **Last verified build:** `HelioRise_v2.10.0.0_cp0247.zip` (Post-Wave-2 Clean Sweep #1 `1/2`: `8/8` permitted sandbox checks PASS, `0` failed, `3` pending WS14, `271/271` `tests/test_*.py` untouched)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `PEND-09-POST-WAVE2-CLEAN-SWEEP-1-CP0247-PASSED`
+- **Next action:** Reply `continue` for `cp0248`: Post-Wave-2 Independent Clean Verification Sweep #2 (`2/2`), or confirm `DECISION-01`/`DECISION-02`.
+
+---
+
+## Release `2.10.0.0` (`cp0246`) — 2026-12-27
+- **Delivered archive:** `HelioRise_v2.10.0.0_cp0246.zip` (parent `HelioRise_v2.10.0.0_cp0245.zip`, SHA-256 `b1f34c019bf8b3425bdb66d85a81ab145ac1720b4f5617884039d27af5fdae96`)
+- **Last verified build:** `HelioRise_v2.10.0.0_cp0246.zip` (`3/3` permitted sandbox checks PASS: all 9 Wave-2 stage helpers unit-tested at runtime, 7/7 ratcheted CI ceilings PASS, `0` interprocedural signature bugs across 160 prod files, `589/589` read-only static contracts, Preflight `v2.10.0.0`, clean-extraction import smoke, `271/271` `tests/test_*.py` untouched; full pytest/CUDA/official linters UNRUN/PENDING on WS14)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `REM-01C-PREPARE-DATASET-STAGE-EXTRACT-W2`, `REM-01C-INFERENCE-RUNNER-STAGE-EXTRACT-W2`
+- **Next action:** Reply `continue` for `cp0247` (Post-Wave-2 Independent Clean Verification Sweep #1 `1/2`), or confirm `DECISION-01`/`DECISION-02`.
+
+---
+
+## Release `2.10.0.0` (`cp0245`) — 2026-12-27
+- **Delivered archive:** `HelioRise_v2.10.0.0_cp0245.zip` (parent `HelioRise_v2.10.0.0_cp0244.zip`, SHA-256 `39350eed7309f5bebd55919824a7059ebe6c32715b24be1e882c2bd84bef5d83`)
+- **Last verified build:** `HelioRise_v2.10.0.0_cp0245.zip` (`3/3` permitted sandbox checks PASS: all 6 extracted stage helpers unit-tested at runtime, 7/7 CI complexity ceilings PASS, `0` interprocedural signature bugs across 160 prod files, `589/589` read-only static contracts, Preflight `v2.10.0.0`, clean-extraction import smoke, `271/271` `tests/test_*.py` untouched; full pytest/CUDA/official linters UNRUN/PENDING on WS14)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `REM-01C-TRAIN-RUNNER-STAGE-EXTRACT-W1`, `CI-COMPLEXITY-GATE-01`
+- **Next action:** Reply `continue` for `cp0246` (`AUDIT-FOLLOWUP-04` Wave 2: decompose `prepare_virtual_dataset` / `import_missed_issues_from_geojson` / `run_detection_job`) or confirm `DECISION-01`/`DECISION-02`.
+
+---
+
+## Release `2.10.0.0` (`cp0244`) — 2026-12-27
+- **Delivered archive:** `HelioRise_v2.10.0.0_cp0244.zip` (parent `HelioRise_v2.10.0.0_cp0243.zip`, SHA-256 `67be4f82385991f7d3f0b2f07feae8e08259f8fba4f190b50f004b02ff5c580f`)
+- **Last verified build:** `HelioRise_v2.10.0.0_cp0244.zip` (Post-`cp0242` Re-Audit Sweep #2 `2/2` CLOSED: `8/8` permitted sandbox checks PASS, `0` failed, `3` pending WS14, `271/271` `tests/test_*.py` untouched)
+- **Status:** `CHECKPOINT` (Awaiting WS14 `PEND-08` target-host verification & `DECISION-01`/`DECISION-02` before `VERIFIED`)
+- **Completed IDs:** `PEND-09-POST-CP0242-REAUDIT-SWEEP-2-CP0244-CLOSED`
+- **Next action:** Confirm `DECISION-01` (8 MiB vs 2 MiB MCP limit) & `DECISION-02` (update Node UI test on WS14), or reply `continue` for `cp0245` (`AUDIT-FOLLOWUP-04` complexity reduction).
+
+---
+
+## Release `2.10.0.0` (`cp0243`) — 2026-12-27
+- **Delivered archive:** `HelioRise_v2.10.0.0_cp0243.zip` (parent `HelioRise_v2.10.0.0_cp0242.zip`, SHA-256 `aef800fa1cc23f495fbc18e873f26611a745a4732ec474f6d0ed8f53fb04e628`)
+- **Last verified build:** `HelioRise_v2.10.0.0_cp0243.zip` (Post-`cp0242` Re-Audit Sweep #1 `1/2`: `8/8` permitted sandbox checks PASS, `0` failed, `3` pending WS14, `271/271` `tests/test_*.py` untouched)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `PEND-09-POST-CP0242-REAUDIT-SWEEP-1-CP0243-PASSED`
+- **Next action:** Reply `continue` for `cp0244`: Post-`cp0242` Independent Comprehensive Re-Audit Sweep #2 (`2/2`), then WS14 `PEND-08`.
+
+---
+
+## Release `2.10.0.0` (`cp0242`) — 2026-12-27
+- **Delivered archive:** `HelioRise_v2.10.0.0_cp0242.zip` (parent `HelioRise_v2.10.0.0_cp0241.zip`, SHA-256 `b2356b406907ceb7a4281c4a29b7bf352041d4ea49687e47ab6e269940cc990a`)
+- **Last verified build:** `HelioRise_v2.10.0.0_cp0242.zip` (`3/3` permitted sandbox checks PASS: runtime `InferenceCancelled` propagation on `radiometry` [rasterio & fallback] + `yoloe_pass2`, `0` cancel-swallow blocks repo-wide, `0` interprocedural signature bugs across 160 prod `.py` files, `589/589` read-only static contracts, Preflight `v2.10.0.0`, clean-extraction import smoke, `271/271` `tests/test_*.py` untouched; full pytest/CUDA/mypy/official linters UNRUN/PENDING on WS14)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `BUG-242-01-CANCELLATION-PROPAGATION-SEVEN-SITES`, `BUG-242-02-SILENT-EXCEPT-OBSERVABILITY`
+- **Next action:** Reply `continue` for `cp0243`: Independent Comprehensive Re-Audit Sweep #1 (`1/2`), followed by `cp0244` (`2/2`).
+
+---
+
+## Release `2.10.0.0` (`cp0241`) — 2026-12-27
+- **Delivered archive:** `HelioRise_v2.10.0.0_cp0241.zip` (parent `HelioRise_v2.10.0.0_cp0240.zip`, SHA-256 `d65429b7467e62cb9a54f04220007e7b08a196239c45f2fe7f5440b284d47dfb`)
+- **Last verified build:** `HelioRise_v2.10.0.0_cp0241.zip` (`3/3` permitted sandbox checks PASS: `BUG-241-01/02/03/04` runtime quicktests, `0` interprocedural signature bugs across 160 prod `.py` files, `589/589` read-only static contracts, Preflight `v2.10.0.0`, clean-extraction import smoke, `271/271` `tests/test_*.py` untouched; full pytest/CUDA/mypy/official linters UNRUN/PENDING on WS14)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `BUG-241-01-MISSED-DIAGNOSTICS-ADAPTER-LOAD`, `BUG-241-02-IPV6-LOOPBACK-PROVIDER-URL`, `BUG-241-03-MISSING-TYPE-IMPORTS-AND-README-SYNC`, `BUG-241-04-FRONTEND-XSS-AUDIT-AND-WINDOW-OPEN`
+- **Next action:** Confirm `DECISION-01` (8 MiB vs 2 MiB MCP limit) & `DECISION-02` (update `test_review_and_job_lifecycle`), or reply `continue` for `cp0242` (`AUDIT-FOLLOWUP-04` complexity reduction).
+
+---
+
+## Release `2.10.0.0` (`cp0240`) — 2026-12-27
+- **Delivered archive:** `HelioRise_v2.10.0.0_cp0240.zip` (parent `HelioRise_v2.10.0.0_cp0239.zip`, SHA-256 `45e99a811a08b6170e94a29b190e7a7e4b2a74799a0e0fa05bc933ac058eaf3c`)
+- **Last verified build:** `HelioRise_v2.10.0.0_cp0240.zip` (`4/4` permitted sandbox checks PASS: 16 MCP attack vectors blocked, VLM/system-integrations quicktests, `0` interprocedural signature bugs across 160 prod `.py` files, `589/589` read-only static contracts, Preflight `v2.10.0.0`, clean-extraction import smoke, `271/271` `tests/test_*.py` untouched; full pytest/CUDA/official linters UNRUN/PENDING on WS14)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `BUG-240-01-MCP-PARENT-FOLDER-JAIL-HARDENING`, `BUG-240-02-SYSTEM-INTEGRATIONS-PORT-AND-ENV-INJECTION`, `BUG-240-03-VLM-ACTION-BOUNDARY-HARDENING`
+- **Next action:** Reply `continue` for `cp0241`: `AUDIT-FOLLOWUP-03` frontend XSS/injection security review & fixes in `thermoai/web/index.html`.
+
+---
+
+## Release `2.10.0.0` (`cp0239`) — 2026-12-27
+- **Delivered archive:** `HelioRise_v2.10.0.0_cp0239.zip` (parent `HelioRise_v2.10.0.0_cp0238.zip`, SHA-256 `dfca5f29d5aa8253d751f096f3cdaa42b9fac949ac4d818b506ed108678da5e3`)
+- **Last verified build:** `HelioRise_v2.10.0.0_cp0239.zip` (`4/4` permitted sandbox checks PASS: `0` interprocedural call-signature mismatches across `160` prod `.py` files, `BUG-239-01/02/03/04` runtime quicktests, `154/154` AST Ruff E4/F4, `589/589` read-only static test contracts, Preflight `v2.10.0.0`, clean-extraction startup import smoke, `271/271` `tests/test_*.py` untouched; full pytest/CUDA/official linters UNRUN/PENDING on WS14)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `BUG-239-01-FEEDBACK-DEDUP-SIGNATURE-CRASH`, `BUG-239-02-YOLOE-DOWNLOAD-TIMEOUT-KWARG-CRASH`, `BUG-239-03-CANONICAL-TOCTOU-SAFE-SHA256-FILE`, `BUG-239-04-FAIL-CLOSED-RBAC-DEFAULT-ADMIN`
+- **Next action:** Reply `continue` for `cp0240`: deep security review & fixes for `AUDIT-FOLLOWUP-01` (`mcp_data_access.py::validate_mcp_request_parent_folder_jail`) and `AUDIT-FOLLOWUP-02` (`vlm_service.py::execute_vlm_approved_action` + `routes/system_integrations.py`).
+
+---
+
+## Release `2.10.0.0` (`cp0238`) — 2026-12-27
+- **Delivered archive:** `HelioRise_v2.10.0.0_cp0238.zip` (parent `HelioRise_v2.10.0.0_cp0237.zip`, SHA-256 `ffdd828bc738537be81b43928c553e4cb46a9d95cdbf8df0d38386e32228e31a`)
+- **Last verified build:** `HelioRise_v2.10.0.0_cp0238.zip` (Post-`cp0236` Clean Sweep #2 `2/2` CLOSED: `7/7` independent probes PASS, `0` failed, `3` pending WS14, `154/154` `100%` CI ruff clean, `589/589` static test contracts PASS, `0` `.pyc` leaks, `271/271` `tests/test_*.py` untouched)
+- **Status:** `CHECKPOINT` (Sandbox-complete & `2/2` clean; awaiting Windows WS14 target-host sign-off `PEND-08` before `VERIFIED`)
+- **Completed IDs:** `PEND-09-POST-CP0236-CLEAN-SWEEP-2-CP0238-CLOSED`
+- **Next action:** Deploy `HelioRise_v2.10.0.0_cp0238.zip` on target Windows WS14 (24 GB CUDA GPU) to execute `PEND-08` (`Launch_Solar_PV_Thermography_Detection_App.bat`, `POST /api/v1/tests/run-all`, live CUDA `M-04` + YOLOE-26 auto-download, official linters).
+
+---
+
+## Release `2.10.0.0` (`cp0237`) — 2026-12-27
+- **Delivered archive:** `HelioRise_v2.10.0.0_cp0237.zip` (parent `HelioRise_v2.10.0.0_cp0236.zip`, SHA-256 `2eaeecaf759106c284dd164343053e6e0d876d8d705c968f9bd682f957a8bb17`)
+- **Last verified build:** `HelioRise_v2.10.0.0_cp0237.zip` (Post-`cp0236` Clean Sweep #1 `1/2`: `7/7` independent probes PASS, `0` failed, `3` pending WS14, `154/154` `100%` CI ruff clean, `589/589` static test contracts PASS, `0` `.pyc` leaks, `271/271` `tests/test_*.py` untouched)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `PEND-09-POST-CP0236-CLEAN-SWEEP-1-CP0237-PASSED`
+- **Next action:** Reply `continue` for `cp0238` (`v2.10.0.0`): Post-`cp0236` Independent Clean Verification Sweep #2 (`2/2` — closes `PEND-09`), then target-host Windows WS14 `PEND-08`.
+
+---
+
+## Release `2.10.0.0` (`cp0236`) — 2026-12-27
+- **Delivered archive:** `HelioRise_v2.10.0.0_cp0236.zip` (parent `HelioRise_v2.10.0.0_cp0235.zip`, SHA-256 `5fd1bf6ac63c6be3db244ee5f96143a7feb20be8b0f2ef838398e3ec5d68e84c`)
+- **Last verified build:** `HelioRise_v2.10.0.0_cp0236.zip` (`4/4` independent probes PASS, `0` failed, `3` pending WS14, `154/154` whole-package `thermoai/` Ruff `E4,E7,E9,F` clean, `589/589` static test contracts PASS, `0` `.pyc` leaks, `271/271` `tests/test_*.py` untouched)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `BUG-236-01-FINAL-10-MODULES-RUFF-HYGIENE`, `CI-RUFF-PARITY-100PCT-WHOLE-PACKAGE-THERMOAI`
+- **Next action:** Reply `continue` for `cp0237` (`v2.10.0.0`): Post-`cp0236` Independent Clean Verification Sweep #1 (`1/2`), followed by `cp0238` (`2/2`).
+
+---
+
+## Release `2.10.0.0` (`cp0235`) — 2026-12-27
+- **Delivered archive:** `HelioRise_v2.10.0.0_cp0235.zip` (parent `HelioRise_v2.10.0.0_cp0234.zip`, SHA-256 `7b15deb09bc2108d2863b2ee7d1fa0fa1cf866178ef58342476e6d6976dfdb55`)
+- **Last verified build:** `HelioRise_v2.10.0.0_cp0235.zip` (Post-`cp0233` Clean Sweep #2 `2/2` CLOSED: `7/7` independent probes PASS, `0` failed, `3` pending WS14, `144/144` CI ruff clean, `589/589` static test contracts PASS, `0` `.pyc` leaks, `271/271` `tests/test_*.py` untouched)
+- **Status:** `CHECKPOINT` (Sandbox-complete & `2/2` clean; awaiting Windows WS14 target-host sign-off `PEND-08` before `VERIFIED`)
+- **Completed IDs:** `PEND-09-POST-CP0233-CLEAN-SWEEP-2-CP0235-CLOSED`
+- **Next action:** Deploy `HelioRise_v2.10.0.0_cp0235.zip` on target Windows WS14 (24 GB CUDA GPU) to execute `PEND-08` (`Launch_Solar_PV_Thermography_Detection_App.bat`, `POST /api/v1/tests/run-all`, live CUDA `M-04` + YOLOE-26 auto-download, official linters).
+
+---
+
+## Release `2.10.0.0` (`cp0234`) — 2026-12-27
+- **Delivered archive:** `HelioRise_v2.10.0.0_cp0234.zip` (parent `HelioRise_v2.10.0.0_cp0233.zip`, SHA-256 `8bb27a6f8f1123e12ba937067b74369812ebb33ebe653d47e7e15cf56f486ac1`)
+- **Last verified build:** `HelioRise_v2.10.0.0_cp0234.zip` (Post-`cp0233` Clean Sweep #1 `1/2`: `7/7` independent probes PASS, `0` failed, `3` pending WS14, `144/144` CI ruff clean, `589/589` static test contracts PASS, `0` `.pyc` leaks, `271/271` `tests/test_*.py` untouched)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `PEND-09-POST-CP0233-CLEAN-SWEEP-1-CP0234-PASSED`
+- **Next action:** Reply `continue` for `cp0235` (`v2.10.0.0`): Post-`cp0233` Independent Clean Verification Sweep #2 (`2/2` — closes `PEND-09`), then target-host Windows WS14 `PEND-08`.
+
+---
+
+## Release `2.10.0.0` (`cp0233`) — 2026-12-27
+- **Delivered archive:** `HelioRise_v2.10.0.0_cp0233.zip` (parent `HelioRise_v2.10.0.0_cp0232.zip`, SHA-256 `84104fdd9a6d14a379fe5042b0900a09a607fd83c05b67df679733f2e36bcf36`)
+- **Last verified build:** `HelioRise_v2.10.0.0_cp0233.zip` (`4/4` independent probes PASS, `0` failed, `3` pending WS14, `144/144` CI ruff clean, `589/589` read-only static test contracts PASS, `0` `.pyc` leaks, `271/271` `tests/test_*.py` untouched)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `BUG-233-01-16-MODULE-E402-E731-F841-HYGIENE`, `CI-RUFF-PARITY-WAVE3-144-MODULES`
+- **Next action:** Reply `continue` for `cp0234` (`v2.10.0.0`): Post-`cp0233` Independent Clean Verification Sweep #1 (`1/2`), followed by `cp0235` (`2/2`).
+
+---
+
+## Release `2.10.0.0` (`cp0232`) — 2026-12-27
+- **Delivered archive:** `HelioRise_v2.10.0.0_cp0232.zip` (parent `HelioRise_v2.10.0.0_cp0231.zip`, SHA-256 `a9f55f4cc74f53f7faeb7d1a25f7e8c4ae4741a15298f273b2729f6fa097f8ff`)
+- **Last verified build:** `HelioRise_v2.10.0.0_cp0232.zip` (Post-`cp0230` Clean Sweep #2 `2/2` CLOSED: `7/7` independent probes PASS, `0` failed, `3` pending WS14, `124/124` CI ruff clean, `589/589` static test contracts PASS, `0` `.pyc` leaks, `271/271` `tests/test_*.py` untouched)
+- **Status:** `CHECKPOINT` (Sandbox-complete & `2/2` clean; awaiting Windows WS14 target-host sign-off `PEND-08` before `VERIFIED`)
+- **Completed IDs:** `PEND-09-POST-CP0230-CLEAN-SWEEP-2-CP0232-CLOSED`
+- **Next action:** Deploy `HelioRise_v2.10.0.0_cp0232.zip` on target Windows WS14 (24 GB CUDA GPU) to execute `PEND-08` (`Launch_Solar_PV_Thermography_Detection_App.bat`, `POST /api/v1/tests/run-all`, live CUDA `M-04` + YOLOE-26 auto-download, official linters).
+
+---
+
+## Release `2.10.0.0` (`cp0231`) — 2026-12-27
+- **Delivered archive:** `HelioRise_v2.10.0.0_cp0231.zip` (parent `HelioRise_v2.10.0.0_cp0230.zip`, SHA-256 `756a4172bbbc011ac554788a8c5a41c67a4a4faf5beddc188ab73009cce2a0bb`)
+- **Last verified build:** `HelioRise_v2.10.0.0_cp0231.zip` (Post-`cp0230` Clean Sweep #1 `1/2`: `7/7` independent probes PASS, `0` failed, `3` pending WS14, `124/124` CI ruff clean, `589/589` static test contracts PASS, `0` `.pyc` leaks, `271/271` `tests/test_*.py` untouched)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `PEND-09-POST-CP0230-CLEAN-SWEEP-1-CP0231-PASSED`
+- **Next action:** Reply `continue` for `cp0232` (`v2.10.0.0`): Post-`cp0230` Independent Clean Verification Sweep #2 (`2/2` — closes `PEND-09`), then target-host Windows WS14 `PEND-08`.
+
+---
+
+## Release `2.10.0.0` (`cp0230`) — 2026-12-27
+- **Delivered archive:** `HelioRise_v2.10.0.0_cp0230.zip` (parent `HelioRise_v2.10.0.0_cp0229.zip`, SHA-256 `bb5a20600150debe1ac78c49aa31316c1d0015558933fbeaa0b321a5d8aed967`)
+- **Last verified build:** `HelioRise_v2.10.0.0_cp0230.zip` (`4/4` independent probes PASS, `0` failed, `3` pending WS14, `124/124` CI ruff clean, `589/589` read-only static test contracts PASS, `0` `.pyc` leaks, `271/271` `tests/test_*.py` untouched)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `BUG-230-01-CI-RUFF-E402-FIXES`, `BUG-230-02-E402-E731-E741-CLEANUP`, `CI-RUFF-PARITY-WAVE2-124-MODULES`
+- **Next action:** Reply `continue` for `cp0231` (`v2.10.0.0`): Post-`cp0230` Independent Clean Verification Sweep #1 (`1/2`), followed by `cp0232` (`2/2`).
+
+---
+
+## Release `2.10.0.0` (`cp0229`) — 2026-12-27
+- **Delivered archive:** `HelioRise_v2.10.0.0_cp0229.zip` (parent `HelioRise_v2.9.68.98_cp0228.zip`, SHA-256 `e6e6b7f7429fae95055015cb2769bd291bc494fc3ed04b6159820a16c62e8882`)
+- **Last verified build:** `HelioRise_v2.10.0.0_cp0229.zip` (Minor release `v2.10.0.0` + Clean Sweep #2 `2/2` CLOSED: `6/6` independent probes PASS, `0` failed, `3` pending WS14, `589/589` static test contracts PASS, `0` `.pyc` leaks, `271/271` `tests/test_*.py` untouched)
+- **Status:** `CHECKPOINT` (Sandbox-complete & `2/2` clean; awaiting Windows WS14 target-host sign-off `PEND-08` before `VERIFIED`)
+- **Completed IDs:** `MINOR-VERSION-BUMP-V2-10-0-0`, `PEND-09-POST-CP0227-CLEAN-SWEEP-2-CP0229-CLOSED`
+- **Next action:** Deploy `HelioRise_v2.10.0.0_cp0229.zip` on target Windows WS14 (24 GB CUDA GPU) to execute `PEND-08` (`POST /api/v1/tests/run-all`, live CUDA/YOLOE-26 auto-download & `M-04`, official linters).
+
+---
+
+## Release `2.9.68.98` (`cp0228`) — 2026-12-27
+- **Delivered archive:** `HelioRise_v2.9.68.98_cp0228.zip` (parent `HelioRise_v2.9.68.98_cp0227.zip`, SHA-256 `8fe62525fbe19fbba976ab1256d221e8840042874cd372cfa77b36e2bb79654c`)
+- **Last verified build:** `HelioRise_v2.9.68.98_cp0228.zip` (Post-`cp0227` Clean Sweep #1 `1/2`: `6/6` independent probes PASS, `0` failed, `3` pending WS14, `589/589` static test contracts PASS, `0` `.pyc` leaks, `271/271` `tests/test_*.py` untouched)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `PEND-09-POST-CP0227-CLEAN-SWEEP-1-CP0228-PASSED`
+- **Next action:** Reply `continue` for `cp0229` (`v2.9.68.98`): Post-`cp0227` Independent Clean Verification Sweep #2 (`2/2` — closes `PEND-09`), then target-host Windows WS14 `PEND-08`.
+
+---
+
+## Release `2.9.68.98` (`cp0227`) — 2026-12-27
+- **Delivered archive:** `HelioRise_v2.9.68.98_cp0227.zip` (parent `HelioRise_v2.9.68.98_cp0226.zip`, SHA-256 `6ed48877b6298c167f19adb6aa4419e82b8ec9ecae51d378ac251c3d3cf2ec38`)
+- **Last verified build:** `HelioRise_v2.9.68.98_cp0227.zip` (`4/4` independent probes PASS, `0` failed, `3` pending WS14, `318` unique routes, `139/139` UI->API, `117/117` MCP->API, `589/589` static test contracts PASS, `0` missing CSS, `0` `.pyc` leaks, `271/271` `tests/test_*.py` untouched)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `BUG-227-01-MCP-YOLOE-AND-ONDEMAND-ZIP-INHERITANCE`, `BUG-227-02-EMAIL-OPTION3-ONDEMAND-ZIP-BUILD`
+- **Next action:** Reply `continue` for `cp0228` (`v2.9.68.98`): Post-`cp0227` Independent Clean Verification Sweep #1 (`1/2`), followed by `cp0229` (`2/2`).
+
+---
+
+## Release `2.9.68.98` (`cp0226`) — 2026-12-27
+- **Delivered archive:** `HelioRise_v2.9.68.98_cp0226.zip` (parent `HelioRise_v2.9.68.98_cp0225.zip`, SHA-256 `093899473acfb8e53da701267059c5a11d01cb51d455e91b9b0240118886300c`)
+- **Last verified build:** `HelioRise_v2.9.68.98_cp0226.zip` (`4/4` independent probes PASS, `0` failed, `3` pending WS14, `318` unique routes, `139/139` UI->API, `117/117` MCP->API, `589/589` read-only static test contracts PASS, balanced JS, `0` missing CSS, `0` `.pyc` leaks, `271/271` `tests/test_*.py` untouched)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `CACHE-CLEAR-01-SETTINGS-CLEAR-ALL-OLD-FILES`, `ONDEMAND-ZIP-01-BUILD-ZIP-ONLY-WHEN-ASKED`, `BATCH-YOLOE-DEFAULT-WIRING-FIX`
+- **Next action:** Reply `continue` for `cp0227` (`v2.9.68.98`): Post-Waves 1–3 Full Line-by-Line Wiring Audit & Clean Verification Sweep #1 (`1/2`), followed by `cp0228` (`2/2`).
+
+---
+
+## Release `2.9.68.98` (`cp0225`) — 2026-12-27
+- **Delivered archive:** `HelioRise_v2.9.68.98_cp0225.zip` (parent `HelioRise_v2.9.68.98_cp0224.zip`, SHA-256 `7090e8f76111a49df0386744f7ad56e21cff08a50654bfe88941950f288ab152`)
+- **Last verified build:** `HelioRise_v2.9.68.98_cp0225.zip` (`4/4` independent probes PASS, `0` failed, `3` pending WS14, `589/589` read-only static test contracts PASS, balanced JS, `0` missing CSS, `0` `.pyc` leaks, `271/271` `tests/test_*.py` untouched)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `FEEDBACK-ONLY-TRAIN-01-HARVESTED-FEEDBACK-ONLY-TRAINING`
+- **Next action:** Reply `continue` for `cp0226` (`v2.9.68.98`): Wave 3 (`CACHE-CLEAR-AND-ONDEMAND-ZIP-01` — Settings Clear Cache option + strictly on-demand `.zip` creation).
+
+---
+
+## Release `2.9.68.98` (`cp0224`) — 2026-12-27
+- **Delivered archive:** `HelioRise_v2.9.68.98_cp0224.zip` (parent `HelioRise_v2.9.68.98_cp0223.zip`, SHA-256 `bc169891d707f1f90819ed6e433e1080983e7ef3774eecb84b0c28c301b6d371`)
+- **Last verified build:** `HelioRise_v2.9.68.98_cp0224.zip` (`4/4` independent probes PASS, `0` failed, `3` pending WS14, `589/589` read-only static test contracts PASS, `0` missing CSS, `0` `.pyc` leaks, `271/271` `tests/test_*.py` untouched)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `YOLOE-AUTO-01-AUTO-DOWNLOAD-AND-DEFAULT-USAGE`
+- **Next action:** Reply `continue` for `cp0225` (`v2.9.68.98`): Wave 2 (`FEEDBACK-ONLY-TRAIN-01` — support training with only harvested feedback).
+
+---
+
+## Release `2.9.68.98` (`cp0223`) — 2026-12-27
+- **Delivered archive:** `HelioRise_v2.9.68.98_cp0223.zip` (parent `HelioRise_v2.9.68.98_cp0222.zip`, SHA-256 `b04418773081d6ef5c6c450561e6b635372dd9d1b531e8306b98b57b9a0d8306`)
+- **Last verified build:** `HelioRise_v2.9.68.98_cp0223.zip` (`5/5` independent probes PASS, `0` failed, `3` pending WS14, `589/589` read-only static test contracts PASS, `0` unmatched MCP/UI routes, `0` `.pyc` leaks, `271/271` `tests/test_*.py` untouched)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `BUG-223-01-MCP-TIMEOUT-ROUTE-PARITY-AND-QUERY-STRIP`, `BUG-223-02-PEP484-EXPLICIT-REEXPORTS`, `CI-RUFF-PARITY-WAVE1-41-MODULES`
+- **Next action:** Reply `continue` for `cp0224` (`v2.9.68.98`) Post-`cp0223` Independent Clean Verification Sweep #1 (`1/2`), followed by `cp0225` (`2/2`) and Windows WS14 `PEND-08`.
+
+---
+
+## Release `2.9.68.98` (`cp0222`) — 2026-12-26
+- **Delivered archive:** `HelioRise_v2.9.68.98_cp0222.zip` (parent `HelioRise_v2.9.68.98_cp0221.zip`, SHA-256 `bb6bac0e942d8dde5ada79a81eff3b6cce11ca0a2a0329c57764a90a5be89da6`)
+- **Last verified build:** `HelioRise_v2.9.68.98_cp0222.zip` (Post-`cp0221` Clean Sweep #1 `1/2`: `57/57` checks PASS, `0` failed, `3` pending WS14, `0` `.pyc` leaks)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `PEND-09-POST-CP0221-CLEAN-SWEEP-1-CP0222-PASSED`
+- **Next action:** Reply `continue` for `cp0223` Clean Verification Sweep #2 (`2/2`), then Windows WS14 `PEND-08` acceptance.
+
+---
+
+## Release `2.9.68.98` (`cp0221`) — 2026-12-26
+- **Delivered archive:** `HelioRise_v2.9.68.98_cp0221.zip` (parent `HelioRise_v2.9.68.98_cp0220.zip`, SHA-256 `194b5905bc7cf1ef9608ae58f5b25130fb8b8807a21ed1d24d0ec869d63ff77b`)
+- **Last verified build:** `HelioRise_v2.9.68.98_cp0221.zip` (`55/55` checks PASS, `0` failed, `3` pending WS14, `0` `.pyc` leaks)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `CHU-TENANT-01-CHUNKED-UPLOADS-TENANT-BINDING`
+- **Next action:** Reply `continue` for `cp0222` Clean Sweep #1 (`1/2`), then `cp0223` Clean Sweep #2 (`2/2`), then Windows WS14 `PEND-08`.
+
+---
+
+## Release `2.9.68.98` (`cp0220`) — 2026-12-26
+- **Delivered archive:** `HelioRise_v2.9.68.98_cp0220.zip` (parent `HelioRise_v2.9.68.98_cp0219.zip`, SHA-256 `52ac5345751197a0a387aa2190f428e946bb15a160034fd02ff2a914200dbb91`)
+- **Last verified build:** `HelioRise_v2.9.68.98_cp0220.zip` (`54/54` checks PASS, `0` failed, `3` pending WS14, `0` `.pyc` leaks)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `BUG-220-01-AUTH-RECURSION-DEPTH-GUARD`
+- **Next action:** Reply `continue` for `cp0221` (`CHU-TENANT-01`), then Clean Sweeps `1/2` & `2/2`, and Windows WS14 `PEND-08`.
+
+---
+
+## Release `2.9.68.98` (`cp0219`) — 2026-12-26
+- **Delivered archive:** `HelioRise_v2.9.68.98_cp0219.zip` (parent `HelioRise_v2.9.68.97_cp0218.zip`, SHA-256 `c456d699f92031e0b08668f1b9c5c8dba5107be024928a939c4ad8b5902875e3`)
+- **Last verified build:** `HelioRise_v2.9.68.98_cp0219.zip` (`53/53` checks PASS, `0` failed, `3` pending WS14, `0` `.pyc` leaks)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `BUG-219-01-HR-AUD-09-BATCH-NESTED-HPP-AND-ROUTES-HARDENING`, `BUG-219-02-REM-01C-ZERO-UNUSED-IMPORTS-F401-CLEANUP`, `BUG-219-03-CP0216-TECH-DETECTION-POSITIVE-ASSERTIONS`
+- **Next action:** Reply `continue` for `cp0220` Clean Sweep #1 (`1/2`), followed by `cp0221` Clean Sweep #2 (`2/2`).
+
+---
+
+## Release `2.9.68.97` (`cp0218`) — 2026-12-26
+- **Delivered archive:** `HelioRise_v2.9.68.97_cp0218.zip` (parent `HelioRise_v2.9.68.97_cp0217.zip`, SHA-256 `003e64f3dccae0a0d7f7c4fe2fca754f44cc8d4715b760f79d6999315bf0fc18`)
+- **Last verified build:** `HelioRise_v2.9.68.97_cp0218.zip` (Post-`cp0216` Clean Sweep #2 `2/2` — `PEND-09` CLOSED: `51/51` checks PASS, `0` failed, `3` pending WS14, `0` `.pyc` leaks)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `PEND-09-POST-CP0216-CLEAN-SWEEP-2-CP0218-PASSED`
+- **Next action:** Execute Windows WS14 `PEND-08` acceptance for `VERIFIED` sign-off, or reply `continue` for optional `REM-01c` decomposition.
+
+---
+
+## Release `2.9.68.97` (`cp0217`) — 2026-12-26
+- **Delivered archive:** `HelioRise_v2.9.68.97_cp0217.zip` (parent `HelioRise_v2.9.68.97_cp0216.zip`, SHA-256 `f45bd8f8886bac96833db53f1dcf2cba9423d2589611a2afb0fcc329bdef9bc8`)
+- **Last verified build:** `HelioRise_v2.9.68.97_cp0217.zip` (Post-`cp0216` Clean Sweep #1 `1/2`: `50/50` checks PASS, `0` failed, `3` pending WS14, `0` `.pyc` leaks)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `PEND-09-POST-CP0216-CLEAN-SWEEP-1-CP0217-PASSED`
+- **Next action:** Reply `continue` for `cp0218` Clean Verification Sweep #2 (`2/2`), or run Windows WS14 `PEND-08` acceptance.
+
+---
+
+## Release `2.9.68.97` (`cp0216`) — 2026-12-26
+- **Delivered archive:** `HelioRise_v2.9.68.97_cp0216.zip` (parent `HelioRise_v2.9.68.96_cp0215.zip`, SHA-256 `49c35b785923202f7c15957c8bbb8ba77c64196fdb62575780fb612e76bd9bab`)
+- **Last verified build:** `HelioRise_v2.9.68.97_cp0216.zip` (`50/50` checks PASS, `0` failed, `3` pending WS14, `0` `.pyc` leaks)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `REM-01C-DATASET-DISCOVERY-EXTRACTION`, `REM-01C-AUTO-VLM-REVIEW-EXTRACTION`
+- **Next action:** Reply `continue` for `cp0217` (further `REM-01c` decomposition or Post-`cp0216` Clean Sweeps `1/2` & `2/2`) or run Windows WS14 `PEND-08` acceptance.
+
+---
+
+## Release `2.9.68.96` (`cp0215`) — 2026-12-26
+- **Delivered archive:** `HelioRise_v2.9.68.96_cp0215.zip` (parent `HelioRise_v2.9.68.95_cp0214.zip`, SHA-256 `5390fcdadd174ba4c3d1d35717116034664433f251ea380f4ac89ed7abd0f9f7`)
+- **Last verified build:** `HelioRise_v2.9.68.96_cp0215.zip` (Clean Sweep #2 `2/2` — `PEND-09` CLOSED: `48/48` checks PASS, `0` failed, `3` pending WS14, `0` `.pyc` leaks)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `PEND-09-CLEAN-AUDIT-SWEEP-2-CP0215-PASSED`
+- **Next action:** Run Windows WS14 `PEND-08` acceptance for `VERIFIED` sign-off, or reply `continue` for optional `REM-01c` decomposition.
+
+---
+
+## Release `2.9.68.95` (`cp0214`) — 2026-12-26
+- **Delivered archive:** `HelioRise_v2.9.68.95_cp0214.zip` (parent `HelioRise_v2.9.68.94_cp0213.zip`, SHA-256 `f0a326a30913789b883da59b28544ed0bb6dbe25698fb45ce9378ee5309ec820`)
+- **Last verified build:** `HelioRise_v2.9.68.95_cp0214.zip` (Clean Sweep #1 `1/2`: `47/47` checks PASS, `0` failed, `3` pending WS14, `0` `.pyc` leaks)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `PEND-09-CLEAN-AUDIT-SWEEP-1-CP0214-PASSED`
+- **Next action:** Reply `continue` for `cp0215` Clean Verification Sweep #2 (`2/2`), or run Windows WS14 `PEND-08` acceptance.
+
+---
+
+## Release `2.9.68.94` (`cp0213`) — 2026-12-26
+- **Delivered archive:** `HelioRise_v2.9.68.94_cp0213.zip` (parent `HelioRise_v2.9.68.93_cp0212.zip`, SHA-256 `f06e6786c0e7a818a9d59fd560a6d79173502a2c9a92b9534094c8ed2e3cb611`)
+- **Last verified build:** `HelioRise_v2.9.68.94_cp0213.zip` (`47/47` checks PASS, `0` failed, `3` pending WS14, `0` `.pyc` leaks)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `BUG-213-01-CLEANUP-BOUNDS-SIGNATURE-AND-UI-TOAST-FIX`, `BUG-213-02-GPU-STATUS-ACTIVE-QUEUE-JOBS-FIX`, `CP0213-INTERPROCEDURAL-SIGNATURE-AUDIT-GUARD`
+- **Next action:** Reply `continue` for `cp0214` Clean Verification Sweep #1 (`1/2`), followed by `cp0215` Clean Verification Sweep #2 (`2/2`).
+
+---
+
+## Release `2.9.68.93` (`cp0212`) — 2026-12-26
+- **Delivered archive:** `HelioRise_v2.9.68.93_cp0212.zip` (parent `HelioRise_v2.9.68.92_cp0211.zip`, SHA-256 `cb10e2f891bbcc0bc5ca9f3bf86c66e330b47e88beb3c2167a479c565c6a6594`)
+- **Last verified build:** `HelioRise_v2.9.68.93_cp0212.zip` (`44/44` checks PASS, `0` failed, `3` pending WS14, `0` `.pyc` leaks)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `REM-01C-EXPORT-METADATA-EXTRACTION`, `REM-01C-GEOJSON-IMPORT-HELPERS-EXTRACTION`
+- **Next action:** Reply `continue` for `cp0213` Independent Clean Verification Sweep #1 (`1/2`), followed by Clean Sweep #2 (`2/2`).
+
+---
+
+## Release `2.9.68.92` (`cp0211`) — 2026-12-26
+- **Delivered archive:** `HelioRise_v2.9.68.92_cp0211.zip` (parent `HelioRise_v2.9.68.91_cp0210.zip`, SHA-256 `2ba681836063591d7cc3cde5fd6bf3551429837ff503538093b0b0a8af4ecc6b`)
+- **Last verified build:** `HelioRise_v2.9.68.92_cp0211.zip` (`42/42` checks PASS, `0` failed, `3` pending WS14, `0` `.pyc` leaks)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `REM-01C-M03-TRAINING-MATH-EXTRACTION`, `REV33-CANVAS-01B-CSS-DEDUP-AND-LOCALSTORAGE-MIGRATION`
+- **Next action:** Reply `continue` for `cp0212` (`REM-01c` further Strangler-Fig extraction) or begin final Clean Sweeps `1/2` & `2/2`.
+
+---
+
+## Release `2.9.68.91` (`cp0210`) — 2026-12-26
+- **Delivered archive:** `HelioRise_v2.9.68.91_cp0210.zip` (parent `HelioRise_v2.9.68.90_cp0209.zip`, SHA-256 `9763c26cbebe4a0d35f16583cd6f2f7933ec213f3d95ebc33ffe26ef4c08259b`)
+- **Last verified build:** `HelioRise_v2.9.68.91_cp0210.zip` (`40/40` checks PASS, `0` failed, `3` pending WS14, `0` `.pyc` leaks)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `REM-01B-MYPY-89PCT-AND-DOCSTRINGS-99PCT-CLOSED`
+- **Next action:** Reply `continue` for `cp0211` `REV33-CANVAS-01b` CSS/localStorage cleanup & `REM-01c` modular decomposition (keeping clean sweeps after all implementations).
+
+---
+
+## Release `2.9.68.90` (`cp0209`) — 2026-12-26
+- **Delivered archive:** `HelioRise_v2.9.68.90_cp0209.zip` (parent `HelioRise_v2.9.68.89_cp0208.zip`, SHA-256 `283b8e98007d11933a2be25333b171d43cf29e98fba014fd71e3b836a40a873d`)
+- **Last verified build:** `HelioRise_v2.9.68.90_cp0209.zip` (`38/38` checks PASS, `0` failed, `3` pending WS14, `265/265` prior `tests/` untouched, `0` `.pyc` leaks)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `HR-AUD-09-HOSTED-TENANCY-ENFORCEMENT-AND-TESTS`
+- **Next action:** Reply `continue` for `cp0210` `REM-01b` (mypy >=85% + public docstrings >=90%), keeping clean sweeps after all implementations.
+
+---
+
+## Release `2.9.68.89` (`cp0208`) — 2026-12-26
+- **Delivered archive:** `HelioRise_v2.9.68.89_cp0208.zip` (parent `HelioRise_v2.9.68.88_cp0207.zip`, SHA-256 `089c7da2e712657466a75e5fd3f47566fca61efdf7724cb2c58b0d09e7c2745c`)
+- **Last verified build:** `HelioRise_v2.9.68.89_cp0208.zip` (`37/37` targeted + `418` broad live tests PASS, `0` failed, `3` pending WS14, `265/265` `tests/` untouched, `0` `.pyc` leaks)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `BUG-208-01-GSD-GEODESIC-METHOD-CONTRACT-FIX`
+- **Next action:** Reply `continue` for `cp0209` Post-`cp0208` Clean Sweep #1 (`1/2`) or run Windows WS14 `PEND-08` acceptance.
+
+---
+
+## Release `2.9.68.88` (`cp0207`) — 2026-12-26
+- **Delivered archive:** `HelioRise_v2.9.68.88_cp0207.zip` (parent `HelioRise_v2.9.68.87_cp0206.zip`, SHA-256 `9b3d0fdc9255bc6b313bec478fd4ae98646775611d7488bb1667b60f619c97f4`)
+- **Last verified build:** `HelioRise_v2.9.68.88_cp0207.zip` (`35/35` checks PASS: `31/31` live tests + `419/419` py compile + `0` prod asserts + `0` undef globals + `0` `.pyc` leaks + preflight; `0` failed; `3` pending WS14)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `BUG-207-01-REVIEWPAGE-CTRL-A-MULTI-DELETE-AND-UNDO-FIX`, `BUG-207-02-ALL-99-MCP-TOOLS-ASYNC-TO-THREAD`, `REV33-CANVAS-01A-32X32-FLAT-SPATIAL-GRID-CULLING-AND-HITTEST`
+- **Next action:** Reply `continue` for `cp0208` Post-`cp0207` Clean Sweep #1 (`1/2`) or run Windows WS14 `PEND-08` acceptance.
+
+---
+
+## Release `2.9.68.87` (`cp0206`) — 2026-12-26
+- **Delivered archive:** `HelioRise_v2.9.68.87_cp0206.zip` (parent `HelioRise_v2.9.68.86_cp0205.zip`, SHA-256 `73b5dd014d3140bea7c93183a6e53f51938b68cf9a86f56280ab638b4fb6144b`)
+- **Last verified build:** `HelioRise_v2.9.68.87_cp0206.zip` (`28/28` checks PASS: `24/24` live regression tests + `418/418` py compile + `0` prod asserts + `0` undef globals + `0` `.pyc` leaks + preflight; `0` failed; `3` pending WS14)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `ASAP-01-05A-CLS-PW-AND-INCOMPLETE-IGNORE-THRESH`, `ASAP-02-MCP-ASYNC-TO-THREAD-AND-KEEPALIVE-75`, `ASAP-03-RESTORE-3-WS14-PYTEST-CONTRACTS`, `ASAP-04-YOLOE-CONTIGUOUS-CLS-AND-FORWARD-CONF-FLOOR`, `ASAP-05B-CANVAS-SELECT-PAN-AND-DELETE-SHORTCUTS`, `ASAP-06-ONNX-DOCSTRING-VULTURE-IMPORTS-AND-SQL-ALLOWLISTS`
+- **Next action:** Reply `continue` for `cp0207` Post-`cp0206` Clean Sweep #1 (`1/2`) or run Windows WS14 `PEND-08` acceptance.
+
+---
+
+## Release `2.9.68.86` (`cp0205`) — 2026-12-26
+- **Delivered archive:** `HelioRise_v2.9.68.86_cp0205.zip` (parent `HelioRise_v2.9.68.85_cp0204.zip`, SHA-256 `f93172c6a5d81b7cef5550eea9e0401fc65dec18a439efb58d13ee80ba93e684`)
+- **Last verified build:** `HelioRise_v2.9.68.86_cp0205.zip` (`24/24` checks PASS, `0` failed, `3` pending WS14, `263/263` `tests/` untouched, `0` `.pyc` leaks)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `PKG-205-01-ZERO-PYCACHE-ARCHIVE-GATE`, `CONTRACT-205-02-PENDING-TASKS-CP0081-PARITY`
+- **Rollback:** Restore `HelioRise_v2.9.68.85_cp0204.zip` (`f93172c6a5d81b7cef5550eea9e0401fc65dec18a439efb58d13ee80ba93e684`).
+- **Next action:** Reply `continue` for `cp0206` Post-`cp0205` Clean Sweep #1 (`1/2`) or run Windows WS14 `PEND-08` acceptance.
+
+---
+
+## Release `2.9.68.85` (`cp0204`) — 2026-12-26
+- **Delivered archive:** `HelioRise_v2.9.68.85_cp0204.zip` (parent `HelioRise_v2.9.68.84_cp0203.zip`, SHA-256 `3d40dec58ee96d853395cd429bf068365551527df5c427496d3c54e85a2862ed`)
+- **Last verified build:** `HelioRise_v2.9.68.85_cp0204.zip` (`19/19` checks PASS: `15/15` live audit regression tests + `417/417` py compile + `0` prod `B101` asserts + `0` undefined globals + `246/246` static contracts + preflight; `0` failed; `3` pending WS14)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `SUPP-STATIC-01-DEAD-CODE-AND-B101-ASSERTS-CLOSED`
+- **Rollback:** Restore `HelioRise_v2.9.68.84_cp0203.zip` (`3d40dec58ee96d853395cd429bf068365551527df5c427496d3c54e85a2862ed`).
+- **Next action:** Reply `continue` for `cp0205` Post-`cp0204` Clean Sweep #1 (`1/2`) or run Windows WS14 `PEND-08` acceptance.
+
+---
+
+## Release `2.9.68.84` (`cp0203`) — 2026-12-26
+- **Delivered archive:** `HelioRise_v2.9.68.84_cp0203.zip` (parent `HelioRise_v2.9.68.83_cp0202.zip`, SHA-256 `73048b0e6390ae9b6e30c06645975bfee140ec65d93ededed4408d40e8e4eef2`)
+- **Last verified build:** `HelioRise_v2.9.68.84_cp0203.zip` (Clean Sweep #1 `1/2` PASS — `16/16` checks PASS, `0` failed, `3` pending WS14, `262` `tests/` untouched)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `PEND-09-CLEAN-AUDIT-SWEEP-1-POST-CP0202`
+- **Rollback:** Restore `HelioRise_v2.9.68.83_cp0202.zip` (`73048b0e6390ae9b6e30c06645975bfee140ec65d93ededed4408d40e8e4eef2`).
+- **Next action:** Choose `SUPP-STATIC-01` cleanup, `cp0204` Clean Sweep #2 (`2/2`), or Windows WS14 `PEND-08` acceptance.
+
+---
+
+## Release `2.9.68.83` (`cp0202`) — 2026-12-26
+- **Delivered archive:** `HelioRise_v2.9.68.83_cp0202.zip` (parent `HelioRise_v2.9.68.82_cp0201.zip`, SHA-256 `63f9e754e89696a8fc2366c7e48c4d08a5043eaea8e354df514342b21e7c31a7`)
+- **Last verified build:** `HelioRise_v2.9.68.83_cp0202.zip` (`16/16` checks PASS: `12/12` live audit regression tests + `416/416` py compile + `0` undefined globals + `244/244` static contracts + preflight; `0` failed; `3` pending WS14)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `AUD-CP0202-SIM03-LABEL-CLEANUP-ATOMIC-AND-CACHE-INV`, `AUD-CP0202-SIM04-LIFESPAN-CONNECTOR-REGISTRY-CLOSE`, `AUD-CP0202-SIM05-YOLOE-OBB-GATE-C-PARITY-AND-SUMMARY`, `AUD-CP0202-SIM06-VLM-ALL-FOUR-MODES-CONTRACT`, `AUD-CP0202-SIM07-ZERO-UNGUARDED-OS-OPEN-SITES`
+- **Rollback:** Restore `HelioRise_v2.9.68.82_cp0201.zip` (`63f9e754e89696a8fc2366c7e48c4d08a5043eaea8e354df514342b21e7c31a7`).
+- **Next action:** Reply `continue` for `cp0203` Post-`cp0202` Clean Sweep #1 (`1/2`) or run Windows WS14 `PEND-08` acceptance.
+
+---
+
+## Release `2.9.68.82` (`cp0201`) — 2026-12-26
+- **Delivered archive:** `HelioRise_v2.9.68.82_cp0201.zip` (parent `HelioRise_v2.9.68.81_cp0200.zip`, SHA-256 `c5a7841a1ba40f179e0bfffb5c7ffec12ce8f88eb54741ca916207d50ab3bef8`)
+- **Last verified build:** `HelioRise_v2.9.68.82_cp0201.zip` (`12/12` checks PASS: `8/8` new regression tests + `0` undefined globals across `149` prod modules + `415/415` py compile + `244/244` static contracts + preflight; `0` failed; `3` pending WS14)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `AUD-CP0199-F01-CACHE-LOCK-NAMEERROR`, `AUD-CP0199-F02-SIM02-STRICT-YOLO-CLASS-PARSE`, `AUD-CP0199-F03-YOLOE-DISK-GATE-C-PARITY`, `AUD-CP0199-F04-CLOUD-VLM-MODEL-SELECTION`, `AUD-CP0199-F05-CONNECTOR-BOUNDED-EXECUTOR-CANCEL`, `AUD-CP0199-F06-YOLOE-DISTRIBUTED-DISK-PROMPTS`, `AUD-CP0199-F07-HTTP-DOWNLOAD-FD-CLEANUP`, `AUD-CP0199-SIM01-ZERO-UNDEFINED-GLOBALS`
+- **Rollback:** Restore `HelioRise_v2.9.68.81_cp0200.zip` (`c5a7841a1ba40f179e0bfffb5c7ffec12ce8f88eb54741ca916207d50ab3bef8`).
+- **Next action:** Reply `continue` for `cp0202` Post-`cp0201` Clean Sweep #1 (`1/2`) or run Windows WS14 `PEND-08` acceptance.
+
+---
+
+## Release `2.9.68.81` (`cp0200`) — 2026-12-26
+- **Delivered archive:** `HelioRise_v2.9.68.81_cp0200.zip` (parent `HelioRise_v2.9.68.80_cp0199.zip`, SHA-256 `cbec1141f3bd43d12b1fd5c5ab925a4322d81cfe9c92e1ce56d913a5ffe938bb`)
+- **Last verified build:** `HelioRise_v2.9.68.81_cp0200.zip` (Clean Sweep #1 `1/2` PASS — `10/10` checks PASS, `0` failed, `260` `tests/` untouched)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `PEND-09-CLEAN-AUDIT-SWEEP-1-POST-CP0199`, `HR-200-MASTER-IMPLEMENTATION-CONSOLIDATION`
+- **Rollback:** Restore `HelioRise_v2.9.68.80_cp0199.zip` (`cbec1141f3bd43d12b1fd5c5ab925a4322d81cfe9c92e1ce56d913a5ffe938bb`).
+- **Next action:** Reply `continue` for `cp0201` Clean Verification Sweep #2 (`2/2`).
+
+---
+
+## Release `2.9.68.80` (`cp0199`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.80_cp0199.zip` (parent `HelioRise_v2.9.68.79_cp0198.zip`, SHA-256 `e414af00c22a834fe53bb0242ab08e1b42b811b1d1a6db5161239185c884c471`)
+- **Last verified build:** `HelioRise_v2.9.68.80_cp0199.zip` (`10/10` isolated runtime & static audit checks PASS, `0` failed, `260` `tests/` untouched)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `HR-199-API-01-ANNOTATION-INSPECT-ROUTE-PARITY`, `HR-199-SET-01-COPILOT-BASEURL-AND-LOCAL-PROVIDER`, `HR-199-SET-02-VLM-HYBRID-BACKEND-MODE-AND-ANTHROPIC-PRESET`
+- **Rollback:** Restore `HelioRise_v2.9.68.79_cp0198.zip` (`e414af00c22a834fe53bb0242ab08e1b42b811b1d1a6db5161239185c884c471`).
+- **Next action:** Reply `continue` for `cp0200` Post-`cp0199` Independent Clean Verification Sweep #1 (`1/2`).
+
+---
+
+## Release `2.9.68.79` (`cp0198`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.79_cp0198.zip` (parent `HelioRise_v2.9.68.78_cp0197.zip`, SHA-256 `da00d25374eb07287fbbc7fe6edb9290e5e429b4b94722cb9da10d2e63fffa20`)
+- **Last verified build:** `HelioRise_v2.9.68.79_cp0198.zip` (`10/10` isolated runtime & whole-repo audit checks PASS, `0` failed, `260` `tests/` untouched)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `HR-198-MCP-01-REMOTE-TOOLS-FULL-PARENT-AND-SOURCE`, `HR-198-MCP-02-PARENT-FOLDER-SOURCE-EXTS-AND-AST-GUARD`, `HR-198-MCP-03-PARENT-FOLDER-PATCH-LINE-SLICE-AND-APPROOT-FULL`
+- **Rollback:** Restore `HelioRise_v2.9.68.78_cp0197.zip` (`da00d25374eb07287fbbc7fe6edb9290e5e429b4b94722cb9da10d2e63fffa20`).
+- **Next action:** Reply `continue` for `cp0199` Post-`cp0198` Independent Clean Verification Sweep #1 (`1/2`).
+
+---
+
+## Release `2.9.68.78` (`cp0197`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.78_cp0197.zip` (parent `HelioRise_v2.9.68.77_cp0196.zip`, SHA-256 `7844f12c82365895bfc6f775a12664d0102ec508cbf6a8ecd2dc75052d528626`)
+- **Last verified build:** `HelioRise_v2.9.68.78_cp0197.zip` (`8/8` isolated runtime & static checks PASS, `0` failed, `260` `tests/` untouched)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `HR-197-SWP1-01-PREFETCHER-SHUTDOWN`, `HR-197-SWP1-02-RESUME-PRESERVE-PR-GOALS-AND-STEERING`, `HR-197-SWP1-03-GEOJSON-ORJSON-FINITE-GUARD`, `HR-197-SWP1-04-ONNX-ADAPTER-IO-BINDING-FORWARD`, `HR-197-SWP1-05-MCP-KEEPALIVE-ALL-HEAVY-TOOLS`
+- **Rollback:** Restore `HelioRise_v2.9.68.77_cp0196.zip` (`7844f12c82365895bfc6f775a12664d0102ec508cbf6a8ecd2dc75052d528626`).
+- **Next action:** Reply `continue` for `cp0198` Clean Verification Sweep #1 (`1/2`).
+
+---
+
+## Release `2.9.68.77` (`cp0196`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.77_cp0196.zip` (parent `HelioRise_v2.9.68.76_cp0195.zip`, SHA-256 `abba2a0cbda71a94c837dbe86605cc32eafc43b8b0a8c8c910e8b25d7d1768f9`)
+- **Last verified build:** `HelioRise_v2.9.68.77_cp0196.zip` (`7/7` isolated runtime benchmarks, parity & static checks PASS, `0` failed, `260` `tests/` untouched)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `REV33-PERF-01C-ONNX-TENSORRT-AND-IO-BINDING`, `REV33-PERF-01D-BATCH-SITE-CPU-PREFETCH-OVERLAP`
+- **Measured Benchmarks:** 3-Site Batch CPU/GPU overlap: 602.8ms -> 444.8ms (-26.2% wall time); ONNX TensorRT FP16 EP & GPU IO Binding parity PASS.
+- **Rollback:** Restore `HelioRise_v2.9.68.76_cp0195.zip` (`abba2a0cbda71a94c837dbe86605cc32eafc43b8b0a8c8c910e8b25d7d1768f9`).
+- **Next action:** Reply `continue` for `cp0197` Independent Clean Verification Sweep #1 (`1/2`).
+
+---
+
+## Release `2.9.68.76` (`cp0195`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.76_cp0195.zip` (parent `HelioRise_v2.9.68.75_cp0194.zip`, SHA-256 `ad4ee2f7a71df8e30114f8c5f0c7c6046478a87d2331d295e0df5bbe210fa10f`)
+- **Last verified build:** `HelioRise_v2.9.68.76_cp0195.zip` (`7/7` isolated runtime benchmarks, parity & static checks PASS, `0` failed, `260` `tests/` untouched)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `REV33-PERF-01A-LOCAL-SLICE-PARALLEL-RADIOMETRY`, `REV33-PERF-01B-STREAMING-GEOJSON-EXPORT`
+- **Measured Benchmarks:** Radiometry 120 OBBs (1600x1600): 469.7ms -> 51.3ms (9.2x faster, exact numerical parity); GeoJSON 5,000 features: 441.4ms (3,672,064 B) -> 394.8ms (1,487,033 B, 1.1x faster, -59.5% size).
+- **Rollback:** Restore `HelioRise_v2.9.68.75_cp0194.zip` (`ad4ee2f7a71df8e30114f8c5f0c7c6046478a87d2331d295e0df5bbe210fa10f`).
+- **Next action:** Reply `continue` for `cp0196` (`REV33-PERF-01` Batch 2).
+
+---
+
+## Release `2.9.68.75` (`cp0194`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.75_cp0194.zip` (parent `HelioRise_v2.9.68.74_cp0193.zip`, SHA-256 `d07e21cb79626f148ed1ad081e7dceb95ac5ac7d57a34dfec25fd27fad222449`)
+- **Last verified build:** `HelioRise_v2.9.68.75_cp0194.zip` (`8/8` isolated runtime & static checks PASS, `0` failed, `260` `tests/` untouched)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `REV33-COPILOT-01-70PCT-PR-GOAL-DRIVEN`
+- **Rollback:** Restore `HelioRise_v2.9.68.74_cp0193.zip` (`d07e21cb79626f148ed1ad081e7dceb95ac5ac7d57a34dfec25fd27fad222449`).
+- **Next action:** Reply `continue` for `cp0195` (`REV33-PERF-01`).
+
+---
+
+## Release `2.9.68.74` (`cp0193`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.74_cp0193.zip` (parent `HelioRise_v2.9.68.73_cp0192.zip`, SHA-256 `76efe71c8885f0b9247c23ab6f902e25a673c8585a30f4557a6edfac33ad1d97`)
+- **Last verified build:** `HelioRise_v2.9.68.74_cp0193.zip` (`7/7` isolated runtime & static checks PASS, `0` failed, `260` `tests/` untouched)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `REV33-MCP-01-TIMEOUT-AND-KEEPALIVE`
+- **Rollback:** Restore `HelioRise_v2.9.68.73_cp0192.zip` (`76efe71c8885f0b9247c23ab6f902e25a673c8585a30f4557a6edfac33ad1d97`).
+- **Next action:** Reply `continue` for `cp0194` (`REV33-COPILOT-01`).
+
+---
+
+## Release `2.9.68.73` (`cp0192`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.73_cp0192.zip` (parent `HelioRise_v2.9.68.72_cp0191.zip`, SHA-256 `118c4f8b0a9555dd4aa6da4dd96df1d2436da56fcb8a0672ca12948cde48ecf1`)
+- **Last verified build:** `HelioRise_v2.9.68.73_cp0192.zip` (`5/5` integrity, AST, static-contract & preflight checks PASS, `0` failed, `260` `tests/` untouched)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `HR-192-REV33-PENDING-CONSOLIDATION`
+- **Rollback:** Restore `HelioRise_v2.9.68.72_cp0191.zip` (`118c4f8b0a9555dd4aa6da4dd96df1d2436da56fcb8a0672ca12948cde48ecf1`).
+- **Next action:** Execute `REV33-MCP-01` (MCP timeout & keepalive hardening) or run `PEND-09` Clean Sweep #1.
+
+---
+
+## Release `2.9.68.72` (`cp0191`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.72_cp0191.zip` (parent `HelioRise_v2.9.68.71_cp0190.zip`, SHA-256 `186b6d46e6e80e48e16b6202cccf615138a1cd497d48a061db90acf5cb1d6444`)
+- **Last verified build:** `HelioRise_v2.9.68.72_cp0191.zip` (`9/9` isolated runtime & static checks PASS, `0` failed, `260` `tests/` untouched)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `HR-191-P0-READLOCAL-CRASH`, `HR-191-A1-STAT-CACHE-INVALIDATION`, `HR-191-A2-EXPORT-STALE-ANNOTATION`, `HR-191-A4-HOSTED-SSE-UNSCOPED-ISOLATION`, `HR-191-A5-A6-CANCEL-PROPAGATION`, `HR-191-A7-DETERMINISTIC-SORT-WIRED`, `HR-191-A8-ENABLED-MODULES-UI-WIRING`, `HR-191-A9-VLM-OLLAMA-SWITCH-GATE`
+- **Rollback:** Restore `HelioRise_v2.9.68.71_cp0190.zip` (`186b6d46e6e80e48e16b6202cccf615138a1cd497d48a061db90acf5cb1d6444`).
+- **Next action:** Reply `continue` for `cp0192` Independent Clean Verification Sweep #1 (`1/2`).
+
+---
+
+## Release `2.9.68.71` (`cp0190`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.71_cp0190.zip` (parent `HelioRise_v2.9.68.70_cp0189.zip`, SHA-256 `9f75c48562fe1b7106be0970b2ba6fb44d14c65ebb06cb1745049213e35b8551`)
+- **Last verified build:** `HelioRise_v2.9.68.71_cp0190.zip` (`9/9` isolated quicktests, benchmarks & static checks PASS, `0` failed, `260` `tests/` untouched)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `HR-190-SEC23-FUSED-GRAYSCALE-MAKEDATA`, `HR-190-SEC23-CONCURRENT-AUTO-VLM`, `HR-190-SEC23-DETERMINISTIC-ORDER-AND-FAST-ZIP`, `HR-190-CBF05-07-RUNTIME-VERIFIED`
+- **Measured Benchmarks:** Grayscale mirror (32x 512px tiles): 859.7ms -> 28.1ms (30.6x faster); Auto-VLM (16 flagged items): 493.4ms -> 127.4ms (3.9x faster).
+- **Rollback:** Restore `HelioRise_v2.9.68.70_cp0189.zip` (`9f75c48562fe1b7106be0970b2ba6fb44d14c65ebb06cb1745049213e35b8551`).
+- **Next action:** Reply `continue` for `cp0191` Clean Verification Sweep #1 (`1/2`).
+
+---
+
+## Release `2.9.68.70` (`cp0189`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.70_cp0189.zip` (parent `HelioRise_v2.9.68.69_cp0188.zip`, SHA-256 `2ca0c63c778f99a03ad7c8dc50e82436cc9d43f65fa5e9bf7b86dd9e0fd8a4e5`)
+- **Last verified build:** `HelioRise_v2.9.68.70_cp0189.zip` (`8/8` isolated quicktests & static checks PASS, `0` failed, `260` `tests/` untouched)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `HR-189-CBF02-BATCH-YOLOE-AND-AUTO-VLM-PARITY`, `HR-189-CBF03-RECALL-RECOVERY-CONF-FLOOR`, `HR-189-CBF04-BACKUP-RESTORE-STATE-LEDGERS`, `HR-189-CBF05-UNDO-VLM-RESET-AND-EXPORT-FRESHNESS`, `HR-189-CBF06-HOSTED-SSE-PROJECT-SCOPING-AND-REDACTION`, `HR-189-CBF07-LABEL-INSPECTOR-GRAYSCALE-MIRROR-SYNC`
+- **Rollback:** Restore `HelioRise_v2.9.68.69_cp0188.zip` (`2ca0c63c778f99a03ad7c8dc50e82436cc9d43f65fa5e9bf7b86dd9e0fd8a4e5`).
+- **Next action:** Reply `continue` for `cp0190` (Rev 3.0 Section 23 Maximum-Throughput Parallelization).
+
+---
+
+## Release `2.9.68.69` (`cp0188`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.69_cp0188.zip` (parent `HelioRise_v2.9.68.68_cp0187.zip`, SHA-256 `4b54ee03766fb77886af920782a19a7c60dabf10a8798d860f3a4989e95975d2`)
+- **Last verified build:** `HelioRise_v2.9.68.69_cp0188.zip` (`8/8` isolated quicktests & static checks PASS, `0` failed, `260` `tests/` untouched)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `HR-188-PNP01-RAW-LOC-OFF-FALLBACK`, `HR-188-PNP02-ENFORCE-REMAINING-MODULE-SWITCHES`, `HR-188-PNP03-YOLOE-SWITCHBOARD-AND-STANDALONE-DISK-STREAM`, `HR-188-PNP04-PLUGIN-DISPATCH-AND-WEBHOOK-EVENTS`, `HR-188-PNP05-UI-ENABLED-MODULES-SYNC`, `HR-188-CBF01-CROSS-PROCESS-REGISTRY-HOT-RELOAD`, `HR-188-CBF08-YOLOE-VRAM-CLEANUP-FINALLY`
+- **Root Causes, Fixes & Evidence:**
+  1. **`PNP-01` (`thermoai/inference_job_runner.py`):** Moved `raw_frame_localization` check inside the `ORTHOMOSAIC_WITH_RAW_FALLBACK` branch so disabling it falls back cleanly to Option 1/3 instead of raising `ValueError`.
+  2. **`CBF-01` & `PNP-04` (`thermoai/connectors/registry.py`, `thermoai/web/index.html`):** Added `st_mtime_ns` hot-reload (`_reload_if_stale_locked`), invoked enabled `entry_point` plugins in `dispatch_event()`, and aligned default UI webhook events.
+  3. **`PNP-02` (`training_scheduler.py`, `vlm_trainer.py`, `api.py`, `email_delivery.py`, `inference_job_runner.py`):** Enforced runtime `is_enabled()` checks across all remaining Switchboard modules.
+  4. **`PNP-03` (`inference_job_runner.py`, `standalone_runner.py`):** Activated YOLOE Pass 2 from Switchboard ON state unless explicitly `False`, and forwarded `asset_path` in `standalone_runner.py`.
+  5. **`PNP-05` (`thermoai/web/index.html`):** Synced `enabledModules` in React `App` and dispatched `heliorise:modules-updated` on toggle.
+  6. **`CBF-08` (`thermoai/yoloe_pass2.py`):** Added `try/finally` `_release_model_vram()` and tile `cancel_check`.
+- **Rollback:** Restore `HelioRise_v2.9.68.68_cp0187.zip` (`4b54ee03766fb77886af920782a19a7c60dabf10a8798d860f3a4989e95975d2`).
+- **Next action:** Reply `continue` for `cp0189` (`CBF-02..07`).
+
+---
+
+## Release `2.9.68.68` (`cp0187`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.68_cp0187.zip` (parent `HelioRise_v2.9.68.67_cp0186.zip`, SHA-256 `7520dbc7781d7a39e562006485a15373c5b88d84622151c3a0be3383a95f3440`)
+- **Last verified build:** `HelioRise_v2.9.68.68_cp0187.zip` (`6/6` isolated quicktests & static checks PASS, `0` failed, `260` `tests/` untouched)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `HR-187-YOLOE-UI-WEIGHTS-PICKER`, `HR-187-SWITCHBOARD-AND-YOLOE-E2E-CHECK`
+- **Root Cause & Fix:** Detect UI previously exposed the `enable_yoloe_pass2` toggle without a `yoloe_weights_path` file input/browser, causing UI-triggered YOLOE runs to skip on `missing_weights`. Added persisted `yoloeWeightsPath` + Browse `.pt` button right beneath the toggle and forwarded `yoloe_weights_path` in `POST /api/v1/detect`.
+- **Rollback:** Restore `HelioRise_v2.9.68.67_cp0186.zip` (`7520dbc7781d7a39e562006485a15373c5b88d84622151c3a0be3383a95f3440`).
+- **Next action:** Extract `HelioRise_v2.9.68.68_cp0187.zip` on Windows WS14 for live YOLOE-26 + `Run All Tests` (`PEND-08`), or reply `continue` for `cp0188` Clean Sweep #1 (`1/2`).
+
+---
+
+## Release `2.9.68.67` (`cp0186`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.67_cp0186.zip` (parent `HelioRise_v2.9.68.66_cp0185.zip`, SHA-256 `58cb34a0093c3c5a0c71105beaa9ef606cfda8cf7cb57a6eb5dea000d7b42c77`)
+- **Last verified build:** `HelioRise_v2.9.68.67_cp0186.zip` (`7/7` isolated quicktests & cross-layer wiring checks PASS, `0` failed, `260` `tests/` untouched)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `HR-186-FIX-UNIFIED-ONNX-EXPORT-CRASH`, `HR-186-WIRE-MCP-FULL-CAPABILITIES`, `HR-186-FIX-WEBHOOK-SECRET-CLEAR`, `HR-186-WIRE-QGIS-DEEPNESS-UI-TOGGLE`
+- **Root Causes, Fixes & Evidence:**
+  1. **`HR-186-FIX-UNIFIED-ONNX-EXPORT-CRASH` (`thermoai/api.py`):** `POST /api/v1/models/export` (`format='onnx'`) imported nonexistent `YOLO26OBBModel`, passed scalar `imgsz` instead of `(h, w)`, and bypassed QGIS Deepness + `ConnectorRegistry` + webhooks. Consolidated onto `YOLO26OBBAdapter` + `build_qgis_deepness_metadata_props` + `embed_qgis_deepness_onnx_metadata` + `ConnectorRegistry` + `export.completed` webhook dispatch. Enabled `SOLARPV_ENABLE_HOSTED_MCP=1` for embedded `/mcp`.
+  2. **`HR-186-WIRE-MCP-FULL-CAPABILITIES` (`thermoai/mcp_server.py`):** Wired `enable_yoloe_pass2`, `yoloe_weights_path`, `enable_legacy_heuristic_pass2`, `auto_vlm_review`, `auto_vlm_gate_mode`, `auto_vlm_min_apply_conf`, `force_grayscale`, `grayscale_fallback` into `solarpv_start_inference`; wired `cls_pw`, `se_attention`, `thermal_aug`, `hotspot_mining`, `incomplete_label_ignore`, `include_grayscale_mirrors` into `solarpv_start_training`; wired `qgis_deepness` + Deepness params + `opset`/`dynamic`/`output_dir` into `solarpv_export_model`; wired `resume_interrupted_queue` into `solarpv_resume_scheduler_copilot`; and added `enabled_modules` to `solarpv_get_saved_workspace_status`.
+  3. **`HR-186-FIX-WEBHOOK-SECRET-CLEAR` (`thermoai/routes/modules.py`):** Preserved `secret=None` vs explicit `secret=''` clear on `POST /api/v1/modules/webhooks`.
+  4. **`HR-186-WIRE-QGIS-DEEPNESS-UI-TOGGLE` (`thermoai/web/index.html`):** Added `qgisDeepness` switch to Export ONNX UI (`qgis_deepness: true`, auto-forcing static `dynamic: false`).
+- **Clean-pass counter:** Reset to `0/2`.
+- **Rollback:** Restore `HelioRise_v2.9.68.66_cp0185.zip` (`58cb34a0093c3c5a0c71105beaa9ef606cfda8cf7cb57a6eb5dea000d7b42c77`).
+- **Next action:** Reply `continue` for `cp0187` Clean Verification Sweep #1 (`1/2`), or test on Windows WS14 (`PEND-08`).
+
+---
+
+## Release `2.9.68.66` (`cp0185`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.66_cp0185.zip` (parent `HelioRise_v2.9.68.66_cp0184.zip`, SHA-256 `cda7e5a6a23cf03598af6826d9041f9130e84a3c182e46ace1c98ecad0d8d5a0`)
+- **Last verified build:** `HelioRise_v2.9.68.66_cp0185.zip` (Verification-only reconciliation checkpoint; `22/22` cross-audit bug checks verified in source, `0` code edits, `2/2` clean sweeps preserved, `260/260` `tests/` untouched)
+- **Status:** `CHECKPOINT` (Sandbox-complete; awaiting WS14 target-host `PEND-08` before `VERIFIED`)
+- **Completed IDs:** `HR-185-CROSS-PDF-AUDIT-RECONCILIATION`
+- **Rollback:** Restore `HelioRise_v2.9.68.66_cp0184.zip` (`cda7e5a6a23cf03598af6826d9041f9130e84a3c182e46ace1c98ecad0d8d5a0`).
+- **Next action:** Extract `HelioRise_v2.9.68.66_cp0185.zip` on Windows WS14 and run `Launch_Solar_PV_Thermography_Detection_App.bat` -> **Run Tests → Run All Tests** (`PEND-08`), or reply `continue` to start optional `NEW-11` (`PEND-03`) structural maintainability refactoring.
+
+---
+
+## Release `2.9.68.66` (`cp0184`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.66_cp0184.zip` (parent `HelioRise_v2.9.68.65_cp0183.zip`, SHA-256 `2dc1fc5220ba344de2c7def8c0caa25e285aec1666d4fc1b5f88fa6074cf404c`)
+- **Last verified build:** `HelioRise_v2.9.68.66_cp0184.zip` (`6/6` independent probes PASS including `244/244` read-only static test contracts, `0` failed, Clean Pass `2/2` CLOSED, `260` `tests/` untouched)
+- **Status:** `CHECKPOINT` (Sandbox-complete `2/2` clean passes; awaiting WS14 target-host `PEND-08` before `VERIFIED`)
+- **Completed IDs:** `HR-184-POST-CP0182-CLEAN-SWEEP-2-CLOSED`
+- **Summary, Risk & Rollback:**
+  - **Verification-only sweep (`2/2` CLOSED):** Second consecutive zero-change independent audit confirmed `0` actionable defects across all subsystems.
+  - **Risk & rollback:** No source/logic edits beyond version/audit records. Roll back by restoring `HelioRise_v2.9.68.65_cp0183.zip` (`2dc1fc5220ba344de2c7def8c0caa25e285aec1666d4fc1b5f88fa6074cf404c`).
+- **Next action:** Extract `HelioRise_v2.9.68.66_cp0184.zip` on Windows WS14 for `PEND-08` (`Run All Tests`, 24 GB CUDA/YOLOE-26, linters), or reply `continue` to start optional `PEND-03` (`NEW-11`) decomposition.
+
+---
+
+## Release `2.9.68.65` (`cp0183`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.65_cp0183.zip` (parent `HelioRise_v2.9.68.64_cp0182.zip`, SHA-256 `7f883db1b42abf42e91ebccbf5bb8833e1e79247b2ec8c18d72dc9a0c8d1bcbf`)
+- **Last verified build:** `HelioRise_v2.9.68.65_cp0183.zip` (`6/6` independent probes PASS including `244/244` read-only static test contracts, `0` failed, Clean Pass `1/2`, `260` `tests/` untouched)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `HR-183-POST-CP0182-CLEAN-SWEEP-1`
+- **Summary, Risk & Rollback:**
+  - **Verification-only sweep (`1/2`):** Confirmed all `cp0181` (`NEW-02..05`) and `cp0182` (`NEW-06..10`) fixes intact with `0` regressions and `0` actionable defects.
+  - **Clean-pass counter:** `1/2` (`cp0184` completes `2/2`).
+  - **Risk & rollback:** No source/logic edits beyond version/audit records. Roll back by restoring `HelioRise_v2.9.68.64_cp0182.zip` (`7f883db1b42abf42e91ebccbf5bb8833e1e79247b2ec8c18d72dc9a0c8d1bcbf`).
+- **Next action:** Reply `continue` for `cp0184` (`v2.9.68.66`) Clean Verification Sweep #2 (`2/2`).
+
+---
+
+## Release `2.9.68.64` (`cp0182`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.64_cp0182.zip` (parent `HelioRise_v2.9.68.63_cp0181.zip`, SHA-256 `9c02291784a9bdebd0427ab02bbcae0435fa12384d978dd43674e65dacffe017`)
+- **Last verified build:** `HelioRise_v2.9.68.64_cp0182.zip` (`8/8` isolated quicktests & static contract probes PASS, `0` failed, `260` `tests/` untouched per Section 19)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `HR-182-NEW06-WIRE-LEGACY-V1-CLASS-MAP`, `HR-182-NEW07-AI-PROVIDER-DNS-FAIL-CLOSED`, `HR-182-NEW08-UI-RESUME-INTERRUPTED-QUEUE-BUTTON`, `HR-182-NEW09-GSD-GEOGRAPHIC-LAT-FIRST-SWAP`, `HR-182-NEW10-LEGACY-HEURISTIC-OPT-IN-AND-ATOMIC-HEARTBEAT`
+- **Root Causes, Fixes & Evidence:**
+  1. **`NEW-06` (8 production modules):** Replaced direct `load_class_map(...classes_v1.json)` calls with `load_legacy_v1_class_map()` across `deployment.py`, `inference_job_runner.py`, `onnx_detector.py`, `routes/onnx_export.py`, `store.py`, `training.py`, `training_job_runner.py`, and `yolo26_obb.py`. Verified both file-present and file-absent in-code derivation in isolated quicktest.
+  2. **`NEW-07` (`thermoai/ai_provider.py`):** Removed fail-open `except OSError: return` in `_validate_resolved_provider_host()`, raising `AIProviderError('Could not resolve AI provider host: ...')`. Verified via mocked `socket.getaddrinfo` `OSError` quicktest.
+  3. **`NEW-08` (`thermoai/web/index.html`):** Added `resumeInterruptedQueue()` (`POST /api/v1/train/scheduler/resume-interrupted`) and **Resume Interrupted Queue** button in `TrainSchedulerView` with balanced JS delimiters and zero new CSS classes.
+  4. **`NEW-09` (`thermoai/gsd.py`):** Replaced `abs(c0[1]) > 90.0` constraint with affine orientation check `(abs(ta) < 1e-12 and abs(te) < 1e-12 and tb != 0.0 and td != 0.0) or (ta < 0.0 and te > 0.0) or (abs(c0[1]) > 90.0)` inside valid lat/lon bounds. Verified against India `(13.0, 77.6)` lat-first and lon-first transforms.
+  5. **`NEW-10` (`thermoai/schemas.py`, `thermoai/inference.py`, `thermoai/inference_job_runner.py`, `run_training_worker.py`):** Added `enable_legacy_heuristic_pass2: bool = False` on `DetectRequest` (plumbed to `InferenceConfig` while keeping `None` fallback for direct callers) and migrated `run_training_worker.py` heartbeat writes to `atomic_write_json()`.
+- **Clean-pass counter:** Reset to `0/2`.
+- **Rollback:** Restore `HelioRise_v2.9.68.63_cp0181.zip` (`9c02291784a9bdebd0427ab02bbcae0435fa12384d978dd43674e65dacffe017`).
+- **Next action:** Reply `continue` for `cp0183` (`v2.9.68.65`) Clean Verification Sweep #1 (`1/2`).
+
+---
+
+## Release `2.9.68.63` (`cp0181`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.63_cp0181.zip` (parent `HelioRise_v2.9.68.62_cp0180.zip`, SHA-256 `1a2404ab8daf2c0c25b8d8b0987a03f94713a9d919b32c1873cfdce89fe2fc23`)
+- **Last verified build:** `HelioRise_v2.9.68.63_cp0181.zip` (`7/7` isolated quicktests & static contract probes PASS, `0` failed, `260` `tests/` untouched per Section 19)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `HR-181-NEW02-SSE-INDEXED-MULTIPLEX-DIGEST`, `HR-181-NEW03-CONNECTOR-RUNTIME-WIRING`, `HR-181-NEW04-WEBHOOK-QUERY-SSRF-AND-SECRET-HARDENING`, `HR-181-NEW05-INSTALL-COMPONENT-LOCK-AND-ONNX-ROLLBACK`
+- **Root Causes, Fixes & Evidence:**
+  1. **`NEW-02` (`thermoai/store.py`, `thermoai/routes/job_events.py`):** Replaced 1s `store.list_project_records(proj_id, 'jobs')` full-table `SELECT *` + multi-MB JSON hydration with `store.get_multiplex_job_digest(limit_active=50)` querying only lightweight header columns for active jobs plus 1 latest terminal timestamp. Verified with live SQLite quicktest.
+  2. **`NEW-03` (`thermoai/connectors/registry.py`, `inference_job_runner.py`, `training_job_runner.py`, `routes/onnx_export.py`):** Added ASGI-free `get_connector_registry_for_app_home()` + `dispatch_event()`, gated `yoloe_pass2`, `vlm_auto_review`, `raw_frame_localization`, and `qgis_deepness_onnx` on `ConnectorRegistry.is_enabled(...)`, and wired sandboxed `detection.completed`, `training.completed`, and `export.completed` webhook dispatches.
+  3. **`NEW-04` (`thermoai/connectors/registry.py`):** Replaced `_validated_provider_base_url()` in webhook registration/ping with `_validate_webhook_url()` delegating to `core.http_client.validate_external_https_url()` (supports query strings for Teams/Slack/Logic Apps, blocks hosted loopback/private IPs), appended 8-char SHA-256 digest to webhook `SecretStore` keys, and preserved `has_secret` on `secret=None` updates.
+  4. **`NEW-05` (`Install_Component.ps1`):** Wired per-user Windows mutex acquisition when `-not $SkipLock`, pre-uninstall capture & wheel backup of currently installed `onnxruntime*`, and `catch` rollback on install failure.
+- **Clean-pass counter:** Reset to `0/2`.
+- **Rollback:** Restore `HelioRise_v2.9.68.62_cp0180.zip` (`1a2404ab8daf2c0c25b8d8b0987a03f94713a9d919b32c1873cfdce89fe2fc23`).
+- **Next action:** Reply `continue` for `cp0182` (`v2.9.68.64`) to close `NEW-06`..`NEW-10`.
+
+---
+
+## Release `2.9.68.62` (`cp0180`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.62_cp0180.zip` (parent `HelioRise_v2.9.68.61_cp0179.zip`, SHA-256 `ba545b645bc04e51ad319210084fc91da87051e5c6db0b046c0306550b82fcb0`)
+- **Last verified build:** `HelioRise_v2.9.68.62_cp0180.zip` (`6/6` independent probes PASS including `562/562` static test contracts, `0` failed, Clean Pass `1/2`, `tests/` untouched; WS14 PEND-08 pending)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `HR-180-POST-CP0179-CLEAN-SWEEP-1`
+- **Summary, Risk & Rollback:**
+  - **Verification-only sweep (`1/2`):** Confirmed `cp0179` intact and zero regressions across the entire codebase (`562/562` static test contracts PASS, `316` unique routes, `0` defects).
+  - **Clean-pass counter:** `1/2` (`cp0181` completes `2/2` cleanly).
+  - **Risk & rollback:** No code changes beyond version/audit records. Roll back by restoring `HelioRise_v2.9.68.61_cp0179.zip`.
+- **Next action:** Reply `continue` for `cp0181` (`v2.9.68.63`): Post-`cp0179` Independent Clean Verification Sweep #2 (`PEND-09` `2/2` CLOSED).
+
+## Release `2.9.68.61` (`cp0179`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.61_cp0179.zip` (parent `HelioRise_v2.9.68.60_cp0178.zip`, SHA-256 `d757b4d0d6851e52d69d7f98eb2801d6bbb4fb87759c80a92ca34fbaa3d798cf`)
+- **Last verified build:** `HelioRise_v2.9.68.61_cp0179.zip` (`4/4` independent probes PASS including `562/562` read-only static test contracts, `0` failed, `316` unique routes, `tests/` untouched; WS14 pytest/CUDA/Bandit/Ruff/Mypy/Node pending)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `HR-179-WS14-STATIC-TEST-CONTRACT-REMEDIATION`
+- **Summary, Risk & Rollback:**
+  - **Root causes fixed:** Read-only AST scanning of all 260 untouched `tests/*.py` files revealed 14 static substring assertions (`cp0081`, `cp0100`, `cp0105`, `cp0110`, `cp0117`, `cp0118`) that broke when `cp0166`/`cp0167` moved `@app.*` decorators out of `api.py` and `cp0178` renamed a `PENDING_TASKS.md` heading. Refactored `routes/test_runner.py` & `routes/copilot_supervisor.py` into controller classes (`add_api_route` inside `build_router`) with thin 1-line `@app.*` delegators in `api.py`, and restored the exact `PENDING_TASKS.md` headings (`562/562` PASS).
+  - **Clean-pass counter:** Reset to `0/2` because `api.py` and two route modules changed; `cp0180`–`cp0181` re-verify `2/2` cleanly.
+  - **Risk & rollback:** Very low risk; identical route table (`316` unique routes), identical controller business logic, and 100% static test-contract compliance. Roll back by restoring `HelioRise_v2.9.68.60_cp0178.zip`.
+- **Next action:** Reply `continue` for `cp0180` (`v2.9.68.62`): Post-`cp0179` Clean Verification Sweep #1 (`1/2`) including the 562-assertion static test-contract gate.
+
+## Release `2.9.68.60` (`cp0178`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.60_cp0178.zip` (parent `HelioRise_v2.9.68.59_cp0177.zip`, SHA-256 `f5253efb1e63c6dc1aed7284c26a1813c6dea1d8035910d62e09650bf3035389`)
+- **Last verified build:** `HelioRise_v2.9.68.60_cp0178.zip` (`6/6` independent probes PASS, `0` failed, Clean Pass `2/2` (`PEND-09` CLOSED), `tests/` untouched; WS14 pytest/CUDA/Bandit/Ruff/Mypy/Node pending)
+- **Status:** `CHECKPOINT` (Sandbox-complete; awaiting WS14 target-host sign-off `PEND-08` before `VERIFIED`)
+- **Completed IDs:** `HR-178-PEND09-CLEAN-AUDIT-SWEEP-2-CLOSED`
+- **Summary, Risk & Rollback:**
+  - **Verification-only sweep (`2/2`):** Second consecutive zero-change independent audit confirmed `0` actionable defects across Python, routes, MCP, UI/CSS/JS, Docker/Caddy/CI/security configs, and runtime quicktests.
+  - **Clean-pass counter:** `2/2` (`PEND-09` / `HR-127` satisfied for sandbox scope).
+  - **Risk & rollback:** No code changes beyond version/audit records. Roll back by restoring `HelioRise_v2.9.68.59_cp0177.zip`.
+- **Next action:** Deploy `HelioRise_v2.9.68.60_cp0178.zip` on target Windows WS14 (24 GB CUDA GPU) to execute `PEND-08` (`POST /api/v1/tests/run-all`, CUDA/YOLOE-26 & `M-04` acceptance, and `bandit`/`ruff`/`mypy`/`node`), OR reply `continue` to start optional `PEND-03` God-file decomposition (`api.py` / `store.py` extraction).
+
+## Release `2.9.68.59` (`cp0177`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.59_cp0177.zip` (parent `HelioRise_v2.9.68.58_cp0176.zip`, SHA-256 `8818a36c9de1c83c4d2f5d71e203208111bb77ab337fdcccc158ca10fc683b47`)
+- **Last verified build:** `HelioRise_v2.9.68.59_cp0177.zip` (`6/6` independent probes PASS, `0` failed, Clean Pass `1/2`, `tests/` untouched; WS14 pytest/CUDA/Bandit/Ruff/Mypy/Node pending)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `HR-177-PEND09-CLEAN-AUDIT-SWEEP-1`
+- **Summary, Risk & Rollback:**
+  - **Verification-only sweep (`1/2`):** Verified every recent change (`cp0163`–`cp0176`) and global invariants with zero code/logic modifications; 0 actionable defects discovered.
+  - **Clean-pass counter:** `1/2` (`cp0178` completes `2/2` if zero actionable defects remain).
+  - **Risk & rollback:** No code changes beyond version/audit records. Roll back by restoring `HelioRise_v2.9.68.58_cp0176.zip`.
+- **Next action:** Reply `continue` for `cp0178` (`v2.9.68.60`): Post-`cp0176` Independent Whole-Codebase Clean Verification Sweep #2 (`PEND-09` / `HR-127`, `2/2`).
+
+## Release `2.9.68.58` (`cp0176`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.58_cp0176.zip` (parent `HelioRise_v2.9.68.57_cp0175.zip`, SHA-256 `f7fb8874dc91b90963a988ef9ff68f354aed6c410ff1b024e6f0b7459f8e310c`)
+- **Last verified build:** `HelioRise_v2.9.68.58_cp0176.zip` (`4/4` independent probes PASS, `0` failed, `0` missing CSS, balanced `ReviewPage` JS, `tests/` untouched; WS14 pytest/CUDA/Bandit/Ruff/Mypy/Node pending)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `HR-176-PEND05-REVIEW-CANVAS-OBB-OVERLAY`, `HR-176-PEND05-REVIEW-VIRTUALIZED-TABLE`
+- **Summary, Risk & Rollback:**
+  - **Root causes fixed:** ReviewPage previously mounted full SVG `<g>` DOM nodes for all viewport detections even on 1,500–10,000+ detection orthomosaics and required manual page clicks in the defect table. Now unselected boxes above 250 detections render on one GPU-accelerated `<canvas>` layer (leaving SVG strictly for selected boxes), and the defect table supports smooth fixed-row window virtualization (`~28–35` mounted `<tr>` nodes for 10,000+ rows) with classic pagination preserved as a toggle.
+  - **Clean-pass counter:** Reset to `0/2` (`cp0177`–`cp0178` run 2 consecutive zero-defect sweeps).
+  - **Risk & rollback:** Low risk; full `ReviewPage` JS delimiter balance, hook ordering, and CSS utility coverage verified. Roll back by restoring `HelioRise_v2.9.68.57_cp0175.zip`.
+- **Next action:** Reply `continue` for `cp0177` (`v2.9.68.59`): Post-`cp0176` Independent Whole-Codebase Clean Verification Sweep #1 (`PEND-09` / `HR-127`, `1/2`).
+
+## Release `2.9.68.57` (`cp0175`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.57_cp0175.zip` (parent `HelioRise_v2.9.68.56_cp0174.zip`, SHA-256 `529585c9cffc616fe69dbb6d41a777ddd6d5f3698f7f2436a62f7a9e1bf7ba26`)
+- **Last verified build:** `HelioRise_v2.9.68.57_cp0175.zip` (`4/4` independent probes PASS, `0` failed, `48` mypy targets, `0` non-core `os.replace()`, `0` B310 sinks, `tests/` untouched; WS14 pytest/CUDA/Bandit/Ruff/Mypy/Node pending)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `HR-175-PEND01-IN-CODE-V1-TAXONOMY-DERIVATION`, `HR-175-PEND01-UNIFIED-INSTALL-COMPONENT-PS1`
+- **Summary, Risk & Rollback:**
+  - **Root causes fixed:** Read-only inspection of untouched `tests/` confirmed 2 test suites assert `config/classes_v1.json` on disk/tamper detection and 6 test suites assert exact substrings inside the 7 `Install_*_Components.bat` files. Implemented single-source in-code v1 derivation (`derive_v1_taxonomy_doc()` / `load_legacy_v1_class_map()`) and unified `Install_Component.ps1` while preserving 100% backward compatibility with every frozen test contract.
+  - **Clean-pass counter:** `0/2` (`PEND-09` runs 2 consecutive zero-defect sweeps once remaining sandbox items finish).
+  - **Risk & rollback:** Minimal risk; verified exact dict/hash parity, standalone v2 loading without v1 sidecar, tamper error preservation, and balanced PowerShell syntax. Roll back by restoring `HelioRise_v2.9.68.56_cp0174.zip`.
+- **Next action:** Reply `continue` for `cp0176` (`v2.9.68.58`): Advance `PEND-05` (`WEB-06` ReviewPage virtualized defect table rows for 10,000+ detections without DOM thrashing).
+
+## Release `2.9.68.56` (`cp0174`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.56_cp0174.zip` (parent `HelioRise_v2.9.68.55_cp0173.zip`, SHA-256 `ca88a047c64a46af237c14ced2fd5312b3d05918dd1b57a8e1061b66375b729f`)
+- **Last verified build:** `HelioRise_v2.9.68.56_cp0174.zip` (`4/4` independent probes PASS, `0` failed, `0` non-core `os.replace()`, `0` B310 sinks, `0` silent swallows, `tests/` untouched; WS14 pytest/CUDA/Bandit/Ruff/Mypy/Node pending)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `HR-174-PEND02-ATOMIC-WRITERS-WAVE2-COMPLETE`
+- **Summary, Risk & Rollback:**
+  - **Root causes fixed:** 22 remaining production modules still called raw `os.replace()` without centralized Windows `PermissionError` lock-retry backoff or symlink/reparse checks. All 42 remaining sites now route through `thermoai/core/filesystem.py`, closing `PEND-02` 100% across the entire `thermoai/` package.
+  - **Clean-pass counter:** `0/2` (`PEND-09` runs 2 consecutive zero-defect sweeps after remaining sandbox closures).
+  - **Risk & rollback:** Low risk; verified settings/UI-state quarantine & symlink errors, backup/restore roundtrip, inference evidence, and local object storage. Roll back by restoring `HelioRise_v2.9.68.55_cp0173.zip`.
+- **Next action:** Reply `continue` for `cp0175` (`v2.9.68.57`): Close `PEND-01` (consolidate the 7 `Install_*_Components.bat` scripts onto one parameterized `Install_Component.ps1` while preserving all Windows batch test contracts, and derive `classes_v1` in code from `config/classes.json`).
+
+## Release `2.9.68.55` (`cp0173`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.55_cp0173.zip` (parent `HelioRise_v2.9.68.54_cp0172.zip`, SHA-256 `ed78a15b971c0205029d82684b110f071c0fa3bc392f8bf1937c75aa1ad8bd96`)
+- **Last verified build:** `HelioRise_v2.9.68.55_cp0173.zip` (`4/4` independent probes PASS, `0` failed, 6 recent-implementation bugs resolved & verified, `316` unique routes, `0` missing CSS, `tests/` untouched; WS14 pytest/CUDA/Bandit/Ruff/Mypy/Node pending)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `HR-173-AUDIT-FIX-SSE-RBAC`, `HR-173-AUDIT-FIX-WEBHOOK-GUARDS`, `HR-173-AUDIT-FIX-HTTP-CLIENT-ATOMIC`, `HR-173-AUDIT-FIX-SSE-AUTH-BACKOFF`, `HR-173-AUDIT-FIX-SCHEDULER-RESUME-TERMINAL`, `HR-173-AUDIT-FIX-SSE-JSON-SERIALIZE`
+- **Summary, Risk & Rollback:**
+  - **Root causes fixed:** Independent adversarial review of all `cp0163`–`cp0172` changes surfaced and resolved 6 bugs: (1) hosted viewer RBAC leak on `GET /api/v1/events/stream`; (2) webhook ID collision overwriting built-in modules, missing `webhook` block on reload, NaN timeout acceptance, disabled ping misreported as `"ok"`, and uncaught `TypeError` in `routes/modules.py`; (3) symlink/non-retry atomic write gap in `core/http_client.py`; (4) infinite `401`/`403` SSE reconnect storm in `web/index.html`; (5) `resume_interrupted()` re-running failed items and refusing unstarted skipped items on stopped queues; (6) non-JSON-serializable values crashing SSE loop in `routes/job_events.py`.
+  - **Clean-pass counter:** Reset to `0/2` because 6 bug fixes landed.
+  - **Risk & rollback:** Low risk; every fix was verified with dedicated positive and negative independent quicktests. Roll back by restoring `HelioRise_v2.9.68.54_cp0172.zip`.
+- **Next action:** Reply `continue` for `cp0174` (`v2.9.68.56`): Complete `PEND-02` Wave 2 (migrate remaining 42 non-core `os.replace()` sites to `thermoai/core/filesystem.py`).
+
+## Release `2.9.68.54` (`cp0172`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.54_cp0172.zip` (parent `HelioRise_v2.9.68.53_cp0171.zip`, SHA-256 `ef12c27ab1f20059c97922fa5ddddd0189f7cdb4daca928876e348b45436f6e8`)
+- **Last verified build:** `HelioRise_v2.9.68.54_cp0172.zip` (`4/4` independent probes PASS, `0` failed, `tests/` untouched; WS14 pytest/CUDA/Bandit/Ruff/Mypy/Node pending)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `HR-172-PEND02-ATOMIC-WRITERS-WAVE1`
+- **Summary, Risk & Rollback:**
+  - **Root causes fixed:** 12 production modules duplicated inline temp-file + `os.replace()` patterns with inconsistent `fsync` and Windows lock-retry behavior. Centralized onto `thermoai/core/filesystem.py` (`atomic_write_json`, `atomic_write_text`, `atomic_write_bytes`, `atomic_replace_with_retry`) while keeping exact `ExportError` and `ValueError` symlink exception types.
+  - **Clean-pass counter reset:** `0/2` (active `PEND-02` implementation); `PEND-09` runs 2 consecutive zero-defect sweeps after Wave 2+.
+  - **Risk & rollback:** Low risk; verified symlink refusal, `allow_nan=False`, and roundtrip JSON/bytes/replace behavior across migrated helpers. Roll back by restoring `HelioRise_v2.9.68.53_cp0171.zip`.
+- **Next action:** Reply `continue` for `cp0173` (`v2.9.68.55`): Complete `PEND-02` Wave 2 (migrate remaining inline `os.replace()` sites across `api.py`, `settings.py`, `ui_state.py`, `backup.py`, `export.py`, `object_storage.py`, `grayscale_dataset.py`, `routes/*`, etc.).
+
+## Release `2.9.68.53` (`cp0171`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.53_cp0171.zip` (parent `HelioRise_v2.9.68.52_cp0170.zip`, SHA-256 `3def27a7299c65be6df47da4ebef21697617195d85b93d61b6ab503d03082b18`)
+- **Last verified build:** `HelioRise_v2.9.68.53_cp0171.zip` (`4/4` independent probes PASS, `0` failed, `316` unique routes, `0` missing CSS, `tests/` untouched; WS14 pytest/CUDA/Bandit/Ruff/Mypy/Node pending)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `HR-171-PEND06-UNIFIED-AUTHENTICATED-SSE-MUX`
+- **Summary, Risk & Rollback:**
+  - **Root causes fixed:** `GET /api/v1/events/stream` previously lacked a frontend consumer and terminal/training transition signatures, leaving `pollRunAlerts`, `pollLive`, and Scheduler `refreshStatus` polling REST endpoints every 3–5s even while idle. Now one shared authenticated SSE stream drives all three consumers with zero idle REST traffic and seamless disconnect fallback.
+  - **Clean-pass counter reset:** Reset to `0/2` because backend SSE & frontend JS changed; `PEND-09` runs 2 consecutive zero-defect verification sweeps once sandbox closures complete.
+  - **Risk & rollback:** Low risk; fallback `setInterval` loops automatically resume whenever `!isUnifiedEventsConnected()`. Roll back by restoring `HelioRise_v2.9.68.52_cp0170.zip`.
+- **Next action:** Reply `continue` for `cp0172` (`v2.9.68.54`): Close `PEND-02` (migrate remaining inline `os.replace()` writers onto `thermoai/core/filesystem.py` atomic helpers with Windows lock-retry + fsync).
+
+## Release `2.9.68.52` (`cp0170`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.52_cp0170.zip` (parent `HelioRise_v2.9.68.51_cp0169.zip`, SHA-256 `1b918a2fb45c87995a09890fd44b493898c05f9eb2659a46246d2df083f778a4`)
+- **Last verified build:** `HelioRise_v2.9.68.52_cp0170.zip` (`4/4` independent probes PASS, `0` failed, `316` unique routes, `0` missing CSS, `tests/` untouched; WS14 pytest/CUDA/Bandit/Ruff/Mypy/Node pending)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `HR-170-PEND04-WEBHOOK-WIZARD-AND-SIGNED-PING`, `HR-170-PEND07-HISTORY-DOCS-DEDUP`
+- **Summary, Risk & Rollback:**
+  - **Root causes fixed:** `ConnectorRegistry._load_state_locked()` previously loaded `self._webhooks` without rebuilding `ModuleDescriptor`s on restart, had no encrypted HMAC secret storage or test-ping/unregister endpoints, and lacked the Settings UI wizard (`PEND-04`); `docs/history/release-logs/v2.1.10.68-line/` carried 20 duplicate branch files (`PEND-07`). Both are now cleanly closed and verified end-to-end against a live loopback HMAC receiver.
+  - **Clean-pass counter reset:** Reset to `0/2` because production backend/UI code changed; `PEND-09` runs 2 consecutive zero-defect verification sweeps once remaining sandbox items finish.
+  - **Risk & rollback:** Low risk; `/api/v1/modules/*` routes are admin-RBAC guarded in `auth.py`, SSRF-validated, and zero existing tests referenced `v2.1.10.68-line/`. Roll back by restoring `HelioRise_v2.9.68.51_cp0169.zip`.
+- **Next action:** Reply `continue` for `cp0171` (`v2.9.68.53`): Close `PEND-06` (wire frontend authenticated SSE multiplexer consumer for `GET /api/v1/events/stream`).
+
+## Release `2.9.68.51` (`cp0169`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.51_cp0169.zip` (parent `HelioRise_v2.9.68.50_cp0168.zip`, SHA-256 `d797c9662051b5519f8ff88d087a878c8f8511b7923c795952923d9f2b43bdf7`)
+- **Last verified build:** `HelioRise_v2.9.68.51_cp0169.zip` (`4/4` independent probes PASS, `0` failed, `48/48` mypy targets, `tests/` untouched; WS14 pytest/CUDA/Bandit/Ruff/Mypy/Node pending)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `HR-169-EXTRACT-COPILOT-SUPERVISOR-ROUTER`, `HR-169-CONSOLIDATE-WORKSPACE-BROWSE-ROUTER`
+- **Summary, Risk & Rollback:**
+  - **Root causes fixed:** Continued `M-01` decomposition of `api.py:create_app()` by extracting all 10 scheduler/Copilot endpoints into `thermoai/routes/copilot_supervisor.py` and consolidating `/api/v1/workspace/browse` into `thermoai/routes/workspace.py` (also fixing a latent 3-tuple vs 4-tuple mypy type annotation mismatch on `_workspace_browse_cache`).
+  - **Clean-pass counter reset:** Reset to `0/2` because production route modules changed; `cp0170`–`cp0171` run 2 consecutive zero-defect verification sweeps.
+  - **Risk & rollback:** Low risk; `build_workspace_router(..., settings=None)` preserves backward compatibility and all 313 routes match `baseline_snapshot.json` 100%. Roll back by restoring `HelioRise_v2.9.68.50_cp0168.zip`.
+- **Next action:** Reply `continue` for `cp0170` (`v2.9.68.52`): Post-`cp0169` Independent Whole-Codebase Clean Verification Sweep #1 (`HR-127`, `1/2`, `tests/` untouched).
+
+## Release `2.9.68.50` (`cp0168`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.50_cp0168.zip` (parent `HelioRise_v2.9.68.49_cp0167.zip`, SHA-256 `cfa284e76b40a799fc7991b780fc2764122e5cb2b6a20ca3c6b865c069e79320`)
+- **Last verified build:** `HelioRise_v2.9.68.50_cp0168.zip` (Clean Audit Pass #2 post-`cp0166` — `2/2` consecutive zero-defect passes, `5/5` independent probes PASS, `0` B310 sinks, `0` silent swallows repo-wide, `tests/` untouched; WS14 pytest/CUDA/Bandit/Ruff/Mypy/Node pending)
+- **Status:** `CHECKPOINT` (sandbox 2-pass verification gate complete; target-host WS14 hardware acceptance + optional structural refactors pending)
+- **Completed IDs:** `HR-127-CONSECUTIVE-CLEAN-AUDIT-PASS-2-POST-CP0166`
+- **Summary, Risk & Rollback:**
+  - **Verification-only sweep (`0` application code defects found):** Completed the second consecutive zero-defect verification sweep post-`cp0166` across all `413` Python files (`154` prod), `313` routes, `95` MCP->API links, `135` UI->API links, `743` CSS selectors, `47/47` mypy targets, Bandit `B310` removal, CI doc-sync gate, Docker/Caddy/JSON integrity, `100%` zero-omission baseline contracts, and core runtime/security quicktests (`0` failed; `260` `tests/` files 100% untouched per Section 19).
+  - **Risk & rollback:** Minimal risk (version markers + release records only). Roll back by restoring `HelioRise_v2.9.68.49_cp0167.zip`.
+- **Next action:** Test `HelioRise_v2.9.68.50_cp0168.zip` on Windows WS14 (`Launch_Solar_PV_Thermography_Detection_App.bat` -> **Run Tests → Run All Tests** + 24 GB CUDA GPU/YOLOE-26), or reply `continue` to extract `routes/copilot_supervisor.py` & `routes/workspace.py` (`M-01`).
+
+## Release `2.9.68.49` (`cp0167`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.49_cp0167.zip` (parent `HelioRise_v2.9.68.48_cp0166.zip`, SHA-256 `42899861aa229b68ea2fa68f5be4bc5ac201e42d684a00d084023cf8c73a7bee`)
+- **Last verified build:** `HelioRise_v2.9.68.49_cp0167.zip` (Clean Audit Pass #1 post-`cp0166`: `5/5` independent probes PASS, `0` defects, `0` B310 sinks, `0` silent swallows repo-wide, `tests/` untouched; WS14 pytest/CUDA/Bandit/Ruff/Mypy/Node pending)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `HR-127-CONSECUTIVE-CLEAN-AUDIT-PASS-1-POST-CP0166`
+- **Summary, Risk & Rollback:**
+  - **Verification-only sweep (`0` application code defects found):** Independently verified all `413` Python files (`154` prod), `313` routes, `95` MCP->API links, `135` UI->API links, `743` CSS selectors, `47/47` mypy targets, Bandit `B310` removal, CI doc-sync gate, Docker/Caddy/JSON integrity, `100%` zero-omission baseline contracts, and core runtime/security quicktests (`0` failed; `260` `tests/` files 100% untouched per Section 19).
+  - **Risk & rollback:** Minimal risk (version markers + release records only). Roll back by restoring `HelioRise_v2.9.68.48_cp0166.zip`.
+- **Next action:** Reply `continue` for `cp0168` (`v2.9.68.50`): Post-`cp0166` Independent Whole-Codebase Clean Verification Sweep #2 (`HR-127`, `2/2` consecutive clean passes).
+
+## Release `2.9.68.48` (`cp0166`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.48_cp0166.zip` (parent `HelioRise_v2.9.68.47_cp0165.zip`, SHA-256 `95d46a45c0bd37b4335f55552398348984ea3e475de2efcb68e6772c1237aa79`)
+- **Last verified build:** `HelioRise_v2.9.68.48_cp0166.zip` (`4/4` independent probes PASS, `0` failed, `0` B310 sinks, `tests/` untouched; WS14 pytest/CUDA/Ruff/Mypy/Node pending)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `HR-166-AUDITED-HTTP-CLIENT-REMOVE-B310`, `HR-166-EXTRACT-TEST-RUNNER-ROUTER`
+- **Summary, Risk & Rollback:**
+  - **Root causes fixed:** `routes/system_integrations.py:1882` used unguarded `urllib.request.urlretrieve` (no timeout, no byte ceiling, no redirect host validation) forcing `-s B310` in Bandit; `api.py:create_app()` duplicated the hosted test-runner guard 3x across 9 inline test-runner routes. Both are now resolved cleanly with 100% contract parity and 47/47 mypy targets.
+  - **Clean-pass counter reset:** Reset to `0/2` because production route/HTTP code changed; `cp0167`–`cp0168` run 2 consecutive zero-defect verification sweeps (or continue next `M-01` extraction first).
+  - **Risk & rollback:** Low risk; exact 9 test-runner routes and response schemas preserved, and `cloudflared` download allows `github.com` + `.githubusercontent.com` over HTTPS. Roll back by restoring `HelioRise_v2.9.68.47_cp0165.zip`.
+- **Next action:** Reply `continue` for `cp0167` (`v2.9.68.49`): Post-`cp0166` Clean Verification Sweep #1 (`HR-127`, `1/2`), or extract `routes/copilot_supervisor.py` next.
+
+## Release `2.9.68.47` (`cp0165`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.47_cp0165.zip` (parent `HelioRise_v2.9.68.46_cp0164.zip`, SHA-256 `8c9da4a58554e14923040e8eadefd5af84511dd9ccd1b0d4298d7d99b60a78a3`)
+- **Last verified build:** `HelioRise_v2.9.68.47_cp0165.zip` (Clean Audit Pass #2 post-`cp0163` — `2/2` consecutive zero-defect passes, `5/5` independent probes PASS, `0` silent swallows repo-wide, `tests/` untouched; WS14 pytest/CUDA/Ruff/Mypy/Node pending)
+- **Status:** `CHECKPOINT` (sandbox 2-pass verification gate complete; target-host WS14 hardware acceptance + optional structural refactors pending)
+- **Completed IDs:** `HR-127-CONSECUTIVE-CLEAN-AUDIT-PASS-2-POST-CP0163`
+- **Summary, Risk & Rollback:**
+  - **Verification-only sweep (`0` application code defects found):** Completed the second consecutive zero-defect verification sweep post-`cp0163` across all `411` Python files (`152` prod, `0` silent swallows repo-wide, `0` duplicate `_utc_now_iso`), `313` routes (incl. `GET /api/v1/events/stream` & `POST /api/v1/train/scheduler/resume-interrupted`), `95` MCP->API links, `135` UI->API links, `743` CSS selectors, `45/45` mypy targets, AFK scheduler resume, 3-way `DatasetStatCache`, unified 30s WAL auxiliary SQLite, CI doc-sync gate, canonical 25-class + 15 Annexure-1 manifest, Docker/Caddy/JSON integrity, `100%` zero-omission baseline contracts, and end-to-end independent quicktests (`0` failed; `260` `tests/` files 100% untouched per Section 19).
+  - **Risk & rollback:** Minimal risk (version markers + release records only). Roll back by restoring `HelioRise_v2.9.68.46_cp0164.zip`.
+- **Next action:** Extract `HelioRise_v2.9.68.47_cp0165.zip` on Windows WS14 for `Run Tests → Run All Tests` + 24 GB CUDA GPU/YOLOE-26 acceptance (`HR-WS14-BOOT` + `HR-P1`–`HR-P4`), or reply `continue` to begin optional structural refactors (`§14`/`M-01`..`M-06`).
+
+## Release `2.9.68.46` (`cp0164`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.46_cp0164.zip` (parent `HelioRise_v2.9.68.45_cp0163.zip`, SHA-256 `9d952eac34dc11eb225a5b79a9979e7ed555dd36a6977f7a4193d53dae1e8646`)
+- **Last verified build:** `HelioRise_v2.9.68.46_cp0164.zip` (Clean Audit Pass #1 post-`cp0163`: `5/5` independent probes PASS, `0` defects, `0` silent swallows repo-wide, `tests/` untouched; WS14 pytest/CUDA/Ruff/Mypy/Node pending)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `HR-127-CONSECUTIVE-CLEAN-AUDIT-PASS-1-POST-CP0163`
+- **Summary, Risk & Rollback:**
+  - **Verification-only sweep (`0` application code defects found):** Independently verified all `411` Python files (`152` prod, `0` silent swallows repo-wide, `0` duplicate `_utc_now_iso`), `313` routes (incl. `GET /api/v1/events/stream` & `POST /api/v1/train/scheduler/resume-interrupted`), `95` MCP->API links, `135` UI->API links, `743` CSS selectors, `45/45` mypy targets, AFK scheduler resume, 3-way `DatasetStatCache`, unified 30s WAL auxiliary SQLite, CI doc-sync gate, canonical 25-class manifest, Docker/Caddy/JSON integrity, `100%` zero-omission baseline contracts, and end-to-end independent quicktests (`0` failed; `260` `tests/` files 100% untouched per Section 19).
+  - **Risk & rollback:** Minimal risk (version markers + release records only). Roll back by restoring `HelioRise_v2.9.68.45_cp0163.zip`.
+- **Next action:** Reply `continue` for `cp0165` (`v2.9.68.47`): Post-`cp0163` Independent Whole-Codebase Clean Verification Sweep #2 (`HR-127`, `2/2` consecutive clean passes).
+
+## Release `2.9.68.45` (`cp0163`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.45_cp0163.zip` (parent `HelioRise_v2.9.68.44_cp0162.zip`, SHA-256 `509bd050a9cc0fe35b640ac374a7891c9bda7aafdc35b6f89c0e5c68070c116c`)
+- **Last verified build:** `HelioRise_v2.9.68.45_cp0163.zip` (`4/4` independent probes PASS, `0` failed, `tests/` untouched; WS14 pytest/CUDA/Ruff/Mypy/Node pending)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `HR-163-PDF-RECONCILIATION-AUDIT`, `HR-163-SCHEDULER-AFK-RESUME-INTERRUPTED`, `HR-163-UNIFIED-SSE-MULTIPLEXER`
+- **Summary, Risk & Rollback:**
+  - **Root causes fixed:** Full gap reconciliation against all 4 PDFs confirmed core correctness/security/YOLOE/VLM/recall/SQLite/cache items are complete and closed two remaining functional gaps: (1) `TrainingSchedulerService.resume_interrupted()` + `POST /api/v1/train/scheduler/resume-interrupted` (`Rev 2.5 §3.1`) for unattended AFK recovery after server restart without re-running completed items; (2) unified multiplexed SSE stream `GET /api/v1/events/stream` (`Rev 2.5 §10.4`) pushing active jobs, scheduler state, and Copilot status strictly on state change; expanded `[tool.mypy]` to 45 modules.
+  - **Clean-pass counter reset:** Reset to `0/2` because production scheduler & SSE route code landed; `cp0164` and `cp0165` run 2 consecutive zero-defect verification sweeps.
+  - **Risk & rollback:** Low risk; `build_router(store)` preserves its optional `state_provider=None` default and `_run_loop(start_index=0)` preserves default `0`. Roll back by restoring `HelioRise_v2.9.68.44_cp0162.zip`.
+- **Next action:** Reply `continue` for `cp0164` (`v2.9.68.46`): Post-`cp0163` Independent Whole-Codebase Clean Verification Sweep #1 (`HR-127`, `1/2`, `tests/` untouched).
+
+## Release `2.9.68.44` (`cp0162`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.44_cp0162.zip` (parent `HelioRise_v2.9.68.43_cp0161.zip`, SHA-256 `0c924266045967e5e304acafe4534d7b49b7a3d0a826f2f6ab2978884e095746`)
+- **Last verified build:** `HelioRise_v2.9.68.44_cp0162.zip` (Clean Audit Pass #1 post-`cp0161`: `5/5` independent probes PASS, `0` defects, `0` silent swallows repo-wide, `tests/` untouched; WS14 pytest/CUDA/Ruff/Mypy/Node pending)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `HR-127-CONSECUTIVE-CLEAN-AUDIT-PASS-1-POST-CP0161`
+- **Summary, Risk & Rollback:**
+  - **Verification-only sweep (`0` application code defects found):** Independently verified all `411` Python files (`152` prod, `0` silent swallows repo-wide, `0` duplicate `_utc_now_iso`), `311` routes, `95` MCP->API links, `135` UI->API links, `743` CSS selectors, `44/44` mypy targets, 3-way `DatasetStatCache`, unified 30s WAL auxiliary SQLite helper, CI doc-sync gate, canonical 25-class manifest, Docker/Caddy/JSON integrity, `100%` zero-omission baseline contracts, and end-to-end independent quicktests (`0` failed; `260` `tests/` files 100% untouched per Section 19).
+  - **Risk & rollback:** Minimal risk (version markers + release records only). Roll back by restoring `HelioRise_v2.9.68.43_cp0161.zip`.
+- **Next action:** Reply `continue` for `cp0163` (`v2.9.68.45`): Post-`cp0161` Independent Whole-Codebase Clean Verification Sweep #2 (`HR-127`, `2/2` consecutive clean passes).
+
+## Release `2.9.68.43` (`cp0161`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.43_cp0161.zip` (parent `HelioRise_v2.9.68.42_cp0160.zip`, SHA-256 `3a48d95819e759edf00ee2d0d9a25846fa193e5a2e53c2ab46627270ece16721`)
+- **Last verified build:** `HelioRise_v2.9.68.43_cp0161.zip` (`4/4` independent probes PASS, `0` failed, `tests/` untouched; WS14 pytest/CUDA/Ruff/Mypy/Node pending)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `HR-161-THREE-WAY-DATASET-STAT-CACHE`, `HR-161-CORE-TIME-AND-HASH-DEDUP`
+- **Summary, Risk & Rollback:**
+  - **Root causes fixed:** `DatasetStatCache` was previously only wired in `training_scheduler.py` without populating from `dataset_index.py` or `prepare_virtual_dataset()`; 4 modules duplicated `_utc_now_iso` and 4 duplicated streaming SHA-256 file hashing. All consolidated cleanly with 100% alias preservation.
+  - **Clean-pass counter reset:** Reset to `0/2` because production code changed; `cp0162` and `cp0163` run 2 consecutive zero-defect verification sweeps.
+  - **Risk & rollback:** Very low risk; every local alias (`_utc_now_iso`, `_sha256_file`, `file_sha256`) remains exported at its original import path. Roll back by restoring `HelioRise_v2.9.68.42_cp0160.zip`.
+- **Next action:** Reply `continue` for `cp0162` (`v2.9.68.44`): Post-`cp0161` Independent Whole-Codebase Clean Verification Sweep #1 (`HR-127`, `1/2`, `tests/` untouched).
+
+## Release `2.9.68.42` (`cp0160`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.42_cp0160.zip` (parent `HelioRise_v2.9.68.41_cp0159.zip`, SHA-256 `b82a27b17db3b0d2cba48bef503433f27bcea2098e4ed463c8a95fdbc5732bcf`)
+- **Last verified build:** `HelioRise_v2.9.68.42_cp0160.zip` (Clean Audit Pass #2 post-`cp0158` — `2/2` consecutive zero-defect passes, `5/5` independent probes PASS, `0` silent swallows repo-wide, `tests/` untouched; WS14 pytest/CUDA/Ruff/Mypy/Node pending)
+- **Status:** `CHECKPOINT` (sandbox 2-pass verification gate complete; target-host WS14 hardware acceptance pending)
+- **Completed IDs:** `HR-127-CONSECUTIVE-CLEAN-AUDIT-PASS-2-POST-CP0158`
+- **Summary, Risk & Rollback:**
+  - **Verification-only sweep (`0` application code defects found):** Completed the second consecutive zero-defect verification sweep post-`cp0158` across all `411` Python files (`152` prod, `0` silent swallows repo-wide), `311` routes, `95` MCP->API links, `135` UI->API links, `743` CSS selectors, `44/44` mypy targets, unified 30s WAL auxiliary SQLite helper across 7 modules, CI doc-sync gate, canonical 25-class SenseHawk/IEC manifest + 15 Annexure 1 sub-categories, Docker/Caddy/JSON integrity, `100%` zero-omission baseline contracts, and end-to-end independent quicktests (`0` failed; `260` `tests/` files 100% untouched per Section 19).
+  - **Risk & rollback:** Minimal risk (version markers + release records only). Roll back by restoring `HelioRise_v2.9.68.41_cp0159.zip`.
+- **Next action:** Extract `HelioRise_v2.9.68.42_cp0160.zip` on Windows WS14, launch via `Launch_Solar_PV_Thermography_Detection_App.bat`, click **Run Tests → Run All Tests**, run Ruff/Mypy (all 44 modules)/Node checks, and complete 24 GB CUDA GPU + YOLOE-26 acceptance (`HR-WS14-BOOT` + `HR-P1`–`HR-P4`).
+
+## Release `2.9.68.41` (`cp0159`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.41_cp0159.zip` (parent `HelioRise_v2.9.68.40_cp0158.zip`, SHA-256 `3dd16ab62e167169272c74775361994bd4b9fec1d36e875634f3257a5e3de9d2`)
+- **Last verified build:** `HelioRise_v2.9.68.41_cp0159.zip` (Clean Audit Pass #1 post-`cp0158`: `5/5` independent probes PASS, `0` defects, `0` silent swallows repo-wide, `tests/` untouched; WS14 pytest/CUDA/Ruff/Mypy/Node pending)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `HR-127-CONSECUTIVE-CLEAN-AUDIT-PASS-1-POST-CP0158`
+- **Summary, Risk & Rollback:**
+  - **Verification-only sweep (`0` application code defects found):** Independently verified all `411` Python files (`152` prod, `0` silent swallows repo-wide), `311` routes, `95` MCP->API links, `135` UI->API links, `743` CSS selectors, `44/44` mypy targets, unified 30s WAL auxiliary SQLite helper across 7 modules, CI doc-sync gate, canonical 25-class manifest, Docker/Caddy/JSON integrity, `100%` zero-omission baseline contracts, and end-to-end independent quicktests (`0` failed; `260` `tests/` files 100% untouched per Section 19).
+  - **Risk & rollback:** Minimal risk (version markers + release records only). Roll back by restoring `HelioRise_v2.9.68.40_cp0158.zip`.
+- **Next action:** Reply `continue` for `cp0160` (`v2.9.68.42`): Post-`cp0158` Independent Whole-Codebase Clean Verification Sweep #2 (`HR-127`, `2/2` consecutive clean passes).
+
+## Release `2.9.68.40` (`cp0158`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.40_cp0158.zip` (parent `HelioRise_v2.9.68.39_cp0157.zip`, SHA-256 `e3a7510e709c6d6da03e4f1e246415096ac299307dca78c22477d3f971064e4f`)
+- **Last verified build:** `HelioRise_v2.9.68.40_cp0158.zip` (`4/4` independent probes PASS, `0` failed, `tests/` untouched; WS14 pytest/CUDA/Ruff/Mypy/Node pending)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `HR-158-UNIFIED-AUX-SQLITE-30S-WAL`
+- **Summary, Risk & Rollback:**
+  - **Root cause fixed:** Sidecar SQLite ledgers (`ai_copilot.py`, `annotation.py`, `email_delivery.py`, `vlm_review.py`, `vlm_service.py`) and read-only SQLite probes (`diagnostics.py`, `ingest.py`) still opened raw `sqlite3.connect(..., timeout=5/10)` connections without consistent `PRAGMA busy_timeout=30000`, `WAL`, `synchronous=NORMAL`, or `temp_store=MEMORY`. All 14 sites are now routed through `thermoai/core/sqlite.py:open_tuned_sqlite()` and verified live.
+  - **Clean-pass counter reset:** Reset to `0/2` because production SQLite code changed; `cp0159` and `cp0160` run 2 consecutive zero-defect verification sweeps.
+  - **Risk & rollback:** Very low risk; identical schema and row-factory semantics with stronger 30s lock tolerance. Roll back by restoring `HelioRise_v2.9.68.39_cp0157.zip`.
+- **Next action:** Reply `continue` for `cp0159` (`v2.9.68.41`): Post-`cp0158` Independent Whole-Codebase Clean Verification Sweep #1 (`HR-127`, `1/2`, `tests/` untouched).
+
+## Release `2.9.68.39` (`cp0157`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.39_cp0157.zip` (parent `HelioRise_v2.9.68.38_cp0156.zip`, SHA-256 `982d118bf64aab01dc21dad9e7d7d508e9deb8f08280d536d30210e6ef1f4a4c`)
+- **Last verified build:** `HelioRise_v2.9.68.39_cp0157.zip` (Clean Audit Pass #2 post-`cp0155` — `2/2` consecutive zero-defect passes, `5/5` independent probes PASS, `0` silent swallows repo-wide, `tests/` untouched; WS14 pytest/CUDA/Ruff/Mypy/Node pending)
+- **Status:** `CHECKPOINT` (sandbox 2-pass verification gate complete; target-host WS14 hardware acceptance pending)
+- **Completed IDs:** `HR-127-CONSECUTIVE-CLEAN-AUDIT-PASS-2-POST-CP0155`
+- **Summary, Risk & Rollback:**
+  - **Verification-only sweep (`0` application code defects found):** Completed the second consecutive zero-defect verification sweep post-`cp0155` across all `410` Python files (`151` prod, `0` silent swallows repo-wide), `311` routes, `95` MCP->API links, `135` UI->API links, `743` CSS selectors, `43/43` mypy targets, CI doc-sync gate, canonical 25-class SenseHawk/IEC manifest + 15 Annexure 1 sub-categories, Docker/Caddy/JSON integrity, `100%` zero-omission baseline contracts, and end-to-end independent quicktests (`0` failed; `260` `tests/` files 100% untouched per Section 19).
+  - **Risk & rollback:** Minimal risk (version markers + release records only). Roll back by restoring `HelioRise_v2.9.68.38_cp0156.zip`.
+- **Next action:** Extract `HelioRise_v2.9.68.39_cp0157.zip` on Windows WS14, launch via `Launch_Solar_PV_Thermography_Detection_App.bat`, click **Run Tests → Run All Tests**, run Ruff/Mypy (all 43 modules)/Node checks, and complete 24 GB CUDA GPU + YOLOE-26 acceptance (`HR-WS14-BOOT` + `HR-P1`–`HR-P4`).
+
+## Release `2.9.68.38` (`cp0156`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.38_cp0156.zip` (parent `HelioRise_v2.9.68.37_cp0155.zip`, SHA-256 `661a273d9a2b54cf8453e90bd47bd2aa2771a3b7fb60af235cad4428c813a157`)
+- **Last verified build:** `HelioRise_v2.9.68.38_cp0156.zip` (Clean Audit Pass #1 post-`cp0155`: `5/5` independent probes PASS, `0` defects, `0` silent swallows repo-wide, `tests/` untouched; WS14 pytest/CUDA/Ruff/Mypy/Node pending)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `HR-127-CONSECUTIVE-CLEAN-AUDIT-PASS-1-POST-CP0155`
+- **Summary, Risk & Rollback:**
+  - **Verification-only sweep (`0` application code defects found):** Independently verified all `410` Python files (`151` prod, `0` silent swallows repo-wide), `311` routes, `95` MCP->API links, `135` UI->API links, `743` CSS selectors, `43/43` mypy targets, CI doc-sync gate, canonical 25-class manifest, Docker/Caddy/JSON integrity, `100%` zero-omission baseline contracts, and end-to-end independent quicktests (`0` failed; `260` `tests/` files 100% untouched per Section 19).
+  - **Risk & rollback:** Minimal risk (version markers + release records only). Roll back by restoring `HelioRise_v2.9.68.37_cp0155.zip`.
+- **Next action:** Reply `continue` for `cp0157` (`v2.9.68.39`): Post-`cp0155` Independent Whole-Codebase Clean Verification Sweep #2 (`HR-127`, `2/2` consecutive clean passes).
+
+## Release `2.9.68.37` (`cp0155`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.37_cp0155.zip` (parent `HelioRise_v2.9.68.36_cp0154.zip`, SHA-256 `351370e5a79cb43694c3741b1473d11c922b9ae6cf1737c7e824411f21d3ab49`)
+- **Last verified build:** `HelioRise_v2.9.68.37_cp0155.zip` (`5/5` independent probes PASS, `0` failed, `tests/` untouched; WS14 pytest/CUDA/Ruff/Mypy/Node pending)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `HR-155-TAXONOMY-MANIFEST-COMPLETE`, `HR-155-MYPY-43-AND-CI-DOCSYNC`, `HR-155-CANONICAL-DOCS-INDEX`
+- **Summary, Risk & Rollback:**
+  - **Root causes fixed:** `reference/yoloe_thermal_prompts/manifest.json` previously omitted C-Si Priority 3 and several Priority 1/2/Thin-Film classes and used non-canonical spellings (`cracked_module`, `center_brace_hot`); `pyproject.toml` `[tool.mypy]` covered only 28 modules; `.github/workflows/ci.yml` lacked a doc-sync gate; `docs/CANONICAL_DOCS_INDEX.md` was frozen at `v2.9.67.96`. All resolved and verified.
+  - **Clean-pass counter reset:** Reset to `0/2` because manifest/config/CI edits landed; `cp0156` and `cp0157` run 2 consecutive zero-defect verification passes.
+  - **Risk & rollback:** Very low risk; all 25 class names in `manifest.json` are verified against `config/classes.json`, and all 43 mypy paths exist. Roll back by restoring `HelioRise_v2.9.68.36_cp0154.zip`.
+- **Next action:** Reply `continue` for `cp0156` (`v2.9.68.38`): Post-`cp0155` Independent Whole-Codebase Clean Verification Sweep #1 (`HR-127`, `1/2`, `tests/` untouched).
+
+## Release `2.9.68.36` (`cp0154`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.36_cp0154.zip` (parent `HelioRise_v2.9.68.35_cp0153.zip`, SHA-256 `1ff40a2b9af025dc6ded52e7ef6650b23a9c33d37c0efd29821e22fa6a44374c`)
+- **Last verified build:** `HelioRise_v2.9.68.36_cp0154.zip` (Clean Audit Pass #2 post-`cp0152` — `2/2` consecutive zero-defect passes, `5/5` independent probes PASS, `0` silent swallows repo-wide, `tests/` untouched; WS14 pytest/CUDA/Ruff/Mypy/Node pending)
+- **Status:** `CHECKPOINT` (sandbox 2-pass verification gate complete; target-host WS14 hardware acceptance pending)
+- **Completed IDs:** `HR-127-CONSECUTIVE-CLEAN-AUDIT-PASS-2-POST-CP0152`
+- **Summary, Risk & Rollback:**
+  - **Verification-only sweep (`0` application code defects found):** Completed the second consecutive zero-defect verification sweep post-`cp0152` across all `410` Python files (`151` prod, `0` silent swallows repo-wide), `311` routes, `95` MCP->API links, `135` UI->API links, `743` CSS selectors, Docker/Caddy/JSON integrity, `100%` zero-omission baseline contracts, and end-to-end independent quicktests across all `cp0130`–`cp0152` subsystems (`0` failed; `260` `tests/` files 100% untouched per Section 19).
+  - **Risk & rollback:** Minimal risk (version markers + release records only). Roll back by restoring `HelioRise_v2.9.68.35_cp0153.zip`.
+- **Next action:** Extract `HelioRise_v2.9.68.36_cp0154.zip` on Windows WS14, launch via `Launch_Solar_PV_Thermography_Detection_App.bat`, click **Run Tests → Run All Tests**, run Ruff/Mypy/Node checks, and complete 24 GB CUDA GPU + YOLOE-26 acceptance (`HR-WS14-BOOT` + `HR-P1`–`HR-P4`).
+
+## Release `2.9.68.35` (`cp0153`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.35_cp0153.zip` (parent `HelioRise_v2.9.68.34_cp0152.zip`, SHA-256 `6ade44aeee530aa7fce7b389dd2f947a341468a15bb866b8b17a92eb4e89c4c5`)
+- **Last verified build:** `HelioRise_v2.9.68.35_cp0153.zip` (Clean Audit Pass #1 post-`cp0152`: `6/6` independent probes PASS, `0` defects, `0` silent swallows repo-wide, `tests/` untouched; WS14 pytest/CUDA/Ruff/Mypy/Node pending)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `HR-127-CONSECUTIVE-CLEAN-AUDIT-PASS-1-POST-CP0152`
+- **Summary, Risk & Rollback:**
+  - **Verification-only sweep (`0` application code defects found):** Independently verified all `410` Python files (`151` prod, `0` silent swallows repo-wide), `311` routes, `95` MCP->API links, `135` UI->API links, `743` CSS selectors, Docker/Caddy/JSON integrity, `100%` zero-omission baseline contracts, and independent quicktests across all `cp0130`–`cp0152` fixes (`0` failed; `260` `tests/` files 100% untouched per Section 19).
+  - **Risk & rollback:** Minimal risk (version markers + release records only). Roll back by restoring `HelioRise_v2.9.68.34_cp0152.zip`.
+- **Next action:** Reply `continue` for `cp0154` (`v2.9.68.36`): Post-`cp0152` Independent Whole-Codebase Clean Verification Sweep #2 (`HR-127`, `2/2` consecutive clean passes).
+
+## Release `2.9.68.34` (`cp0152`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.34_cp0152.zip` (parent `HelioRise_v2.9.68.33_cp0151.zip`, SHA-256 `e976c86f806621b6c96897ad27d1980f5515f0a65fac8aff465932a7f0595d6d`)
+- **Last verified build:** `HelioRise_v2.9.68.34_cp0152.zip` (`4/4` independent probes PASS, `0` failed, `tests/` untouched; WS14 pytest/CUDA/Ruff/Mypy/Node pending)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `HR-152-WORKSPACE-BROWSE-INCLUDE-FILES`, `HR-152-PER-CLASS-CONF-FLOOR`, `HR-152-DISK-YOLOE-LOCAL-PROMPT-REF`, `HR-152-ZERO-SILENT-SWALLOWS-REPO-WIDE`
+- **Summary, Risk & Rollback:**
+  - **Root causes fixed:** (1) `GET /api/v1/workspace/browse` previously returned only directories, breaking remote file picking after `cp0149` removed the legacy `mcp-source` fallback; (2) `adapter.predict(conf=request.conf)` previously dropped recall-recovered detections below global `request.conf` before `InferencePipeline._effective_conf_thresh_for_class()` ran, and `weights_path` missed default-resolved `weights_value`; (3) disk-streaming YOLOE previously passed full-ortho prompt bboxes against a top-left `refer_tile`; (4) `83` silent `except ...: continue` blocks remained across `41` prod Python files.
+  - **Clean-pass counter reset:** Reset to `0/2` because production code fixes landed; `cp0153` and `cp0154` will run 2 consecutive zero-defect verification passes.
+  - **Risk & rollback:** Low risk; `include_files` defaults to `False` (preserving existing API contract) and debug logging preserves exact exception control flow. Roll back by restoring `HelioRise_v2.9.68.33_cp0151.zip`.
+- **Next action:** Reply `continue` for `cp0153` (`v2.9.68.35`): Post-`cp0152` Independent Whole-Codebase Clean Verification Sweep #1 (`HR-127`, `1/2`, `tests/` untouched).
+
+## Release `2.9.68.33` (`cp0151`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.33_cp0151.zip` (parent `HelioRise_v2.9.68.32_cp0150.zip`, SHA-256 `863263b48ab1f58216c542f36cf58b4b49f5f790e1bfb33b664bedbdb1a29273`)
+- **Last verified build:** `HelioRise_v2.9.68.33_cp0151.zip` (Clean Audit Pass #1 post-`cp0150`: `6/6` independent probes PASS, `0` defects, `tests/` untouched; WS14 pytest/CUDA/Ruff/Mypy/Node pending)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `HR-127-CONSECUTIVE-CLEAN-AUDIT-PASS-1-POST-CP0150`
+- **Summary, Risk & Rollback:**
+  - **Verification-only sweep (`0` application code defects found):** Independently verified all `410` Python files (`151` prod), `311` routes, `95` MCP->API links, `135` UI->API links, `743` CSS selectors, Docker/Caddy/JSON integrity, `100%` zero-omission baseline contracts, and independent quicktests covering Bugs #1–#4 & `cp0150` (`0` failed; `260` `tests/` files 100% untouched per Section 19).
+  - **Risk & rollback:** Minimal risk (version markers + release records only). Roll back by restoring `HelioRise_v2.9.68.32_cp0150.zip`.
+- **Next action:** Reply `continue` for `cp0152` (`v2.9.68.34`): Post-fix Independent Whole-Codebase Clean Verification Sweep #2 (`HR-127`, `2/2` consecutive clean passes).
+
+## Release `2.9.68.32` (`cp0150`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.32_cp0150.zip` (parent `HelioRise_v2.9.68.31_cp0149.zip`, SHA-256 `a440daef0e23bc2da79d64b7ac44cb076f5c38795eb1f3b10bcaea35ce1da4a7`)
+- **Last verified build:** `HelioRise_v2.9.68.32_cp0150.zip` (`5/5` independent lightweight probes PASS, `0` failed, `tests/` untouched; WS14 pytest/CUDA/Ruff/Mypy/Node pending)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `HR-150-SHARED-DATASET-STAT-CACHE`, `HR-150-AUTH-SSE-FETCH-STREAM`, `HR-150-REVIEW-VIEWPORT-CULLING`
+- **Summary, Risk & Rollback:**
+  - **Changes & rationale:** Created `thermoai/dataset_stat_cache.py` and wired it into `training_scheduler.py` for O(1) validation class count lookups; added authenticated `fetch()` SSE stream support when `getAuthToken()` is active (eliminating forced 1.5s polling in hosted mode); added `+15%` viewport culling on `ReviewPage` overlays for `>250` detections.
+  - **Risk & rollback:** Low risk; authenticated SSE falls back to polling on any stream error, and viewport culling leaves `<=250` detection sites untouched while always keeping selected boxes mounted. Roll back by restoring `HelioRise_v2.9.68.31_cp0149.zip`.
+- **Next action:** Reply `continue` for `cp0151` (`v2.9.68.33`): Post-fix Independent Whole-Codebase Clean Verification Sweep #1 (`HR-127`, `tests/` untouched).
+
+## Release `2.9.68.31` (`cp0149`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.31_cp0149.zip` (parent `HelioRise_v2.9.68.30_cp0148.zip`, SHA-256 `02b689adb1baff9da1b5eff7203ad2ea65c0c5e8e79058800cf02340a0e7b240`)
+- **Last verified build:** `HelioRise_v2.9.68.31_cp0149.zip` (`5/5` independent lightweight probes PASS, `0` failed, `tests/` untouched; WS14 pytest/CUDA/Ruff/Mypy/Node pending)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `HR-149-BUG3-RECALL-OBB-GSD-WIRING`, `HR-149-BUG4-FRONTEND-PRESETS-CONFIRM-BROWSE`
+- **Summary, Risk & Rollback:**
+  - **Root causes fixed:** `recall_recovery.py` helpers were previously standalone without callers in Copilot/training/inference; `obb.py:polygon_to_xywha` iterated raw non-hull vertices; `gsd.py` ignored `crs.axis_info` on geographic CRS; Settings lacked Cloud VLM presets & `FallbackToCopilotKey`; Review still called `window.confirm()`; `browseProjectPath` still referenced `/api/v1/system/mcp-source/project-files`. All resolved and independently verified.
+  - **Risk & rollback:** Low risk; `cap_hard_negative_tile_count()` triggers only at `>=50` positive tiles (preserving small test fixtures), and `FallbackToCopilotKey` defaults to `False` (strict key isolation preserved unless enabled). Roll back by restoring `HelioRise_v2.9.68.30_cp0148.zip`.
+- **Next action:** Reply `continue` for `cp0150` (`v2.9.68.32`): shared persisted dataset stat cache (`dataset_stat_cache.py`), authenticated SSE token support (`WEB-06`), and Review canvas/list viewport acceleration.
+
+## Release `2.9.68.30` (`cp0148`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.30_cp0148.zip` (parent `HelioRise_v2.9.68.29_cp0147.zip`, SHA-256 `b0c97013ffb8c16ba3bfaf3580f9fb131b2d0026c5c089b0d7a952e78f0ca763`)
+- **Last verified build:** `HelioRise_v2.9.68.30_cp0148.zip` (`5/5` independent lightweight probes PASS, `0` failed, `tests/` untouched; WS14 pytest/CUDA/Ruff/Mypy/Node pending)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `HR-148-BUG1-MULTIMODAL-VLM-CROPS-UNDO-GEOJSON`, `HR-148-BUG2-YOLOE-TILED-DISK-STREAMING`
+- **Summary, Risk & Rollback:**
+  - **Root causes fixed:** `build_default_auto_vlm_verifier()` previously sent text-only JSON without pixels; `SQLiteStore.persist_inference_result()` threw `StoreError` / `IntegrityError` on `"vlm_auto_reclassified"`; Auto-VLM wrote no `review_events` for 1-click Undo; standalone `<site>_reviewed.geojson` was not registered directly; `YOLOEPass2Connector` previously ran un-tiled full-image `predict()` and skipped whenever `image_rgb` was not in RAM cache. All resolved and verified via independent multimodal + SQLite Undo + disk-tiled quicktests.
+  - **Risk & rollback:** Low risk; mapping `"vlm_auto_reclassified"` -> `"needs_review"` in `detections.review_status` preserves 100% existing WS14 SQLite `CHECK` constraint compatibility while retaining full VLM audit metadata (`vlm_action`, `vlm_changed`, `yolo_original_class_*`). Roll back by restoring `HelioRise_v2.9.68.29_cp0147.zip`.
+- **Next action:** Reply `continue` for `cp0149` (`v2.9.68.31`): close Bugs #3 & #4 (`recall_recovery.py` live wiring, `obb.py` convex hull, `gsd.py` `axis_info`, Cloud VLM presets + `FallbackToCopilotKey`, Review `confirmAction`, and `browseProjectPath`).
+
+## Release `2.9.68.29` (`cp0147`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.29_cp0147.zip` (parent `HelioRise_v2.9.68.28_cp0146.zip`, SHA-256 `4ddd8641f4ff0d8e2dfd9a635ecf10fd60a0ac0a879962c04d37b99098b9d214`)
+- **Last verified build:** `HelioRise_v2.9.68.29_cp0147.zip` (`5/5` independent verification probes PASS, `0` failed, `tests/` untouched; WS14 pytest/CUDA/Ruff/Mypy/Node pending)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `HR-147-VLM-GATE-DOUBTFUL-ONLY-AND-SMART-UI`
+- **Summary, Risk & Rollback:**
+  - **Changes & rationale:** Added `"doubtful_only"` alongside `"smart"` (default) and `"all"` in `DetectRequest`, `run_automated_vlm_review_on_assets()`, `SettingsStore` (`VLM.AutoReviewEnabled`, `VLM.AutoGateMode`), `standalone_runner.py`, and Detect UI (also exposing `enable_yoloe_pass2`), so operators can toggle between quota-saving Doubtful-Queue-only and full confusion-pair checking without code changes.
+  - **Risk & rollback:** Low risk; `"smart"` remains default preserving existing contracts. Roll back by restoring `HelioRise_v2.9.68.28_cp0146.zip`.
+- **Next action:** Reply `smart` (keep default + run clean passes), `doubtful_only` (flip default to Doubtful Queue only), or `continue` for `cp0148` clean sweep #1.
+
+## Release `2.9.68.28` (`cp0146`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.28_cp0146.zip` (parent `HelioRise_v2.9.68.27_cp0145.zip`, SHA-256 `32e41b1cf44e1b97ad751984e672061120098114bf8f8d5ddf5d25a36181b25b`)
+- **Last verified build:** `HelioRise_v2.9.68.28_cp0146.zip` (Clean Audit Pass #2 post-`cp0144` — `2/2` consecutive zero-defect passes, `6/6` independent probes PASS, `tests/` untouched; WS14 pytest/CUDA/Ruff/Mypy/Node pending)
+- **Status:** `CHECKPOINT` (sandbox 2-pass gate complete; Auto VLM default confirmation & WS14 hardware acceptance pending)
+- **Completed IDs:** `HR-127-CONSECUTIVE-CLEAN-AUDIT-PASS-2-POST-CP0144`
+- **Summary, Risk & Rollback:**
+  - **Verification-only sweep (`0` application code defects found):** Completed the second consecutive zero-defect verification sweep post-`cp0144` across all `409` Python files (`150` prod), `311` routes, `95` MCP->API links, `136` UI->API links, `743` CSS selectors, Docker/Caddy/JSON integrity, `100%` zero-omission baseline contracts, and independent runtime quicktests (`0` failed; `260` `tests/` files 100% untouched per Section 19).
+  - **Open user decision:** Auto VLM Review currently defaults to `auto_vlm_gate_mode="smart"` (Doubtful Queue + high-confidence Pass-1 confusion pairs like `diode_failure` vs `substring_short_circuit`, per Rev 2.5 §8.1). If the user prefers `"doubtful_only"` by default to save VLM quota on high-confidence Pass-1 detections, `cp0147` can add `"doubtful_only"` and flip the default cleanly.
+  - **Risk & rollback:** Minimal risk (version markers + release records only). Roll back by restoring `HelioRise_v2.9.68.27_cp0145.zip`.
+- **Next action:** Confirm Auto VLM default (`smart` [recommended, current] vs `doubtful_only`), or extract `HelioRise_v2.9.68.28_cp0146.zip` on Windows WS14 for `Run All Tests` & 24 GB CUDA GPU acceptance (`HR-WS14-BOOT` + `HR-P1`–`HR-P4`).
+
+## Release `2.9.68.27` (`cp0145`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.27_cp0145.zip` (parent `HelioRise_v2.9.68.26_cp0144.zip`, SHA-256 `6af4106124b16889edbc161a7cbe11a6b59d75ea9c1135c2b9713d7f8d627e9e`)
+- **Last verified build:** `HelioRise_v2.9.68.27_cp0145.zip` (Clean Audit Pass #1 post-`cp0144`: `10/10` independent probes PASS, `0` defects, `tests/` untouched; WS14 pytest/CUDA/Ruff/Mypy/Node pending)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `HR-127-CONSECUTIVE-CLEAN-AUDIT-PASS-1-POST-CP0144`
+- **Summary, Risk & Rollback:**
+  - **Verification-only sweep (`0` application code defects found):** Independently verified all `409` Python files (`150` prod, `0` undefined symbols), `311` routes, `95` MCP->API links, `136` UI->API links, `743` CSS selectors, balanced JS `ModulesConnectorsView`, Docker/Caddy/JSON configs, `100%` zero-omission baseline contracts, and `9` independent self-contained runtime quicktests (`0` failed; `260` `tests/` files 100% untouched per Section 19).
+  - **Risk & rollback:** Minimal risk (version markers + release records only). Roll back by restoring `HelioRise_v2.9.68.26_cp0144.zip`.
+- **Next action:** Reply `continue` to execute `cp0146` (`v2.9.68.28`): Independent Whole-Codebase Clean Verification Sweep #2 (`HR-127`, `2/2` consecutive clean passes).
+
+## Release `2.9.68.26` (`cp0144`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.26_cp0144.zip` (parent `HelioRise_v2.9.68.25_cp0143.zip`, SHA-256 `f8f07492930bb85fe4dbee9675d7dc315ec8dae6ef52ec215b801a9be29ec3ea`)
+- **Last verified build:** `HelioRise_v2.9.68.26_cp0144.zip` (`4/4` independent verification probes PASS, `0` failed, `tests/` untouched; WS14 pytest/CUDA/Ruff/Mypy/Node pending)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `HR-144-UI-MODULES-SWITCHBOARD`, `HR-144-UI-REVIEW-VLM-CHANGE-COL`, `HR-144-SILENT-CONTINUE-TELEMETRY`
+- **Summary, Risk & Rollback:**
+  - **Changes & rationale:** Surfaced the backend `/api/v1/modules` switchboard directly in Settings (`ModulesConnectorsView`) and the VLM-03 audit fields (`vlm_action`, `vlm_change_summary`, `vlm_rationale`, `yolo_original_class_name`) as a filterable `VLM Change` column in Review while reusing existing CSS utility classes (`0` missing CSS, `136/136` UI routes matched); eliminated all `21` silent `except ...: continue` blocks across the 5 core pipeline modules.
+  - **Risk & rollback:** Low risk; UI additions are strictly additive and debug logging preserves exact exception control flow. Roll back by restoring `HelioRise_v2.9.68.25_cp0143.zip`.
+- **Next action:** Reply `continue` to execute `cp0145` (`v2.9.68.27`): Independent Whole-Codebase Clean Verification Sweep #1 (`HR-127`, `tests/` untouched).
+
+## Release `2.9.68.25` (`cp0143`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.25_cp0143.zip` (parent `HelioRise_v2.9.68.24_cp0142.zip`, SHA-256 `872bd6dfdfef08ff820d32c91eb8fe3135df94f45403c94ac191142b14e85e69`)
+- **Last verified build:** `HelioRise_v2.9.68.25_cp0143.zip` (`6/6` independent verification probes PASS, `0` failed, `tests/` untouched; WS14 pytest/CUDA/Ruff/Mypy/Node pending)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `HR-143-ORTHO-RAM-CAP-AND-EVICT`, `HR-143-LIVE-YOLOE-VLM-WIRING`, `HR-143-IEC62446-GEOJSON-REMEDIATION`
+- **Summary, Risk & Rollback:**
+  - **Root causes fixed:** `_try_preload_orthomosaic_in_memory()` lacked the `SOLARPV_ORTHO_RAM_CACHE_MAX_MB` override and never evicted cached orthomosaics before training/VLM LoRA (`inference.py`, `training_job_runner.py`, `vlm_trainer.py`); `inference_job_runner.py` passed `image_rgb=None` to `YOLOEPass2Connector` and deferred auto-VLM when configured (`build_default_auto_vlm_verifier()`); GeoJSON exports omitted IEC 62446 `iec_severity_level` and SenseHawk `remediation_recommendation` (`export.py`).
+  - **Clean-pass counter:** Reset to `0/2` because production code changed in `cp0143`.
+  - **Risk & rollback:** Low risk; VLM auto-verifier is fault-isolated, capped at 40 candidates/job, and skipped with zero traffic when unconfigured; GeoJSON properties are strictly additive. Roll back by restoring `HelioRise_v2.9.68.24_cp0142.zip`.
+- **Next action:** Reply `continue` to implement `cp0144` (`v2.9.68.26`): UI **Settings → Modules & Connectors** switchboard, Review **VLM Change** badge/filter column, and silent-`continue` telemetry.
+
+## Release `2.9.68.24` (`cp0142`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.24_cp0142.zip` (parent `HelioRise_v2.9.68.23_cp0141.zip`, SHA-256 `df3858be257b3bdd7424af00b0b41f1dcab2a21b553ced719060304888d30576`)
+- **Last verified build:** `HelioRise_v2.9.68.24_cp0142.zip` (Clean Audit Pass #2 — `2/2` consecutive zero-defect passes, `10/10` independent verification probes PASS; WS14 pytest/CUDA/Ruff/Mypy/Node pending)
+- **Status:** `CHECKPOINT` (sandbox verification complete; target-host hardware acceptance pending)
+- **Completed IDs:** `HR-127-CONSECUTIVE-CLEAN-AUDIT-PASS-2`
+- **Summary, Risk & Rollback:**
+  - **Verification-only sweep (`0` application code defects found):** Completed the second consecutive zero-defect verification sweep across all `409` Python files (`150` prod, `0` undefined symbols, `0` syntax/hygiene/security findings), `311` routes (`0` duplicates), `95` MCP->API links, `135` UI->API links, `743` CSS selectors (`0` missing), Docker/Caddy/JSON integrity, `100%` zero-omission baseline contract parity, and independent self-contained quicktests across all modified subsystems (`0` failed; existing repo test suite untouched).
+  - **Risk & rollback:** Minimal risk (version markers + release records only). Roll back by restoring `HelioRise_v2.9.68.23_cp0141.zip`.
+- **Next action:** Extract `HelioRise_v2.9.68.24_cp0142.zip` on Windows WS14, click **Run Tests → Run All Tests** (`0` failed / `0` errors), and run 24 GB CUDA GPU training/inference & YOLOE-26 visual-prompt acceptance (`HR-WS14-BOOT` + `HR-P1`–`HR-P4`).
+
+## Release `2.9.68.23` (`cp0141`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.23_cp0141.zip` (parent `HelioRise_v2.9.68.22_cp0140.zip`, SHA-256 `ce395e905e01e09bd330075df5255e2e9bb7a539bdf3144f380f53af4626e339`)
+- **Last verified build:** `HelioRise_v2.9.68.23_cp0141.zip` (Clean Audit Pass #1 post-`cp0140`: 0 defects, all sandbox gates PASS; WS14 pytest/CUDA pending)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `HR-127-CONSECUTIVE-CLEAN-AUDIT-PASS-1`
+- **Summary, Risk & Rollback:**
+  - **Verification-only sweep (`0` application code defects found):** Independently re-verified all `409` Python files (`150` prod, `0` undefined symbols via symtable + AST), `311` FastAPI routes (`0` duplicates), `95/95` MCP->API links, `135/135` UI->API links, `743` CSS selectors (`0` missing), Docker/Caddy/JSON integrity, zero-omission baseline contracts, SQLite pooled backup/restore, `run_preflight()` version consistency, and all regression suites (`0` failed).
+  - **Risk & rollback:** Minimal risk (version markers + release records only). Roll back by restoring `HelioRise_v2.9.68.22_cp0140.zip`.
+- **Next action:** Reply `continue` to execute `cp0142` (`v2.9.68.24`): Independent Whole-Codebase Clean Verification Sweep #2 (`HR-127`, `2/2` consecutive clean passes).
+
+## Release `2.9.68.22` (`cp0140`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.22_cp0140.zip` (parent `HelioRise_v2.9.68.21_cp0139.zip`, SHA-256 `7653feb3af2a2c7c7b01b83059656fadee2eb88b3f5206b100cd9b7b8ce13e1d`)
+- **Last verified build:** `HelioRise_v2.9.68.22_cp0140.zip` (broad offline test suite + symtable/AST/contract/CSS/preflight PASS, 0 code failures; WS14 pytest/CUDA pending)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `HR-140-P0-INFERENCE-RUNNER-METHOD-BINDING`, `HR-140-CSS-MAX-W-92`, `HR-140-LEGACY-TEST-ALIGNMENT`
+- **Summary, Risk & Rollback:**
+  - **Root causes fixed:** Independent broad-suite verification caught an indentation defect introduced in `cp0133` where `_VLM_HIGH_CONFUSION_CLASSES` landed inside `class InferenceJobRunner` and detached `def run_detection_job(self, ...)` to column 0 (caught by `test_v2_9_58_1` and `test_v2_9_68_9_cp0104`), plus missing `.max-w-[92%]` CSS class (`test_v2_9_67_33`), plus 4 pre-Rev-2.5 hardcoded assertions (`cache_size == -16384`, `busy_timeout_ms == 15000`, `version == "2.9.68.10"`, and implicit cross-tech chaining in `cp0120`).
+  - **Clean-pass counter reset:** Reset to `0/2` because production code was modified; `cp0141` and `cp0142` will verify 2 consecutive clean passes.
+  - **Risk & rollback:** Very low risk; restores exact intended class structure on `InferenceJobRunner`. Roll back by restoring `HelioRise_v2.9.68.21_cp0139.zip`.
+- **Next action:** Reply `continue` to execute `cp0141` (`v2.9.68.23`): True Zero-Defect Whole-Codebase Clean Verification Sweep #1 (`HR-127`).
+
+## Release `2.9.68.21` (`cp0139`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.21_cp0139.zip` (parent `HelioRise_v2.9.68.20_cp0138.zip`, SHA-256 `e19dd1bee7567fff7a02b13e6940db54dfb3ec94ad7864d1b90fd885fc2d7329`)
+- **Last verified build:** `HelioRise_v2.9.68.21_cp0139.zip` (Clean Audit Pass #1: 0 defects, all sandbox gates PASS; WS14 full pytest/CUDA pending)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `HR-127-CONSECUTIVE-CLEAN-AUDIT-PASS-1`
+- **Summary, Risk & Rollback:**
+  - **Verification-only sweep (`0` application code defects found):** Verified all `408` Python files (`150` prod), `311` FastAPI routes (`0` duplicates), `95/95` MCP->API links, `135/135` UI->API links, `0` missing CSS utilities, Docker/Caddy/JSON integrity, zero-omission baseline contracts, SQLite pooled backup/restore, `run_preflight()` version consistency, and all runnable regression suites (`0` failed).
+  - **Risk & rollback:** Minimal risk (version markers + release records only). Roll back by restoring `HelioRise_v2.9.68.20_cp0138.zip`.
+- **Next action:** Reply `continue` to execute `cp0140` (`v2.9.68.22`): Independent Whole-Codebase Clean Verification Sweep #2 (`HR-127`) completing the 2-consecutive-clean-pass sandbox gate.
+
+## Release `2.9.68.20` (`cp0138`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.20_cp0138.zip` (parent `HelioRise_v2.9.68.19_cp0137.zip`, SHA-256 `6e2c3d3b02cbd0bcfa2bbb83f30424533fa6b0ca910c8de0f7f0d5c40dc790f8`)
+- **Last verified build:** `HelioRise_v2.9.68.20_cp0138.zip` (all sandbox gates & regression suites PASS, 0 failed; WS14 full pytest/CUDA pending)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `CALC-01`, `SEC-03-COMPLETE-SWEEP`, `CP0138-TILE-ETAG-FAST-PNG`
+- **Summary, Risk & Rollback:**
+  - **Changes & rationale:** Completed `CALC-01` XYZ tile pyramid metadata (`virtual_size`, `padded_width`/`padded_height`, `pixel_center_native_x`/`y`) and fast tile serving (`compress_level=1`, deterministic `ETag`); closed all remaining raw `rasterio.open()` calls across user-facing ingest/preview/cache/upload modules (`SEC-03`); ran whole-codebase static security/hygiene audit across all 150 prod Python files (0 defects). Because code fixes landed, consecutive clean-pass counter resets to 0 for `cp0139`.
+  - **Risk & rollback:** Low risk; `pixel_center_native_x`/`y` and `virtual_size` are additive fields preserving existing `/coordinates` and `/tiles/info` contracts. Roll back by restoring `HelioRise_v2.9.68.19_cp0137.zip`.
+- **Next action:** Reply `continue` to execute `cp0139` (`v2.9.68.21`): Independent Zero-Defect Whole-Codebase Clean Verification Sweep #1 (`HR-127`).
+
+## Release `2.9.68.19` (`cp0137`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.19_cp0137.zip` (parent `HelioRise_v2.9.68.18_cp0136.zip`, SHA-256 `a24d912bc27ed25bba3e6f7e810fe98a4148bc3db040008590476be7b5bcbd4e`)
+- **Last verified build:** `HelioRise_v2.9.68.19_cp0137.zip` (all sandbox gates & regression suites PASS, 0 failed; WS14 full pytest/CUDA pending)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `SEC-04`, `CP0137-RECALL-RECOVERY-POLICY`, `CP0137-ZERO-OMISSION-CONTRACTS`
+- **Summary, Risk & Rollback:**
+  - **Changes & rationale:** Hardened `SecretStore` with `v<N>:` key-versioned tokens and zero-downtime `MultiFernet` dual-key rotation while keeping legacy raw keys readable; added `thermoai/recall_recovery.py` + automatic `class_conf_thresholds.json` export from `write_classwise_metrics()`; froze `tests/contracts/baseline_snapshot.json` (`311` routes, `99` MCP tools, `21` SQLite tables, all settings keys, 41 classes) guarded by `tests/test_zero_omission_contracts.py`.
+  - **Risk & rollback:** Low risk; `SecretStore` handles both legacy unversioned and new versioned key/token files seamlessly, and `write_class_conf_thresholds()` is fault-isolated. Roll back by restoring `HelioRise_v2.9.68.18_cp0136.zip`.
+- **Next action:** Reply `continue` to run `cp0138` (`v2.9.68.20`): `CALC-01` XYZ tile pyramid alignment verification + Whole-Codebase Independent Clean Audit Pass #1 (`HR-127`).
+
+## Release `2.9.68.18` (`cp0136`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.18_cp0136.zip` (parent `HelioRise_v2.9.68.17_cp0135.zip`, SHA-256 `4f8c519825872faae593c6186e9c7c003cfe47becf291bbc5ea307491a9deb1f`)
+- **Last verified build:** `HelioRise_v2.9.68.18_cp0136.zip` (all sandbox gates & regression suites PASS, 0 failed; WS14 full pytest/CUDA pending)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `WEB-03`, `WEB-04`, `WEB-05`, `CP0136-CORE-UTILS`, `RAD-01`
+- **Summary, Risk & Rollback:**
+  - **Changes & rationale:** Verified all 7 flagged annotation/label UI routes are live-mounted (`334` total routes, `0` unmatched) and added an automated parity test; updated the Copilot banner with live rolling RPM, `20` RPD limit, and `model_used`; gated all 12 `setInterval` timers on `isTabVisible()`; created `thermoai/core/` canonical atomic I/O with `fsync` + Windows lock retry; added `RAD-01` radiometric band verification + IEC 62446 `>40 C` Severity-3 escalation.
+  - **Risk & rollback:** Low risk; `isTabVisible()` defaults to `true` when `document` is undefined and only skips ticks when the tab is hidden. Roll back by restoring `HelioRise_v2.9.68.17_cp0135.zip`.
+- **Next action:** Reply `continue` to implement `cp0137` (`v2.9.68.19`): zero-omission contract snapshot (`tests/contracts/baseline_snapshot.json` + `tests/test_zero_omission_contracts.py`), conservative-loop recall-recovery helpers (`cls_pw=1.45`, 10% hard-negative cap, per-class threshold calibration export), and `SEC-04` dual-key secret rotation header.
+
+## Release `2.9.68.17` (`cp0135`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.17_cp0135.zip` (parent `HelioRise_v2.9.68.16_cp0134.zip`, SHA-256 `2219d4c8c29852fd10b12a25412e5082263f1029a45bfffeeb0b3ff1ec9617db`)
+- **Last verified build:** `HelioRise_v2.9.68.17_cp0135.zip` (all sandbox gates & regression suites PASS, 0 failed; WS14 full pytest/CUDA pending)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `CP0135-CONNECTOR-REGISTRY`, `CP0135-STANDALONE-ADAPTER`, `CALC-04`
+- **Summary, Risk & Rollback:**
+  - **Changes & rationale:** Added plug-and-play `ConnectorRegistry` (`thermoai/connectors/`) + `/api/v1/modules` API with `operator`/`admin` RBAC, added zero-ASGI `thermoai/standalone_runner.py` + `tools/export_standalone_inference.py` preserving 100% of existing SQLite/batch flows, and fixed geographic CRS (`EPSG:4326`) geodesic area computation in `geo.py` & `export.py` plus safe GDAL drivers in `gsd.py`.
+  - **Risk & rollback:** Low risk; purely additive modules + safe geographic fallback in `export.py` preserving `polygon_area_m2()` projected-only contract. Roll back by restoring `HelioRise_v2.9.68.16_cp0134.zip`.
+- **Next action:** Reply `continue` to implement `cp0136` (`v2.9.68.18`): `WEB-03` UI-to-API route parity audit, `WEB-04` live Copilot takeover/RPD banner, `WEB-05` `document.visibilityState` polling gate, and `thermoai/core/` shared atomic-write/time/hash consolidation.
+
+## Release `2.9.68.16` (`cp0134`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.16_cp0134.zip` (parent `HelioRise_v2.9.68.15_cp0133.zip`, SHA-256 `31921a857aa28c283acc52c2a31121b338fe049687411d8736d8b59271e96c33`)
+- **Last verified build:** `HelioRise_v2.9.68.16_cp0134.zip` (all sandbox gates & regression suites PASS, 0 failed; WS14 full pytest/CUDA pending)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `CP0134-YOLOE-PASS2-CONNECTOR`, `CP0134-FP-GATES-A-B-C`, `CP0134-THERMAL-PROMPT-MANIFEST`, `CP0134-TRIAGE-MAP-PRESERVED`
+- **Summary, Risk & Rollback:**
+  - **Changes & rationale:** Replaced heuristic brightness scanning under YOLOE Pass-2 with untrained visual-prompt `YOLOEPass2Connector` (`thermoai/yoloe_pass2.py`) + layout-agnostic FP Gates A–C + `reference/yoloe_thermal_prompts/manifest.json`; fixed discarded `_triage_map` in `inference.py:4289`; preserved backward compatibility for legacy `hybrid_missed_defect_pipeline` tests when `enable_yoloe_pass2=False`.
+  - **Risk & rollback:** Low risk; `enable_yoloe_pass2` defaults to `False` (lazy-loaded, 0 MB overhead) and fails gracefully with `yoloe_pass2_skipped` when weights or `ultralytics.YOLOE` are absent. Roll back by restoring `HelioRise_v2.9.68.15_cp0133.zip`.
+- **Next action:** Reply `continue` to implement `cp0135` (`v2.9.68.17`): plug-and-play `ConnectorRegistry` (`thermoai/connectors/{contracts,registry}.py`), `GET/PATCH /api/v1/modules`, non-disruptive `thermoai/standalone_runner.py` (`InMemoryPersistenceAdapter`, zero-ASGI), and `CALC-04` geographic CRS GSD/area fix.
+
+## Release `2.9.68.15` (`cp0133`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.15_cp0133.zip` (parent `HelioRise_v2.9.68.14_cp0132.zip`, SHA-256 `d07b0945c933bc131455e18ab23822f8cb4d1e526ae6aa5280ecd3ffc1e0b1bf`)
+- **Last verified build:** `HelioRise_v2.9.68.15_cp0133.zip` (all sandbox gates & regression suites PASS, 0 failed; WS14 full pytest/CUDA pending)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `VLM-02`, `VLM-03`, `CALC-02`, `CALC-03`, `RAD-02`, `SEC-03`
+- **Summary, Risk & Rollback:**
+  - **Root causes fixed:** Missing automated `phase="vlm_review"`, overwritten pre-VLM baseline class, and missing VLM audit columns in GeoJSON/CSV (`schemas.py`, `store.py`, `inference_job_runner.py`, `export.py`); `[-pi/2, pi/2)` OBB angle wrap discontinuity (`defect_stitching.py`); edge/single-tile valid polygon rejection (`dataset_builder.py`); path-key mismatch on folder supervision masks (`filesystem.py`, `folder_supervision.py`); unconstrained GDAL drivers allowing VRT/HTTP inclusion (`inference.py`, `dataset_builder.py`).
+  - **Risk & rollback:** Low risk; `vlm_review` is fault-isolated and skips cleanly when no dedicated VLM provider is configured; `PRAGMA table_info` schema additions preserve v13 migration checksum & backup/restore parity. Roll back by restoring `HelioRise_v2.9.68.14_cp0132.zip`.
+- **Next action:** Reply `continue` to implement `cp0134` (`v2.9.68.16`): `thermoai/yoloe_pass2.py` full-orthomosaic untrained YOLOE-26 visual-prompt Pass-2 connector + layout-agnostic FP Gates A–C + `reference/yoloe_thermal_prompts/manifest.json` + retiring legacy heuristic brightness scanners & preserving `_triage_map`.
+
+## Release `2.9.68.14` (`cp0132`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.14_cp0132.zip` (parent `HelioRise_v2.9.68.13_cp0131.zip`, SHA-256 `64eee03062fb94b706f4f802a952c01a9761238c010d619bc03928abdf483de6`)
+- **Last verified build:** `HelioRise_v2.9.68.14_cp0132.zip` (all sandbox gates & regression suites PASS, 0 failed; WS14 full pytest/CUDA pending)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `CP0132-SQLITE-POOLING-AND-BATCHED-WRITES`, `CP0132-SCHEDULER-POLL-DEDUP`, `WEB-02`, `CP0132-QGIS-DEEPNESS-ONNX`, `AUD-09`
+- **Summary, Risk & Rollback:**
+  - **Root causes fixed:** Per-call `sqlite3.connect()` + 5-PRAGMA overhead and N-query loop in `update_detections_temperatures()` (`store.py`, `backup.py`); duplicate `get_live_metrics_fn()` calls per scheduler tick (`training_scheduler.py`); unwired `/api/v1/workspace/browse` & uncached directory walks (`api.py`, `web/index.html`); missing QGIS Deepness `YOLO_Ultralytics_obb` static ONNX metadata export (`schemas.py`, `routes/onnx_export.py`); Docker Caddy proxy IP mismatch, 2h `stop_grace_period`, and unbounded Uvicorn concurrency/keep-alive (`docker-compose.yml`, `docker-compose.https.yml`, `run_api.py`).
+  - **Risk & rollback:** Low risk; `store.close_pooled_connections()` drains handles cleanly before backup restore and on GC finalization. Roll back by restoring `HelioRise_v2.9.68.13_cp0131.zip`.
+- **Next action:** Reply `continue` to implement `cp0133` (`v2.9.68.15`): `VLM-02`/`VLM-03` automated `phase="vlm_review"` -> reviewed GeoJSON/CSV columns (preserving immutable `yolo_original_class_*`), plus `CALC-02`/`CALC-03`/`RAD-02`/`SEC-03` calculation & GDAL safety guards.
+
+## Release `2.9.68.13` (`cp0131`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.13_cp0131.zip` (parent `HelioRise_v2.9.68.12_cp0130.zip`, SHA-256 `62545ba87486bc605f7859ccbb3a7f5a868e9265f79d57e9671b8d17842b4b30`)
+- **Last verified build:** `HelioRise_v2.9.68.13_cp0131.zip` (all sandbox gates & regression suites PASS, 0 failed; WS14 full pytest/CUDA pending)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `AUD-01`, `AUD-05`, `SEC-01`, `RAD-03`, `HR-131-SCHEDULER-PLUMBING-AND-COPILOT-ABORTED`
+- **Summary, Risk & Rollback:**
+  - **Root causes fixed:** Simulated Copilot LLM calls burning quota without HTTP traffic (`copilot_sequence_supervisor.py`); missing `val_class_counts`/`cls_pw`/`consolidation_epochs` plumbing and `copilot_aborted` collision with `stuck_stopped` (`training_scheduler.py`); `optimizer="auto"` Epoch-2 LR shock on warm fine-tunes (`training_scheduler.py`, `training_job_runner.py`); domain-name DNS-rebinding SSRF gap (`ai_provider.py`).
+  - **Test alignment:** Updated `tests/test_v2_9_68_10_cp0118_autonomous_copilot_sequence.py` to pass an explicit mocked `llm_advisor_fn` so real quota consumption is verified without burning quota on deterministic fallback.
+  - **Risk & rollback:** Low risk; unconfigured AI environments return `None` from `build_ai_provider_advisor()` with zero outbound traffic and zero quota burn. Roll back by restoring `HelioRise_v2.9.68.12_cp0130.zip`.
+- **Next action:** Reply `continue` to implement `cp0132` (`v2.9.68.14`): thread-local SQLite connection pooling (`cache_size=-65536`, `mmap_size=268435456`) + batched writes, scheduler live-metrics poll deduplication, `/api/v1/workspace/browse` UI modal + TTL cache (`WEB-02`), QGIS Deepness static ONNX export, and Docker proxy/Uvicorn limits (`AUD-09`).
+
+## Release `2.9.68.12` (`cp0130`) — 2026-12-25
+- **Delivered archive:** `HelioRise_v2.9.68.12_cp0130.zip` (parent `HelioRise_v2.9.68.11.zip`, SHA-256 `f7c46492d1ee1f3115a37063b1d55a26937f126d215e9db1d7ea1354ac93334a`)
+- **Last verified build:** `HelioRise_v2.9.68.12_cp0130.zip` (15/15 sandbox gates & regression suites PASS, 0 failed; WS14 full pytest/CUDA pending)
+- **Status:** `CHECKPOINT`
+- **Completed IDs:** `AUD-02`, `AUD-03`, `AUD-04`, `AUD-06`, `AUD-07`, `AUD-08`, `WEB-01`, `VLM-01`, `AUD-10`, `HR-130-SILENT-EXCEPT-CLEANUP`
+- **Summary, Risk & Rollback:**
+  - **Root causes fixed:** Null-metric champion overwrite and missing classwise regression guard (`copilot_sequence_supervisor.py`); hosted test-runner `McpAutoApproveMode` RCE bypass (`api.py`); viewer-level `/api/v1/workspace/browse` RBAC & raw host path exposure (`auth.py`, `api.py`); cross-technology Poly->Thin-Film checkpoint contamination (`training_scheduler.py`); manual stop/pause/cancel/train leaving `copilot_control_active=True` (`training_scheduler.py`, `routes/job_lifecycle.py`, `api.py`); 3 undefined CSS utility classes breaking CI contract test (`web/index.html`); sticky local Ollama loopback URL hijacking cloud VLM providers (`ai_provider.py`); silent `except ...: pass` (`mcp_server.py:605`); root tracking document version drift (`STATUS.md`, `PENDING_TASKS.md`, `TEST_RESULTS.md`, `REGRESSION_REGISTER.md`, `PROJECT_STATE.json`).
+  - **Versioning decision:** Increment fourth segment (`2.9.68.11 -> 2.9.68.12`); roll over every 100 increments (`x.y.z.99 -> x.y.(z+1).0`, `x.y.99.99 -> x.(y+1).0.0`).
+  - **Risk & rollback:** Low risk; all changes are isolated and backward compatible (`allow_cross_tech_chain=True` preserves explicit cross-tech transfer). Roll back by restoring `HelioRise_v2.9.68.11.zip`.
+- **Next action:** Reply `continue` to implement `cp0131` (`v2.9.68.13`): `AUD-01` real Copilot LLM wiring + rolling RPM/TPM/RPD quotas, scheduler `val_class_counts`/`cls_pw`/`consolidation_epochs`/`copilot_aborted` plumbing, and `AUD-05` DNS-resolved SSRF protection.
 
 ## Release `2.9.68.10` (`cp0126`) — 2026-12-24
 - **Delivered archive:** `HelioRise_v2.9.68.10_cp0126.zip` (parent `HelioRise_v2.9.68.10_cp0125.zip`, SHA-256 `a0e2661f72257636dc2b0164dfc1e92d732ff39e149bd84c4fc0998be010e305`)

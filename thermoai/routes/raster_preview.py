@@ -1,3 +1,4 @@
+"""Windowed raster overview, XYZ map tile rendering, and coordinate readout HTTP routes."""
 import os
 """Image preview and native-pixel raster tile endpoints."""
 
@@ -53,7 +54,8 @@ def build_router(*, store: Any, raster_cache: RasterCacheLifecycle | None = None
                 import rasterio
                 from rasterio.enums import Resampling
                 indexes, value_range, palette_values = get_raster_display_profile(asset)
-                with rasterio.open(asset) as ds:
+                from ..inference import _fast_gdal_env, _safe_rasterio_open
+                with _fast_gdal_env(rasterio), _safe_rasterio_open(rasterio, asset) as ds:
                     data = ds.read(indexes=list(indexes), out_shape=(len(indexes), out_h, out_w),
                                    resampling=Resampling.nearest if palette_values is not None else Resampling.bilinear, masked=True)
                     dataset_valid = ds.dataset_mask(out_shape=(out_h, out_w), resampling=Resampling.nearest) > 0
@@ -128,17 +130,21 @@ def build_router(*, store: Any, raster_cache: RasterCacheLifecycle | None = None
             raise HTTPException(status_code=404, detail="The requested raster is not linked to this inference run.")
         source = linked_raster_source(asset_record["asset_path"])
         try:
-            with rasterio.open(source) as dataset:
+            from ..inference import _fast_gdal_env, _safe_rasterio_open
+            with _fast_gdal_env(rasterio), _safe_rasterio_open(rasterio, source) as dataset:
                 if not dataset.count or dataset.width < 1 or dataset.height < 1:
                     raise ValueError("The raster has no readable image bands.")
                 max_zoom = max(0, int(math.ceil(math.log2(max(dataset.width, dataset.height) / 256.0))))
+                virtual_size = 256 * (1 << max_zoom)
                 return {
                     "run_id": run_id, "asset_id": asset_record["asset_id"],
                     "asset_path": asset_record["asset_path"], "width": int(dataset.width),
                     "height": int(dataset.height), "band_count": int(dataset.count),
                     "crs": str(dataset.crs) if dataset.crs else None,
                     "transform": list(dataset.transform)[:6], "max_zoom": max_zoom,
-                    "tile_size": 256, "scheme": "native-pixel-xyz",
+                    "tile_size": 256, "virtual_size": virtual_size,
+                    "padded_width": virtual_size, "padded_height": virtual_size,
+                    "scheme": "native-pixel-xyz",
                     "description": "XYZ tiles are cut from native raster pixels; no reprojection or resampling of source geometry is performed.",
                 }
         except HTTPException:
@@ -174,11 +180,14 @@ def build_router(*, store: Any, raster_cache: RasterCacheLifecycle | None = None
                 if not (0 <= pixel_x < dataset.width and 0 <= pixel_y < dataset.height):
                     raise HTTPException(status_code=422, detail="Pixel location is outside the source raster.")
                 native_x, native_y = dataset.transform * (pixel_x, pixel_y)
-                if not all(math.isfinite(float(value)) for value in (native_x, native_y)):
+                center_native_x, center_native_y = dataset.transform * (pixel_x + 0.5, pixel_y + 0.5)
+                if not all(math.isfinite(float(value)) for value in (native_x, native_y, center_native_x, center_native_y)):
                     raise ValueError("Raster transform returned non-finite map coordinates.")
                 result = {
                     "pixel_x": pixel_x, "pixel_y": pixel_y,
                     "native_x": float(native_x), "native_y": float(native_y),
+                    "pixel_center_native_x": float(center_native_x),
+                    "pixel_center_native_y": float(center_native_y),
                     "crs": str(dataset.crs) if dataset.crs else None,
                     "longitude": None, "latitude": None,
                 }
@@ -275,11 +284,19 @@ def build_router(*, store: Any, raster_cache: RasterCacheLifecycle | None = None
                 rgba = np.dstack((rgb, alpha))
                 image = Image.fromarray(rgba, mode="RGBA")
                 output = BytesIO()
-                image.save(output, format="PNG", compress_level=3)
+                image.save(output, format="PNG", compress_level=1)
+                import hashlib as _hl
+                try:
+                    st_src = source.stat()
+                    etag_seed = f"{source.name}:{st_src.st_mtime_ns}:{st_src.st_size}:{z}:{x}:{y}:{int(bool(enhance))}"
+                except OSError:
+                    etag_seed = f"{source.name}:{z}:{x}:{y}:{int(bool(enhance))}"
+                etag_val = '"' + _hl.sha256(etag_seed.encode("utf-8")).hexdigest()[:24] + '"'
                 headers = {
                     "X-Source-Width": str(dataset.width), "X-Source-Height": str(dataset.height),
                     "X-Tile-Source-X": str(col_off), "X-Tile-Source-Y": str(row_off),
                     "X-Tile-Source-Span": str(tile_span),
+                    "ETag": etag_val,
                     "Cache-Control": "private, max-age=3600",
                 }
                 return Response(content=output.getvalue(), media_type="image/png", headers=headers)

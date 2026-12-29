@@ -4,7 +4,6 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
 import uuid
@@ -48,7 +47,8 @@ def create_dataset_package_zip(
                     "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 }, indent=2),
             )
-        os.replace(tmp_zip, target_zip)
+        from .core.filesystem import atomic_replace_with_retry
+        atomic_replace_with_retry(tmp_zip, target_zip)
     finally:
         tmp_zip.unlink(missing_ok=True)
 

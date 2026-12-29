@@ -93,11 +93,6 @@ def _polygon_overlap_metrics(
         return inter / union, containment, ratio
 
 
-def _polygon_iou(pts_a: Sequence[Sequence[float]], pts_b: Sequence[Sequence[float]]) -> float:
-    """Compute exact polygon IoU via Shapely when available, falling back to AABB IoU."""
-    return _polygon_overlap_metrics(pts_a, pts_b)[0]
-
-
 def _pose_score(det: dict[str, Any], prefer_nadir: bool) -> float:
     """Rank detections by confidence, breaking ties or adjusting slightly for near-nadir camera pose."""
     conf = float(det.get("confidence") or 0.0)

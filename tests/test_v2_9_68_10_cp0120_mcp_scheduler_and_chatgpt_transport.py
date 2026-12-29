@@ -79,7 +79,7 @@ def test_hr120_dynamic_add_run_executes_while_sequence_is_running_and_chains_bes
 
         # Dynamically append a 2nd run WHILE Run 1 is actively executing!
         added = sched.add_run(
-            {"label": "Model-Added Thin-Film Run", "technology_filter": "thin_film", "epochs": 8, "use_latest_best_pt": True},
+            {"label": "Model-Added Thin-Film Run", "technology_filter": "thin_film", "epochs": 8, "use_latest_best_pt": True, "allow_cross_tech_chain": True},
             append_to_active=True,
             save_to_list=True,
         )

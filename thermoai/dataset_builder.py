@@ -1,6 +1,6 @@
 """Build a full-taxonomy YOLO-OBB dataset from a georeferenced orthomosaic and issue GeoJSON.
 
-SolarPV version 2.9.68.10; persistent publication locks and transaction semantics.
+SolarPV version 2.11.1.1; persistent publication locks and transaction semantics.
 """
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from pyproj import CRS, Transformer
+from pyproj import CRS
 from shapely import make_valid
 from shapely.geometry import Polygon, box, shape
 from shapely.strtree import STRtree
@@ -38,6 +38,22 @@ from .module_types import (
 from .defect_stitching import build_parent_defect_groups
 
 
+from .dataset_discovery import (
+    DatasetBuildError,
+    _JSON_SUFFIXES as _JSON_SUFFIXES,
+    _MAX_DISCOVERY_GEOJSON_BYTES as _MAX_DISCOVERY_GEOJSON_BYTES,
+    _RASTER_SUFFIXES as _RASTER_SUFFIXES,
+    _REFLECTANCE_COMPANION_TOKENS as _REFLECTANCE_COMPANION_TOKENS,
+    _block_stem as _block_stem,
+    _explicit_folder_technology as _explicit_folder_technology,
+    _is_issue_geojson as _is_issue_geojson,
+    _is_reflectance_companion_tif as _is_reflectance_companion_tif,
+    _match_issue_files as _match_issue_files,
+    _module_type_for_source_pair as _module_type_for_source_pair,
+    _normalised_pair_stem as _normalised_pair_stem,
+    _ortho_and_issue_stripped_stem as _ortho_and_issue_stripped_stem,
+    discover_orthomosaic_geojson_pairs as discover_orthomosaic_geojson_pairs,
+)
 
 def _compute_in_bounds_geojson_sha256(
     feature_polygons: list[tuple[int, int, str, str, Any]],
@@ -122,8 +138,7 @@ def _build_unique_dataset_name(
     return base_name
 
 
-class DatasetBuildError(ValueError):
-    """Raised for invalid input data or an unrecoverable dataset-build step."""
+
 
 
 _GEOJSON_PARSE_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
@@ -228,20 +243,28 @@ def _raw_geom_bbox_fast(geom_json: Any) -> tuple[float, float, float, float] | N
             for ring in rings:
                 for pt in ring:
                     x, y = float(pt[0]), float(pt[1])
-                    if x < min_x: min_x = x
-                    if x > max_x: max_x = x
-                    if y < min_y: min_y = y
-                    if y > max_y: max_y = y
+                    if x < min_x:
+                        min_x = x
+                    if x > max_x:
+                        max_x = x
+                    if y < min_y:
+                        min_y = y
+                    if y > max_y:
+                        max_y = y
                     found = True
         elif g_type == "MultiPolygon":
             for poly_c in coords:
                 for ring in poly_c:
                     for pt in ring:
                         x, y = float(pt[0]), float(pt[1])
-                        if x < min_x: min_x = x
-                        if x > max_x: max_x = x
-                        if y < min_y: min_y = y
-                        if y > max_y: max_y = y
+                        if x < min_x:
+                            min_x = x
+                        if x > max_x:
+                            max_x = x
+                        if y < min_y:
+                            min_y = y
+                        if y > max_y:
+                            max_y = y
                         found = True
         else:
             return None
@@ -499,6 +522,22 @@ def _components_for_tile(
             inter = polygon.intersection(tile_extent)
             if inter.is_empty or inter.area <= 0.5:
                 return [], False
+            # CALC-03: Retain polygons touching the outer raster margin within 1.5 px tolerance or on single-tile rasters
+            # whenever valid-area coverage is >= 0.85, instead of rejecting valid edge/small-raster defects.
+            tx0, ty0, tx1, ty1 = tile_extent.bounds
+            is_single_tile_raster = (
+                tx0 <= 1e-6 and ty0 <= 1e-6 and tx1 >= float(source_width) - 1e-6 and ty1 >= float(source_height) - 1e-6
+            )
+            px0, py0, px1, py1 = polygon.bounds
+            within_margin = (
+                px0 >= tx0 - 1.5 and py0 >= ty0 - 1.5 and px1 <= tx1 + 1.5 and py1 <= ty1 + 1.5
+            )
+            total_area = float(getattr(polygon, "area", 0.0) or 0.0)
+            coverage = (float(inter.area) / total_area) if total_area > 0.0 else 0.0
+            if (is_single_tile_raster or within_margin) and coverage >= 0.85 and float(inter.area) >= min_area_px:
+                parts = [part for part in _polygon_parts(inter) if part.area >= min_area_px]
+                if parts:
+                    return parts, False
         except Exception:
             logging.getLogger(__name__).debug("Non-fatal fallback at line 341", exc_info=True)
         return [], True
@@ -563,7 +602,8 @@ def _build_raster_valid_interior_mask(tif_path: Path, width: int, height: int) -
 
         mh = max(1, min(512, int(height)))
         mw = max(1, min(512, int(width)))
-        with rasterio.open(tif_path) as ds:
+        from .inference import _fast_gdal_env, _safe_rasterio_open
+        with _fast_gdal_env(rasterio), _safe_rasterio_open(rasterio, tif_path) as ds:
             nb = min(3, max(1, int(ds.count)))
             b_idxs = list(range(1, nb + 1))
             has_overviews = bool(ds.overviews(1))
@@ -611,6 +651,7 @@ def _build_raster_valid_interior_mask(tif_path: Path, width: int, height: int) -
             return None
         return valid, (mw / float(max(1, width))), (mh / float(max(1, height)))
     except Exception:
+        logging.getLogger(__name__).debug("Raster valid-mask overview extraction failed", exc_info=True)
         return None
 
 
@@ -638,6 +679,7 @@ def _build_dataset_from_geojson_impl(
     duplicate_geojson_lock: threading.Lock | None = None,
     planned_dataset_dir: str | None = None,
     memory_budget: _MakeDataMemoryBudget | None = None,
+    grayscale_mirror_parent: str | Path | None = None,
 ) -> dict[str, Any]:
     """Convert classified issue polygons to per-tile YOLO-OBB labels.
 
@@ -846,7 +888,7 @@ def _build_dataset_from_geojson_impl(
                 skipped_invalid += 1
                 continue
             in_footprint_parts: list[Any] = []
-            for part_no, part in enumerate(parts, 1):
+            for _part_no, part in enumerate(parts, 1):
                 def project_coords(coords):
                     xy = [(float(point[0]), float(point[1])) for point in coords]
                     xs, ys = transformer.transform([point[0] for point in xy], [point[1] for point in xy], errcheck=True)
@@ -1311,7 +1353,7 @@ def _build_dataset_from_geojson_impl(
         # and the peak decode footprint fits safely inside the shared host RAM budget (even when thermal
         # contrast normalization is "none"), eliminating N*workers redundant GDAL random seeks & decompressions!
         normalized_orthomosaic_rgb = None
-        in_memory_valid_2d = None
+        _in_memory_valid_2d = None
         value_range: Any = None
         active_mem_budget = memory_budget if memory_budget is not None else _DEFAULT_MAKEDATA_MEM_BUDGET
         reserved_ram_bytes = 0
@@ -1397,6 +1439,19 @@ def _build_dataset_from_geojson_impl(
                     source_has_nonzero_state[0] = has_nz
                     return has_nz
 
+            fused_gray_images_dir: Path | None = None
+            if grayscale_mirror_parent is not None:
+                fused_gray_images_dir = dataset_dir / ".fused_gray_tmp" / "images"
+                fused_gray_images_dir.mkdir(parents=True, exist_ok=True)
+
+            def _rgb_to_3ch_gray_fast(rgb_arr: Any) -> Any:
+                if _cv2_fast is not None:
+                    g2d = _cv2_fast.cvtColor(rgb_arr, _cv2_fast.COLOR_RGB2GRAY)
+                    return _cv2_fast.cvtColor(g2d, _cv2_fast.COLOR_GRAY2RGB)
+                arr_u16 = np.asarray(rgb_arr, dtype=np.uint16)
+                g2d = ((arr_u16[:, :, 0] * 299 + arr_u16[:, :, 1] * 587 + arr_u16[:, :, 2] * 114 + 500) // 1000).astype(np.uint8)
+                return np.repeat(g2d[:, :, None], 3, axis=2)
+
             def _save_tile_png_fast(rgb_arr: Any, out_p: Path) -> None:
                 if _cv2_fast is not None:
                     bgr = _cv2_fast.cvtColor(rgb_arr, _cv2_fast.COLOR_RGB2BGR)
@@ -1454,6 +1509,8 @@ def _build_dataset_from_geojson_impl(
                 image_name = f"{stem}_{win.tile_id}.png"
                 image_path = images_dir / image_name
                 _save_tile_png_fast(rgb, image_path)
+                if fused_gray_images_dir is not None:
+                    _save_tile_png_fast(_rgb_to_3ch_gray_fast(rgb), fused_gray_images_dir / image_name)
                 georef = write_png_georeference(image_path, source_transform, crs_value, win.x_off, win.y_off)
                 label_path = labels_dir / f"{stem}_{win.tile_id}.txt"
                 label_path.write_text("\n".join(item["lines"]) + "\n", encoding="utf-8")
@@ -1520,7 +1577,7 @@ def _build_dataset_from_geojson_impl(
                     tile_records = [record for _, record in sorted(ordered) if record is not None]
         finally:
             normalized_orthomosaic_rgb = None
-            in_memory_valid_2d = None
+            _in_memory_valid_2d = None
             if reserved_ram_bytes > 0:
                 active_mem_budget.release(reserved_ram_bytes)
 
@@ -1972,6 +2029,7 @@ def build_dataset_from_geojson(
             duplicate_geojson_lock=duplicate_geojson_lock,
             planned_dataset_dir=str(final_dir),
             memory_budget=memory_budget,
+            grayscale_mirror_parent=grayscale_mirror_parent,
         )
         if result.get("status") == "skipped":
             return result
@@ -2004,18 +2062,30 @@ def build_dataset_from_geojson(
             cancel_check()  # Never publish a cancelled staging directory.
         if final_dir.exists() or is_link_or_reparse_point(final_dir):
             raise FileExistsError(f"Output folder appeared during the build: {final_dir}")
+        fused_gray_outside: Path | None = None
+        fused_gray_inside = staged_dir / ".fused_gray_tmp"
+        if fused_gray_inside.is_dir():
+            fused_gray_outside = staged_dir.parent / f".{final_dir.name}.{uuid4().hex[:8]}.fused_gray"
+            fused_gray_inside.replace(fused_gray_outside)
         staged_dir.replace(final_dir)
         promoted = True
         result["dataset_dir"] = str(final_dir)
         result["data_yaml"] = str((final_dir / "data.yaml").resolve())
         result["manifest_path"] = str((final_dir / "export_manifest.json").resolve())
-        if grayscale_mirror_parent is not None:
-            from .grayscale_dataset import create_grayscale_dataset_mirror
-            mirror_result = create_grayscale_dataset_mirror(
-                final_dir, grayscale_mirror_parent, max_workers=max_workers
-            )
-            result["grayscale_mirror"] = mirror_result
-            result["grayscale_dataset_dir"] = mirror_result["dataset_dir"]
+        try:
+            if grayscale_mirror_parent is not None:
+                from .grayscale_dataset import create_grayscale_dataset_mirror
+                mirror_result = create_grayscale_dataset_mirror(
+                    final_dir,
+                    grayscale_mirror_parent,
+                    max_workers=max_workers,
+                    prewritten_gray_dir=fused_gray_outside,
+                )
+                result["grayscale_mirror"] = mirror_result
+                result["grayscale_dataset_dir"] = mirror_result["dataset_dir"]
+        finally:
+            if fused_gray_outside is not None and fused_gray_outside.exists():
+                shutil.rmtree(fused_gray_outside, ignore_errors=True)
         if duplicate_geojson_registry is not None and result.get("in_bounds_geojson_sha256"):
             _lk = duplicate_geojson_lock
             if _lk is not None:
@@ -2052,364 +2122,7 @@ def build_dataset_from_geojson(
                 )
 
 
-# GeoTIFF and JSON files are paired only within the same source folder. JSON metadata
-# files are ignored unless they contain a GeoJSON-like FeatureCollection.
-_RASTER_SUFFIXES = {".tif", ".tiff", ".btf", ".mbtiles"}
-_JSON_SUFFIXES = {".json", ".geojson"}
-_MAX_DISCOVERY_GEOJSON_BYTES = 1024 * 1024 * 1024
 
-
-_REFLECTANCE_COMPANION_TOKENS = (
-    "reflectance",
-    "index_thermal",
-    "thermal_index",
-    "temp_map",
-    "temperature_map",
-    "celsius",
-)
-
-
-def _is_reflectance_companion_tif(path: Path) -> bool:
-    stem_low = path.stem.casefold()
-    return any(tok in stem_low for tok in _REFLECTANCE_COMPANION_TOKENS)
-
-
-def _normalised_pair_stem(path: Path) -> str:
-    """Normalise common export suffixes so orthomosaic/issue files can be paired."""
-    stem = path.stem.casefold()
-    stem = re.sub(r"(?:[_ .-](?:issues?|annotations?|labels?|geojson|features?))+$", "", stem)
-    return re.sub(r"[^a-z0-9]+", "", stem)
-
-
-def _ortho_and_issue_stripped_stem(path: Path) -> str:
-    """Strip common Pix4D/Metashape/DJI/SenseHawk orthomosaic & issue suffixes (e.g. Site01_orthomosaic.tif <-> Site01_issues.geojson)."""
-    stem = path.stem.casefold()
-    stem = re.sub(
-        r"(?:[_ .-]+(?:transparent[_ .-]+mosaic[_ .-]+group\d+|orthomosaics?|orthos?|mosaics?|rasters?|"
-        r"thermals?|lwir|ir|rgb|maps?|actual[_ .-]+issues?|issues?|annotations?|labels?|geojson|"
-        r"features?|detections?|defects?|anomalies|reviewed|exports?|results?))+$",
-        "",
-        stem,
-    )
-    stem = re.sub(
-        r"^(?:(?:orthomosaics?|orthos?|thermals?|issues?|annotations?|labels?|detections?)[_ .-]+)+",
-        "",
-        stem,
-    )
-    # Standalone generic words ("orthomosaic", "issues") reduce to "" so ambiguous single-JSON folders never guess.
-    cleaned = re.sub(r"[^a-z0-9]+", "", stem)
-    if cleaned in {"orthomosaic", "orthomosaics", "ortho", "issue", "issues", "label", "labels", "annotation", "annotations", "detection", "detections"}:
-        return ""
-    return cleaned
-
-
-def _block_stem(path: Path) -> str:
-    # Survey exports may name a block M25-B25.tif / Block_05_ortho.tif and its labels M25-actual issues.json / Block_05_issues.geojson.
-    stem = path.stem.casefold()
-    match = re.fullmatch(r"m(\d+)(?:[-_ .]+(?:b\1|actual[-_ .]+issues?|orthomosaic|ortho|issues?))?", stem)
-    if match:
-        return "m" + match[1]
-    blk = re.fullmatch(
-        r"(?:block|blk|site|array|zone)[-_ .]*0*(\d+)(?:[-_ .]+(?:orthomosaic|ortho|thermal|mosaic|actual[-_ .]+issues?|issues?|annotations?|labels?|detections?))*",
-        stem,
-    )
-    if blk:
-        return f"blk{blk[1]}"
-    return _ortho_and_issue_stripped_stem(path) or _normalised_pair_stem(path)
-
-
-def _match_issue_files(tifs: list[Path], labels: list[Path]) -> dict[Path, Path]:
-    """Pair only unique 1-to-1 candidates in both directions, strongest key first."""
-    matched: dict[Path, Path] = {}
-    used: set[Path] = set()
-    for key in (lambda p: p.stem.casefold(), _normalised_pair_stem, _ortho_and_issue_stripped_stem, _block_stem):
-        images: dict[str, list[Path]] = {}
-        refs: dict[str, list[Path]] = {}
-        for p in tifs:
-            if p not in matched:
-                images.setdefault(key(p), []).append(p)
-        for p in labels:
-            if p not in used:
-                refs.setdefault(key(p), []).append(p)
-        for name, group in images.items():
-            candidates = refs.get(name, [])
-            if name and len(group) == len(candidates) == 1:
-                matched[group[0]] = candidates[0]
-                used.add(candidates[0])
-    return matched
-
-
-def _is_issue_geojson(path: Path) -> bool:
-    """Return True only for regular FeatureCollection JSON/GeoJSON files accepted by _load_geojson."""
-    if not is_regular_nonsymlink_file(path):
-        return False
-    try:
-        st_size = int(path.stat().st_size)
-        if st_size <= 2 or st_size > _MAX_DISCOVERY_GEOJSON_BYTES:
-            return False
-        with path.open("rb") as stream:
-            head_raw = stream.read(4096)
-            head = head_raw.lstrip(b"\xef\xbb\xbf \t\r\n")
-        if not head or head[0:1] != b"{":
-            return False
-        if st_size > 16384:
-            # Fast peek avoids multi-second json.loads() on huge Master GeoJSONs during folder discovery.
-            h_low = head.lower()
-            if b'"features"' in h_low and b'"featurecollection"' in h_low:
-                return True
-            with path.open("rb") as stream:
-                stream.seek(max(0, st_size - 512))
-                tail_low = stream.read(512).lower()
-            if b'"featurecollection"' in (h_low + tail_low) and b'"features"' in (h_low + tail_low):
-                return True
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, UnicodeError, json.JSONDecodeError):
-        return False
-    if not isinstance(data, dict):
-        return False
-    features = data.get("features")
-    if isinstance(features, list):
-        geo_type = str(data.get("type") or "FeatureCollection").casefold()
-        return geo_type in {"featurecollection", "geojson"}
-    return False
-
-
-def _explicit_folder_technology(name: str) -> str | None:
-    """Return canonical technology when a folder name explicitly declares one."""
-    try:
-        tech = normalize_module_type(name, allow_mixed=True)
-    except ValueError:
-        return None
-    return tech if tech in {"crystalline_silicon", "thin_film", "mixed", "other"} else None
-
-
-def discover_orthomosaic_geojson_pairs(source_root: str | Path, *,
-                                       exclude_root: str | Path | None = None,
-                                       target_module_type: str | None = None,
-                                       cancel_check: Callable[[], None] | None = None,
-                                       master_geojson_path: str | Path | None = None,
-                                       allow_folder_master_geojson: bool = False,
-                                       selected_tif_paths: list[str] | tuple[str, ...] | None = None) -> dict[str, Any]:
-    """Find TIFF + issue-GeoJSON pairs in the selected folder and its subfolders.
-
-    Files are paired within their containing folder only. A unique TIFF + unique
-    FeatureCollection JSON is paired automatically; otherwise matching normalised
-    stems are used. Ambiguous folders are reported instead of guessing.
-    """
-    raw_root = Path(source_root).expanduser()
-    if is_link_or_reparse_point(raw_root):
-        raise DatasetBuildError("Selected source root must not be a symbolic link")
-    root = raw_root.resolve(strict=True)
-    if not root.is_dir():
-        raise DatasetBuildError(f"Selected source root is not a regular directory: {root}")
-    excluded = None
-    if exclude_root:
-        try:
-            excluded = Path(exclude_root).expanduser().resolve()
-        except OSError:
-            excluded = None
-        if excluded == root or (excluded is not None and root in excluded.parents):
-            raise DatasetBuildError("Dataset output folder must be outside the selected source folder")
-
-    pairs: list[dict[str, str]] = []
-    skipped: list[dict[str, str]] = []
-    filtered_technology_folders: list[str] = []
-    filter_tech = (
-        target_module_type
-        if target_module_type in {"crystalline_silicon", "thin_film", "other"}
-        else None
-    )
-    root_explicit_tech = _explicit_folder_technology(root.name)
-    if (
-        filter_tech is not None
-        and root_explicit_tech in {"crystalline_silicon", "thin_film"}
-        and root_explicit_tech != filter_tech
-    ):
-        filtered_technology_folders.append(str(root))
-        return {
-            "source_root": str(root),
-            "pairs": [],
-            "skipped_folders": [],
-            "filtered_technology_folders": filtered_technology_folders,
-        }
-
-    resolved_master_geo: Path | None = None
-    if master_geojson_path is not None and str(master_geojson_path).strip():
-        mg_cand = Path(str(master_geojson_path).strip()).expanduser()
-        if is_link_or_reparse_point(mg_cand) or not mg_cand.is_file():
-            raise DatasetBuildError(f"Master GeoJSON file not found or invalid: {master_geojson_path}")
-        if not _is_issue_geojson(mg_cand):
-            raise DatasetBuildError(f"Master GeoJSON is not a valid GeoJSON FeatureCollection: {master_geojson_path}")
-        resolved_master_geo = mg_cand.resolve(strict=True)
-    folder_master_geo: dict[Path, Path] = {}
-
-    for current, directories, filenames in os.walk(root, topdown=True, followlinks=False):
-        if cancel_check is not None:
-            cancel_check()
-        folder = Path(current)
-        safe_directories: list[str] = []
-        for dirname in directories:
-            child = folder / dirname
-            try:
-                resolved_child = child.resolve(strict=True)
-            except OSError:
-                continue
-            if is_link_or_reparse_point(child) or is_link_or_reparse_point(resolved_child):
-                continue
-            if excluded is not None and (resolved_child == excluded or excluded in resolved_child.parents):
-                continue
-            if dirname.startswith(".") or dirname.casefold() in {".git", "__pycache__", "node_modules"}:
-                continue
-            if filter_tech is not None:
-                dir_tech = _explicit_folder_technology(dirname)
-                if dir_tech in {"crystalline_silicon", "thin_film"} and dir_tech != filter_tech:
-                    filtered_technology_folders.append(str(child))
-                    continue
-                if dir_tech == "other" and filter_tech in {"crystalline_silicon", "thin_film"}:
-                    filtered_technology_folders.append(str(child))
-                    continue
-            safe_directories.append(dirname)
-        directories[:] = safe_directories
-
-        raw_tif_files = sorted((folder / name for name in filenames
-                                if Path(name).suffix.casefold() in _RASTER_SUFFIXES
-                                and not is_link_or_reparse_point(folder / name)), key=lambda p: p.name.casefold())
-        json_files = sorted((folder / name for name in filenames
-                             if Path(name).suffix.casefold() in _JSON_SUFFIXES
-                             and not is_link_or_reparse_point(folder / name)), key=lambda p: p.name.casefold())
-        geojson_files = [path for path in json_files if _is_issue_geojson(path)]
-        geo_stems_cf = {g.stem.casefold() for g in geojson_files}
-        # Exclude sibling *_reflectance / *_index_thermal companion maps unless explicitly paired by exact stem
-        non_refl_tifs = [p for p in raw_tif_files if not _is_reflectance_companion_tif(p) or p.stem.casefold() in geo_stems_cf]
-        tif_files = non_refl_tifs if non_refl_tifs else raw_tif_files
-        if allow_folder_master_geojson and len(geojson_files) == 1:
-            folder_master_geo[folder] = geojson_files[0].resolve()
-        if not tif_files and not geojson_files:
-            continue
-        if not tif_files and geojson_files and (resolved_master_geo is not None or (allow_folder_master_geojson and len(geojson_files) == 1)):
-            # Folder holds a master GeoJSON for child subfolders; do not report a false "Incomplete pair" skip.
-            continue
-        folder_pairs: list[tuple[Path, Path]] = []
-        used_json: set[Path] = set()
-        unmatched_tifs: list[Path] = []
-        if resolved_master_geo is not None:
-            folder_pairs = [(tif, resolved_master_geo) for tif in tif_files]
-        elif len(tif_files) == 1 and len(geojson_files) == 1:
-            folder_pairs = [(tif_files[0], geojson_files[0])]
-            used_json.add(geojson_files[0])
-        elif tif_files and geojson_files:
-            matched = _match_issue_files(tif_files, geojson_files)
-            folder_pairs = [(tif, matched[tif]) for tif in tif_files if tif in matched]
-            used_json.update(matched.values())
-            unmatched_tifs = [tif for tif in tif_files if tif not in matched]
-            if allow_folder_master_geojson and len(geojson_files) == 1 and (not folder_pairs or unmatched_tifs):
-                # Single folder-level Master GeoJSON applies to all GeoTIFF blocks in this folder.
-                folder_pairs = [(tif, geojson_files[0]) for tif in tif_files]
-                unmatched_tifs = []
-            if not folder_pairs:
-                relative = folder.relative_to(root).as_posix() or "."
-                skipped.append({
-                    "folder": str(folder),
-                    "relative_folder": relative,
-                    "reason": (f"Ambiguous pairing: found {len(tif_files)} GeoTIFF(s) and "
-                               f"{len(geojson_files)} GeoJSON file(s) with no matching stems. "
-                               "Use matching file names or put each pair in its own folder."),
-                })
-                continue
-            if unmatched_tifs:
-                relative = folder.relative_to(root).as_posix() or "."
-                skipped.append({
-                    "folder": str(folder),
-                    "relative_folder": relative,
-                    "reason": (
-                        f"Paired {len(folder_pairs)} matching file(s); skipped {len(unmatched_tifs)} "
-                        f"unmatched GeoTIFF(s): {', '.join(p.name for p in unmatched_tifs[:5])}."
-                    ),
-                })
-        else:
-            inherited_master: Path | None = None
-            if allow_folder_master_geojson and tif_files and not geojson_files:
-                anc = folder.parent
-                while True:
-                    if anc in folder_master_geo:
-                        inherited_master = folder_master_geo[anc]
-                        break
-                    if anc == root or root not in anc.parents:
-                        break
-                    anc = anc.parent
-            if inherited_master is not None:
-                folder_pairs = [(tif, inherited_master) for tif in tif_files]
-            else:
-                relative = folder.relative_to(root).as_posix() or "."
-                skipped.append({
-                    "folder": str(folder),
-                    "relative_folder": relative,
-                    "reason": (f"Incomplete pair: found {len(tif_files)} GeoTIFF(s) and "
-                               f"{len(geojson_files)} valid issue GeoJSON file(s)."),
-                })
-                continue
-
-        relative = folder.relative_to(root).as_posix() or "."
-        for tif, geojson in folder_pairs:
-            pairs.append({
-                "source_folder": str(folder),
-                "relative_folder": relative,
-                "tif_path": str(tif.resolve()),
-                "geojson_path": str(geojson.resolve()),
-            })
-
-    if selected_tif_paths:
-        allowed_tifs_cf = {
-            str(Path(str(p)).expanduser().resolve(strict=False)).replace("\\", "/").casefold()
-            for p in selected_tif_paths if str(p).strip()
-        }
-        if allowed_tifs_cf:
-            pairs = [
-                item for item in pairs
-                if str(Path(item["tif_path"]).resolve(strict=False)).replace("\\", "/").casefold() in allowed_tifs_cf
-            ]
-    pairs.sort(key=lambda item: (item["relative_folder"].casefold(), item["tif_path"].casefold()))
-    return {"source_root": str(root), "pairs": pairs, "skipped_folders": skipped, "filtered_technology_folders": filtered_technology_folders}
-
-
-def _module_type_for_source_pair(
-    source_root: Path,
-    pair: dict[str, str],
-    fallback_module_type: str | None = None,
-) -> tuple[str | None, str | None]:
-    """Resolve a pair's technology from a named ancestor folder; never infer from pixels."""
-    try:
-        root_type = normalize_module_type(source_root.name, allow_mixed=True)
-    except ValueError:
-        root_type = None
-    relative = Path(str(pair.get("relative_folder") or "."))
-    candidates: list[str] = []
-    # Include the selected root itself as an ancestor marker, but still inspect
-    # descendants so selecting `poly` cannot hide a conflicting `thin_film`
-    # folder nested below it.
-    if root_type in {"crystalline_silicon", "thin_film", "mixed", "other"}:
-        candidates.append(root_type)
-    for part in relative.parts:
-        try:
-            candidate = normalize_module_type(part, allow_mixed=True)
-        except ValueError:
-            continue
-        if candidate in {"crystalline_silicon", "thin_film", "mixed", "other"}:
-            candidates.append(candidate)
-    unique = set(candidates)
-    if len(unique) > 1:
-        return None, "Conflicting module-technology folders were found in this source path. Keep each source under only one poly or thin_film folder."
-    if not unique:
-        if fallback_module_type:
-            return fallback_module_type, None
-        return None, (
-            "Module technology is not identified by the source folder. Place this site under a 'poly' "
-            "or 'thin_film' folder, or select a default module technology in Make Dataset."
-        )
-    module_type = next(iter(unique))
-    if module_type == "mixed":
-        return None, "Mixed sites are supported for inference, but must be split into separate poly and thin_film source folders before creating training datasets."
-    return module_type, None
 
 
 def build_datasets_from_folder(source_root: str | Path, out_dir: str | Path, *,

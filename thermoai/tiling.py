@@ -6,11 +6,13 @@ import numpy as np
 
 
 class TilingError(ValueError):
+    """Domain exception raised for tiling error failures."""
     pass
 
 
 @dataclass(frozen=True)
 class TileWindow:
+    """Encapsulates tile window state and operations."""
     tile_id: str
     x_off: int
     y_off: int

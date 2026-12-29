@@ -18,6 +18,8 @@ import threading
 import time
 from typing import Any
 
+from .core.time_utils import utc_now_iso as _utc_now_iso
+
 logger = logging.getLogger(__name__)
 
 _SAFE_FILTER_RE = re.compile(r"^[A-Za-z0-9_ .:/-]{1,120}$")
@@ -76,10 +78,6 @@ def build_isolated_test_env(base_env: dict[str, str] | None = None, *, keep_app_
     if not keep_app_home:
         env["SOLARPV_MUTEX_NAMESPACE"] = f"Local\\SolarPVTestRunner_{os.getpid()}"
     return env
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
 def detect_installed_test_tools() -> dict[str, bool]:
@@ -240,6 +238,7 @@ class TestRunnerService:
         }
 
     def get_status(self) -> dict[str, Any]:
+        """Execute get status on ``TestRunnerService``."""
         with self._lock:
             st = dict(self._state)
             st["counts"] = dict(self._state.get("counts") or {})
@@ -254,6 +253,7 @@ class TestRunnerService:
         }
 
     def clear(self) -> dict[str, Any]:
+        """Execute clear on ``TestRunnerService``."""
         with self._lock:
             if self._state.get("status") == "running":
                 raise RuntimeError("Cannot clear test output while tests are actively running.")
@@ -370,6 +370,7 @@ class TestRunnerService:
         live_orchestrator: bool = False,
         custom_commands: list[tuple[str, list[str]]] | None = None,
     ) -> dict[str, Any]:
+        """Execute start on ``TestRunnerService``."""
         if custom_commands is not None:
             label = f"Custom ({suite_id})"
             commands = list(custom_commands)
@@ -496,6 +497,7 @@ class TestRunnerService:
                 })
 
     def stop(self) -> dict[str, Any]:
+        """Execute stop on ``TestRunnerService``."""
         proc_to_kill: subprocess.Popen[str] | None = None
         with self._lock:
             self._stop_requested = True
@@ -512,6 +514,7 @@ class TestRunnerService:
         return self.get_status()
 
     def shutdown(self, timeout: float = 2.0) -> None:
+        """Execute shutdown on ``TestRunnerService``."""
         self.stop()
         t = self._thread
         if t is not None and t.is_alive():

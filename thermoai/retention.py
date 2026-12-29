@@ -8,10 +8,13 @@ import json
 import os
 import re
 import shutil
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .ai_attachments import DEFAULT_DETECTION_INPUT_RETENTION_DAYS, sweep_unreferenced_detection_inputs
 from .filesystem import is_link_or_reparse_point, is_real_directory, is_regular_nonsymlink_file, open_regular_file_verified, reject_linked_path_components, PathBoundaryError
+
+if TYPE_CHECKING:
+    from .store import SQLiteStore
 
 _ACTIVE_STATUSES = {"queued", "running", "cancelling", "interrupted"}
 
@@ -243,6 +246,7 @@ def cleanup_managed_artifacts(
                     reference_dir = reference.parent if reference.name.casefold() == "data.yaml" else reference
                     active_dataset_refs.add(reference_dir)
                 except (OSError, RuntimeError, ValueError):
+                    logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/retention.py:246", exc_info=True)
                     continue
         if has_copilot_inputs_dir and (status in _ACTIVE_STATUSES or job.get("run_id")):
             for raw_ref in (
@@ -336,6 +340,7 @@ def cleanup_managed_artifacts(
                 try:
                     reject_linked_path_components(home, evidence_dir, label="Evidence retention directory")
                 except (OSError, PathBoundaryError):
+                    logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/retention.py:339", exc_info=True)
                     continue
                 for candidate in evidence_dir.glob("*.json.gz"):
                     if is_link_or_reparse_point(candidate) or not is_regular_nonsymlink_file(candidate):
@@ -422,6 +427,7 @@ def cleanup_managed_artifacts(
                     try:
                         last_modified = managed.stat().st_mtime
                     except OSError:
+                        logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/retention.py:425", exc_info=True)
                         continue
                 elif is_real_directory(managed) and not is_link_or_reparse_point(managed):
                     # Only the upload service's ownership marker permits folder cleanup.
@@ -437,6 +443,7 @@ def cleanup_managed_artifacts(
                             ):
                                 continue
                     except OSError:
+                        logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/retention.py:440", exc_info=True)
                         continue
                     # Refuse to remove huge trees or anything with linked entries.
                     # Check all descendant mtimes, not just the top-level folder.
@@ -538,6 +545,7 @@ def cleanup_managed_artifacts(
                         result["errors"].append(f"Plugin upload {managed.name} exceeds 4096 entries; skipped.")
                         continue
                 except OSError:
+                    logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/retention.py:541", exc_info=True)
                     continue
                 if last_modified >= cutoff_plugin:
                     continue
@@ -563,6 +571,7 @@ def cleanup_managed_artifacts(
                     if is_regular_nonsymlink_file(candidate):
                         candidates.append((candidate.stat().st_mtime, candidate))
                 except OSError:
+                    logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/retention.py:566", exc_info=True)
                     continue
             candidates.sort(key=lambda item: item[0], reverse=True)
             cutoff_backup = current_ts - backup_retention_days * 86400
@@ -587,3 +596,127 @@ def cleanup_managed_artifacts(
         + len(result["completed_uploads_preserved"]) + len(result["backups_preserved"])
     )
     return result
+
+
+def clear_application_cache(
+    app_home: Path,
+    store: SQLiteStore | None = None,
+    *,
+    include_old_zips: bool = True,
+    include_pip_cache: bool = False,
+) -> dict[str, Any]:
+    """Remove all old cached/temp files and optional old `.zip` archives while preserving DB, models, runs, and harvested feedback."""
+    import gc
+
+    home = Path(app_home).expanduser().resolve()
+    removed_files = 0
+    removed_dirs = 0
+    removed_zips = 0
+    reclaimed_bytes = 0
+    errors: list[str] = []
+    categories: dict[str, dict[str, int]] = {
+        "cache": {"files": 0, "bytes": 0},
+        "old_zips": {"files": 0, "bytes": 0},
+        "temp_uploads": {"files": 0, "bytes": 0},
+    }
+
+    def _safe_delete_entry(target: Path, bucket: str, *, is_zip: bool = False) -> None:
+        nonlocal removed_files, removed_dirs, removed_zips, reclaimed_bytes
+        try:
+            if is_link_or_reparse_point(target):
+                return
+            if target.is_file():
+                sz = int(target.stat().st_size)
+                target.unlink(missing_ok=True)
+                removed_files += 1
+                reclaimed_bytes += sz
+                if is_zip:
+                    removed_zips += 1
+                categories[bucket]["files"] += 1
+                categories[bucket]["bytes"] += sz
+            elif target.is_dir():
+                dir_bytes = 0
+                dir_files = 0
+                for child in list(target.rglob("*")):
+                    if is_link_or_reparse_point(child):
+                        continue
+                    if child.is_file():
+                        try:
+                            dir_bytes += int(child.stat().st_size)
+                            dir_files += 1
+                        except OSError:
+                            logging.getLogger(__name__).debug("Skipped stat on %s during clear_application_cache", child)
+                shutil.rmtree(target)
+                removed_dirs += 1
+                removed_files += dir_files
+                reclaimed_bytes += dir_bytes
+                categories[bucket]["files"] += dir_files
+                categories[bucket]["bytes"] += dir_bytes
+        except OSError as exc:
+            errors.append(f"{target.name}: {exc}")
+
+    # 1. Remove ALL old files & folders inside app_home/cache/ (preserving cache/pip unless include_pip_cache=True)
+    cache_dir = home / "cache"
+    if cache_dir.is_dir() and not is_link_or_reparse_point(cache_dir):
+        for entry in list(cache_dir.iterdir()):
+            if not include_pip_cache and entry.name.casefold() == "pip":
+                continue
+            _safe_delete_entry(entry, "cache", is_zip=entry.suffix.lower() == ".zip")
+
+    # 2. Remove ALL old temporary uploads, staging folders, and root .restore-upload-*.zip files
+    for tmp_dir in (home / "tmp", home / "uploads" / "chunked"):
+        if tmp_dir.is_dir() and not is_link_or_reparse_point(tmp_dir):
+            for entry in list(tmp_dir.iterdir()):
+                _safe_delete_entry(entry, "temp_uploads", is_zip=entry.suffix.lower() == ".zip")
+    for root_tmp in list(home.glob(".restore-upload-*.zip")):
+        _safe_delete_entry(root_tmp, "temp_uploads", is_zip=True)
+
+    # 3. Remove ALL old generated .zip export & backup archives (on-demand ZIPs regenerate cleanly on download)
+    if include_old_zips:
+        zip_dirs: list[Path] = [
+            home / "backups",
+            home / "exports",
+            home / "support_bundles",
+        ]
+        projects_dir = home / "projects"
+        if projects_dir.is_dir() and not is_link_or_reparse_point(projects_dir):
+            for proj in list(projects_dir.iterdir()):
+                if proj.is_dir() and not is_link_or_reparse_point(proj):
+                    zip_dirs.append(proj / "exports")
+        for zdir in zip_dirs:
+            if not zdir.is_dir() or is_link_or_reparse_point(zdir):
+                continue
+            for zf in list(zdir.iterdir()):
+                if zf.is_file() and not is_link_or_reparse_point(zf) and zf.suffix.lower() in {".zip", ".tmp"}:
+                    _safe_delete_entry(zf, "old_zips", is_zip=zf.suffix.lower() == ".zip")
+
+    # 4. Flush in-memory raster & GPU caches cleanly
+    try:
+        from .inference import clear_cached_in_memory_orthomosaic
+        clear_cached_in_memory_orthomosaic()
+    except Exception:
+        logging.getLogger(__name__).debug("In-memory orthomosaic flush skipped during clear_application_cache", exc_info=True)
+    gc.collect()
+    try:
+        import torch as _t_cc
+        if _t_cc.cuda.is_available():
+            _t_cc.cuda.empty_cache()
+    except Exception:
+        logging.getLogger(__name__).debug("CUDA cache flush skipped during clear_application_cache", exc_info=True)
+
+    reclaimed_mb = reclaimed_bytes / (1024 * 1024)
+    return {
+        "ok": True,
+        "status": "completed",
+        "removed_files": removed_files,
+        "removed_dirs": removed_dirs,
+        "removed_zips": removed_zips,
+        "reclaimed_bytes": reclaimed_bytes,
+        "categories": categories,
+        "errors": errors[:25],
+        "message": (
+            f"Cache cleared · Removed {removed_files} old file(s) "
+            f"({removed_zips} old .zip archive(s), {removed_dirs} folder(s)) · "
+            f"Reclaimed {reclaimed_mb:.2f} MB."
+        ),
+    }

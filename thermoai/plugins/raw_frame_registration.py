@@ -15,7 +15,6 @@ import re
 import shlex
 import threading
 from dataclasses import dataclass
-from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Iterable
 from xml.etree import ElementTree as ET
@@ -27,6 +26,7 @@ import numpy as np
 
 @dataclass(frozen=True)
 class CameraPose:
+    """Encapsulates camera pose state and operations."""
     image_name: str
     x: float
     y: float
@@ -42,6 +42,7 @@ class CameraPose:
 
 @dataclass(frozen=True)
 class ImageRegistration:
+    """Encapsulates image registration state and operations."""
     status: str
     method: str | None = None
     homography: tuple[tuple[float, float, float], ...] | None = None
@@ -142,6 +143,7 @@ def _read_text(path: Path) -> str:
         try:
             return path.read_text(encoding=encoding)
         except UnicodeDecodeError:
+            logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/plugins/raw_frame_registration.py:145", exc_info=True)
             continue
     return path.read_text(encoding="latin-1", errors="replace")
 
@@ -1193,6 +1195,7 @@ def _pycolmap_filter_correspondences(raw_rgb: np.ndarray, ortho_rgb: np.ndarray,
                         extract_kwargs[kw_key] = ext_opts
                         break
                     except Exception:
+                        logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/plugins/raw_frame_registration.py:1196", exc_info=True)
                         continue
             try:
                 pycolmap.extract_features(str(database_path), str(image_dir), **extract_kwargs)
@@ -1219,6 +1222,7 @@ def _pycolmap_filter_correspondences(raw_rgb: np.ndarray, ortho_rgb: np.ndarray,
                         match_kwargs[kw_key] = m_opts
                         break
                     except Exception:
+                        logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/plugins/raw_frame_registration.py:1222", exc_info=True)
                         continue
             try:
                 pycolmap.match_exhaustive(str(database_path), **match_kwargs)
@@ -1596,6 +1600,7 @@ class OrthomosaicRegistrar:
         )
 
     def close(self) -> None:
+        """Execute close on ``OrthomosaicRegistrar``."""
         try:
             with self._raster_lock:
                 self.ds.close()
@@ -1900,7 +1905,7 @@ class OrthomosaicRegistrar:
         """Try POS-guided local matching first, then fast global-thumbnail matching."""
         raw = Path(raw_path)
         try:
-            raw_rgb, raw_width, raw_height, raw_sx, raw_sy = self._read_raw(raw)
+            raw_rgb, _raw_width, _raw_height, raw_sx, raw_sy = self._read_raw(raw)
             pose = self.camera_pose_for(raw)
             if pose is not None and pose.source_file:
                 with self._pose_summary_lock:

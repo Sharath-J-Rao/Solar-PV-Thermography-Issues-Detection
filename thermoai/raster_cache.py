@@ -25,6 +25,7 @@ class RasterCacheLifecycle:
 
     @contextmanager
     def borrow(self, path):
+        """Execute borrow on ``RasterCacheLifecycle``."""
         with self._condition:
             if self._closing or self._pid != os.getpid():
                 raise RuntimeError("Raster cache is unavailable during shutdown")
@@ -49,6 +50,7 @@ class RasterCacheLifecycle:
                 self._condition.notify_all()
 
     def close(self):
+        """Execute close on ``RasterCacheLifecycle``."""
         if self._pid != os.getpid():
             return
         with self._condition:
@@ -103,7 +105,9 @@ def get_thread_raster(path: str | Path, *, _local=_LOCAL):
             old = cache.pop(old_key)
             _close_dataset(old)
 
-    dataset = rasterio.open(source)
+    from .inference import _fast_gdal_env, _safe_rasterio_open
+    with _fast_gdal_env(rasterio):
+        dataset = _safe_rasterio_open(rasterio, source)
     cache[key] = dataset
     while len(cache) > _MAX_OPEN_PER_THREAD:
         _, evicted = cache.popitem(last=False)

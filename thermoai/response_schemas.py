@@ -5,6 +5,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 
 class JobLifecycleResponse(BaseModel):
+    """Validated request/response schema for job lifecycle response."""
     model_config = ConfigDict(extra="forbid")
 
     job_id: str = Field(min_length=1, max_length=128)

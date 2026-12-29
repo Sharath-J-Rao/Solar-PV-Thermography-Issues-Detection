@@ -263,6 +263,7 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
                         if pid > 0 and identity and process_identity_for_pid(pid) == identity:
                             sessions.append({"started_at": str(record.get("started_at", ""))[:40]})
                     except (OSError, ValueError, TypeError, UnicodeDecodeError, json.JSONDecodeError):
+                        logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/routes/system_integrations.py:266", exc_info=True)
                         continue
             except (OSError, PathBoundaryError) as exc:
                 raise HTTPException(status_code=503, detail=f"MCP session status is unavailable: {exc}") from exc
@@ -578,8 +579,10 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
                                 total_bytes += int(entry.stat(follow_symlinks=False).st_size)
                                 file_count += 1
                         except OSError:
+                            logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/routes/system_integrations.py:581", exc_info=True)
                             continue
             except OSError:
+                logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/routes/system_integrations.py:583", exc_info=True)
                 continue
         return {
             "path": str(root_dir),
@@ -708,6 +711,29 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
         from ..retention import cleanup_managed_artifacts
         return cleanup_managed_artifacts(app_home, store, hosted_data_root=os.environ.get("SOLARPV_DATA_ROOT") or None)
 
+    @router.post("/api/v1/system/maintenance/clear-cache")
+    def run_clear_cache(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Remove all old cached files, temp uploads, and old generated .zip archives while preserving DB/models/feedback."""
+        from ..retention import clear_application_cache
+
+        active_train = store.get_latest_active_job_status("training")
+        active_infer = store.get_latest_active_job_status("inference")
+        if active_train or active_infer:
+            active_kind = "training" if active_train else "inference"
+            raise HTTPException(
+                status_code=409,
+                detail=f"Wait for the active {active_kind} job to finish before clearing application cache.",
+            )
+        body = payload if isinstance(payload, dict) else {}
+        report = clear_application_cache(
+            app_home,
+            store,
+            include_old_zips=bool(body.get("include_old_zips", True)),
+            include_pip_cache=bool(body.get("include_pip_cache", False)),
+        )
+        report["storage"] = _collect_storage_snapshot()
+        return report
+
     @router.post("/api/v1/system/maintenance/vacuum")
     def run_storage_and_sqlite_vacuum(request: Request, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         """One-click safe maintenance: clean expired caches/clipped GeoJSONs, WAL-checkpoint & VACUUM SQLite."""
@@ -755,6 +781,7 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
                         clipped_removed += 1
                         clipped_reclaimed += sz
                     except OSError:
+                        logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/routes/system_integrations.py:758", exc_info=True)
                         continue
 
         # Release idle in-memory orthomosaic cache if loaded
@@ -1091,12 +1118,12 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
         changed = not env_path.exists()
         if len(parsed.get("SOLARPV_API_TOKEN", "")) < 32:
             tok = secrets.token_hex(24)
-            lines = [l for l in lines if not l.strip().startswith("SOLARPV_API_TOKEN=")]
+            lines = [ln for ln in lines if not ln.strip().startswith("SOLARPV_API_TOKEN=")]
             lines.insert(0, f"SOLARPV_API_TOKEN={tok}")
             parsed["SOLARPV_API_TOKEN"] = tok
             changed = True
         if not parsed.get("SOLARPV_ALLOWED_HOSTS"):
-            lines = [l for l in lines if not l.strip().startswith("SOLARPV_ALLOWED_HOSTS=")]
+            lines = [ln for ln in lines if not ln.strip().startswith("SOLARPV_ALLOWED_HOSTS=")]
             lines.append("SOLARPV_ALLOWED_HOSTS=localhost,127.0.0.1")
             parsed["SOLARPV_ALLOWED_HOSTS"] = "localhost,127.0.0.1"
             changed = True
@@ -1240,7 +1267,8 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
         finally:
             os.close(fd)
         try:
-            os.replace(str(tmp_p), str(local_tunnel_cfg_path))
+            from ..core.filesystem import atomic_replace_with_retry
+            atomic_replace_with_retry(tmp_p, local_tunnel_cfg_path)
         except OSError:
             tmp_p.unlink(missing_ok=True)
             raise
@@ -1865,24 +1893,24 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
         if os.name != "nt":
             raise HTTPException(status_code=400, detail="One-click cloudflared download is currently supported on Windows; install cloudflared via your package manager.")
         import threading
-        import urllib.request
+        from ..core.http_client import download_https_binary_atomic
         tunnel_state.update({"installing": True, "error": ""})
 
         def _dl() -> None:
             dest_dir = app_home / "bin"
             dest_dir.mkdir(parents=True, exist_ok=True)
             dest = dest_dir / "cloudflared.exe"
-            tmp_dest = dest_dir / "cloudflared.exe.tmp"
             url_bin = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe"
             try:
-                urllib.request.urlretrieve(url_bin, str(tmp_dest))
-                os.replace(tmp_dest, dest)
+                download_https_binary_atomic(
+                    url_bin,
+                    dest,
+                    allowed_hosts=("github.com", ".githubusercontent.com"),
+                    timeout_seconds=180.0,
+                    max_bytes=160 * 1024 * 1024,
+                )
                 tunnel_state.update({"installing": False, "error": ""})
             except Exception as exc:
-                try:
-                    tmp_dest.unlink(missing_ok=True)
-                except OSError:
-                    logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 1319")
                 tunnel_state.update({"installing": False, "error": f"cloudflared download failed: {exc}"})
 
         threading.Thread(target=_dl, name="solarpv-cloudflared-dl", daemon=True).start()
@@ -1903,7 +1931,14 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
             return {"ok": True, "active": True, "mode": tunnel_state.get("mode", "quick"), "url": tunnel_state["url"]}
         _, parsed = _ensure_hosted_docker_env()
         body = payload if isinstance(payload, dict) else {}
-        port = str(body.get("port") or parsed.get("PORT") or "8000").strip()
+        raw_port = str(body.get("port") or parsed.get("PORT") or "8000").strip()
+        try:
+            port_int = int(raw_port)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="Tunnel port must be an integer between 1 and 65535.") from exc
+        if not (1 <= port_int <= 65535):
+            raise HTTPException(status_code=422, detail="Tunnel port must be an integer between 1 and 65535.")
+        port = str(port_int)
         mode = str(body.get("tunnel_mode") or parsed.get("SOLARPV_DOCKER_TUNNEL_MODE") or "quick").strip().lower()
         if mode not in {"quick", "named"}:
             raise HTTPException(status_code=422, detail="Tunnel mode must be 'quick' or 'named'.")
@@ -2383,7 +2418,7 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
         resolved_dir = target.resolve(strict=True)
         try:
             if os.name == "nt":
-                os.startfile(str(resolved_dir))  # type: ignore[attr-defined]
+                getattr(os, "startfile")(str(resolved_dir))
             elif sys.platform == "darwin":
                 subprocess.Popen(["open", str(resolved_dir)], close_fds=True)
             else:
@@ -2616,6 +2651,8 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
             ("gcs_credentials_path", "GOOGLE_APPLICATION_CREDENTIALS"),
         ):
             val = str(payload.get(payload_key, "") or "").strip()
+            if any(ch in val for ch in ("\r", "\n", "\x00")):
+                raise HTTPException(status_code=422, detail=f"Invalid control character in {payload_key}.")
             if val:
                 updates[env_key] = val
         if not updates:

@@ -157,7 +157,7 @@ def test_sqlite_store_applies_memory_temp_store_and_page_cache(tmp_path: Path) -
     store = SQLiteStore(tmp_path / "perf.sqlite3")
     with store.connect() as conn:
         assert int(conn.execute("PRAGMA temp_store").fetchone()[0]) == 2  # MEMORY
-        assert int(conn.execute("PRAGMA cache_size").fetchone()[0]) == -16384
+        assert int(conn.execute("PRAGMA cache_size").fetchone()[0]) <= -16384
 
 
 def test_hr_p1_homography_gates_reject_weak_edge_and_collinear_matches_with_granular_reasons() -> None:

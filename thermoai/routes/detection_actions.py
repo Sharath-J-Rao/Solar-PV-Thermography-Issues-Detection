@@ -1,14 +1,28 @@
-import logging
-import re
-import os
-import uuid
-from datetime import datetime, timezone
-import threading
-"""Detection review, editing, lineage and missed-issue endpoints."""
+"""Detection review, Save-All, missed-GeoJSON import, batch compare, and VLM triage HTTP routes."""
 import hashlib
 import json
+import logging
+import os
+import re
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
+
+from ..filesystem import PathBoundaryError, is_link_or_reparse_point, reject_linked_path_components, resolve_within_root
+from ..schemas import (
+    AttachReflectanceMapRequest,
+    BatchDetectDiscoverRequest,
+    CheckIssueInRawImagesRequest,
+    ClearAllDetectionsRequest,
+    DetectionEditRequest,
+    DetectionSaveAllRequest,
+    ImportMissedGeoJSONRequest,
+    OpenManualWorkspaceRequest,
+    ReviewDecisionRequest,
+    ReviewedMissedIssueRequest,
+)
+from ..store import SQLiteStore, StoreError
 
 try:
     from fastapi import APIRouter, HTTPException
@@ -19,10 +33,6 @@ except ImportError:  # pragma: no cover - headless worker/test fallback
             super().__init__(detail)
             self.status_code = status_code
             self.detail = detail
-
-from ..filesystem import PathBoundaryError, is_link_or_reparse_point, reject_linked_path_components, resolve_within_root
-from ..store import SQLiteStore, StoreError
-from ..schemas import ReviewDecisionRequest, DetectionEditRequest, ReviewedMissedIssueRequest, DetectionSaveAllRequest, ImportMissedGeoJSONRequest, CheckIssueInRawImagesRequest, BatchDetectDiscoverRequest, ClearAllDetectionsRequest, OpenManualWorkspaceRequest, AttachReflectanceMapRequest
 
 
 def _batch_reuse_key(model_digest, request, comparison, taxonomy):
@@ -77,6 +87,7 @@ def _constrain_hosted_input_path(
             resolved = resolve_within_root(root, candidate, label=label, must_exist=True)
             return str(resolved)
         except (PathBoundaryError, OSError, ValueError):
+            logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/routes/detection_actions.py:80", exc_info=True)
             continue
     raise ValueError(f"{label} is outside permitted hosted directories (SOLARPV_DATA_ROOT).")
 
@@ -128,6 +139,7 @@ def save_reviewed_missed_issue(
                     source_asset = item
                     break
             except (OSError, RuntimeError):
+                logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/routes/detection_actions.py:131", exc_info=True)
                 continue
         if source_asset is None:
             raise ValueError("The selected image does not belong to this inference result.")
@@ -160,7 +172,7 @@ def save_reviewed_missed_issue(
         is_1x_hotspot = bool(str(train_cls_item["name"]) == "hotspot" and j_req_cfg.get("exclude_hotspots_from_2x_weight", False))
         is_matched_tp = request.annotation_id.startswith("man-det-") or is_1x_hotspot
         taxonomy = canonical_class_taxonomy()
-        is_geojson_imported_ann = request.annotation_id.startswith(("man-det-", "man-geo-"))
+        _is_geojson_imported_ann = request.annotation_id.startswith(("man-det-", "man-geo-"))
         do_export_training = True if export_to_training is None else bool(export_to_training)
         if do_export_training:
             output_root = app_home / ("reviewed_confirmed_positives" if is_matched_tp else "reviewed_missed_issues") / context["project_id"]
@@ -535,6 +547,7 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
             store.update_job(target_job_id, result=res_doc)
             return active_count
         except Exception:
+            logging.getLogger(__name__).debug("Could not synchronize detection summary for job %s", target_job_id, exc_info=True)
             return None
 
 
@@ -1469,6 +1482,7 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
             "review_decisions_saved": review_saved,
             "exclusions_saved": exclusions_saved,
             "deleted_saved": deleted_saved,
+            "unchanged_skipped": unchanged_skipped,
             "results": results,
         }
 
@@ -1538,9 +1552,8 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
         bdir = _batches_dir(project_id)
         bid = str(manifest["batch_id"])
         target = bdir / f"{bid}.json"
-        tmp = bdir / f".{bid}.{uuid.uuid4().hex[:8]}.tmp"
-        tmp.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp, target)
+        from ..core.filesystem import atomic_write_json
+        atomic_write_json(target, manifest, indent=2, ensure_ascii=False, mode=0o644)
 
     def _find_batch_manifest(batch_id: str) -> tuple[str, dict[str, Any]] | None:
         if not re.fullmatch(r"batch-[A-Za-z0-9_-]{4,40}", str(batch_id or "")):
@@ -1556,6 +1569,7 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
                 try:
                     return pdir.name, json.loads(cand.read_text(encoding="utf-8"))
                 except Exception:
+                    logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/routes/detection_actions.py:1559", exc_info=True)
                     continue
         return None
 
@@ -1977,6 +1991,24 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
                 fast_batch_export=(
                     bool(body["fast_batch_export"]) if body.get("fast_batch_export") is not None else True
                 ),
+                create_export_zip=(
+                    bool(body["create_export_zip"]) if body.get("create_export_zip") is not None else None
+                ),
+                enable_yoloe_pass2=(
+                    bool(body["enable_yoloe_pass2"])
+                    if "enable_yoloe_pass2" in body and body.get("enable_yoloe_pass2") is not None
+                    else bool((settings.get().get("DETECTION") or {}).get("AutoYoloePass2", True))
+                ),
+                yoloe_weights_path=(
+                    str(body.get("yoloe_weights_path") or body.get("yoloe_checkpoint") or "").strip() or None
+                ),
+                enable_legacy_heuristic_pass2=bool(body.get("enable_legacy_heuristic_pass2", False)),
+                auto_vlm_review=bool(body.get("auto_vlm_review", True)),
+                auto_vlm_gate_mode=str(body.get("auto_vlm_gate_mode") or "smart").strip().lower(),
+                auto_vlm_min_apply_conf=max(
+                    0.50,
+                    min(1.0, float(body.get("auto_vlm_min_apply_conf") if body.get("auto_vlm_min_apply_conf") not in (None, "") else 0.80)),
+                ),
             )
             comparison = {
                 "auto_add_missed": bool(auto_add_missed and pair.get("geojson_path")),
@@ -2171,6 +2203,7 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
                 try:
                     cand_doc = json.loads(mf_p.read_text(encoding="utf-8"))
                 except Exception:
+                    logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/routes/detection_actions.py:2174", exc_info=True)
                     continue
                 if not isinstance(cand_doc, dict) or not cand_doc.get("batch_id"):
                     continue
@@ -2220,6 +2253,7 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
                     if not any(m[1].get("batch_id") == doc.get("batch_id") for m in manifests_to_touch):
                         manifests_to_touch.append((proj_id, doc))
             except Exception:
+                logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/routes/detection_actions.py:2223", exc_info=True)
                 continue
 
         for m_pid, manifest in manifests_to_touch:

@@ -6,7 +6,6 @@ from contextlib import closing
 import argparse
 import json
 import signal
-import tempfile
 import threading
 import time
 import uuid
@@ -112,18 +111,17 @@ def _write_heartbeat(runtime: Any, *, mode: str, state: str, active_job_id: str 
             "monotonic": time.monotonic(),
             "updated_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }
-        encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        descriptor, temp_name = tempfile.mkstemp(prefix=".heartbeat-", suffix=".tmp", dir=target.parent)
-        temp_path = Path(temp_name)
-        try:
-            with os.fdopen(descriptor, "wb") as stream:
-                descriptor = -1
-                stream.write(encoded)
-            os.replace(temp_path, target)
-        finally:
-            if descriptor >= 0:
-                os.close(descriptor)
-            temp_path.unlink(missing_ok=True)
+        from .core.filesystem import atomic_write_json
+        atomic_write_json(
+            target,
+            payload,
+            indent=None,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            trailing_newline=False,
+            mode=0o644,
+            fsync=False,
+        )
     except Exception:
         logging.debug("Could not write inference worker heartbeat", exc_info=True)
 
@@ -265,6 +263,120 @@ def execute_one_job(runtime: Any, job_id: str, dispatch_owner: str | None = None
             _cleanup_cancel_path(cancel_path)
 
 
+class BatchSitePrefetcher:
+    """REV33-PERF-01D: Bounded 1-slot background CPU prefetcher overlapping Site N+1 GeoTIFF inspect with Site N GPU pass."""
+
+    def __init__(self, *, inspect_fn: Any = None, max_slots: int = 1) -> None:
+        self._inspect_fn = inspect_fn
+        self._max_slots = max(1, min(2, int(max_slots)))
+        self._lock = threading.Lock()
+        self._entries: dict[str, Any] = {}
+        self._inflight: dict[str, threading.Event] = {}
+        self._cancel = threading.Event()
+        self._threads: list[threading.Thread] = []
+
+    @staticmethod
+    def _norm(path: str | Path) -> str:
+        return os.path.normcase(str(Path(path).expanduser()))
+
+    def schedule(self, asset_path: str | Path | None) -> bool:
+        """Start a non-blocking background CPU inspect for the next queued site (bounded to 1 slot)."""
+        if not asset_path or self._cancel.is_set():
+            return False
+        key = self._norm(asset_path)
+        with self._lock:
+            if key in self._entries or key in self._inflight:
+                return False
+            if len(self._entries) + len(self._inflight) >= self._max_slots:
+                # Evict oldest unused prefetch entry to stay strictly bounded in RAM.
+                if self._entries:
+                    oldest_key = next(iter(self._entries))
+                    self._entries.pop(oldest_key, None)
+                else:
+                    return False
+            done_ev = threading.Event()
+            self._inflight[key] = done_ev
+
+        def _worker() -> None:
+            result_info = None
+            try:
+                if not self._cancel.is_set():
+                    fn = self._inspect_fn
+                    if fn is None:
+                        from .ingest import inspect_asset
+                        def _default_inspect(p: Any) -> Any:
+                            return inspect_asset(p, calculate_hash=False)
+                        fn = _default_inspect
+                    result_info = fn(asset_path)
+            except Exception:
+                logging.getLogger(__name__).debug("Background batch site prefetch skipped for %s", asset_path, exc_info=True)
+            finally:
+                with self._lock:
+                    self._inflight.pop(key, None)
+                    if result_info is not None and not self._cancel.is_set():
+                        self._entries[key] = result_info
+                done_ev.set()
+
+        th = threading.Thread(target=_worker, daemon=True, name="heliorise-site-prefetch")
+        with self._lock:
+            self._threads = [t for t in self._threads if t.is_alive()]
+            self._threads.append(th)
+        th.start()
+        return True
+
+    def pop(self, asset_path: str | Path | None, *, wait_timeout: float = 0.75) -> Any | None:
+        """Consume prefetched AssetInfo if ready (waiting briefly if currently finishing)."""
+        if not asset_path:
+            return None
+        key = self._norm(asset_path)
+        with self._lock:
+            if key in self._entries:
+                return self._entries.pop(key, None)
+            ev = self._inflight.get(key)
+        if ev is not None and wait_timeout > 0.0:
+            ev.wait(timeout=wait_timeout)
+            with self._lock:
+                return self._entries.pop(key, None)
+        return None
+
+    def close(self) -> None:
+        """Execute close on ``BatchSitePrefetcher``."""
+        self._cancel.set()
+        with self._lock:
+            threads = list(self._threads)
+            self._entries.clear()
+        for t in threads:
+            t.join(timeout=1.5)
+
+
+_GLOBAL_SITE_PREFETCHER = BatchSitePrefetcher(max_slots=1)
+
+
+def pop_prefetched_asset_info(asset_path: str | Path | None) -> Any | None:
+    """Return and consume prefetched orthomosaic AssetInfo for asset_path if available."""
+    return _GLOBAL_SITE_PREFETCHER.pop(asset_path)
+
+
+def _peek_next_queued_inference_asset_path(store: Any) -> str | None:
+    """Lightweight read-only peek at the next queued inference job's asset_path for CPU prefetch overlap."""
+    try:
+        from contextlib import closing
+        with closing(store.connect()) as conn:
+            row = conn.execute(
+                "SELECT request_json FROM jobs WHERE kind='inference' AND status='queued' "
+                "ORDER BY created_at ASC LIMIT 1"
+            ).fetchone()
+        if row is None or not row["request_json"]:
+            return None
+        req = json.loads(row["request_json"])
+        if isinstance(req, dict):
+            ap = str(req.get("asset_path") or "").strip()
+            return ap or None
+    except Exception:
+        logging.getLogger(__name__).debug("Next queued inference prefetch peek skipped", exc_info=True)
+    return None
+
+
 def _idle_unload_seconds() -> float:
     """Return idle seconds after which cached detector weights are released from VRAM (0 disables)."""
     raw = os.environ.get("SOLARPV_INFERENCE_IDLE_UNLOAD_SECONDS", "").strip()
@@ -339,7 +451,11 @@ def _release_cached_models(runtime: Any, *, force_cleanup: bool = False) -> bool
 
 
 def _shutdown_runtime(runtime: Any) -> None:
-    """Release model/provider resources when the persistent process is exiting."""
+    """Release model/provider resources and stop background prefetch threads when exiting."""
+    try:
+        _GLOBAL_SITE_PREFETCHER.close()
+    except Exception:
+        logging.getLogger(__name__).debug("Site prefetcher shutdown skipped", exc_info=True)
     _release_cached_models(runtime, force_cleanup=True)
 
 
@@ -457,6 +573,10 @@ def poll_persisted_jobs(runtime: Any, *, poll_seconds: float = 1.0,
                     _write_heartbeat(runtime, mode="poll_queue", state="running", active_job_id=current_job)
             ticker = threading.Thread(target=refresh_heartbeat, daemon=True, name="inference-heartbeat")
             ticker.start()
+            # REV33-PERF-01D: Overlap next queued site's CPU GeoTIFF inspection while Site N holds the GPU lock.
+            _next_ap = _peek_next_queued_inference_asset_path(store)
+            if _next_ap:
+                _GLOBAL_SITE_PREFETCHER.schedule(_next_ap)
             try:
                 execute_one_job(runtime, job_id, dispatch_owner=owner)
             finally:
@@ -470,6 +590,7 @@ def poll_persisted_jobs(runtime: Any, *, poll_seconds: float = 1.0,
 
 
 def main() -> int:
+    """Execute main."""
     parser = argparse.ArgumentParser(description="Headless Solar PV inference worker")
     parser.add_argument("--database", required=True)
     mode = parser.add_mutually_exclusive_group(required=True)

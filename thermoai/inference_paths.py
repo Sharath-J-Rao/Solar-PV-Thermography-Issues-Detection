@@ -232,6 +232,7 @@ def discover_raw_image_paths(folder_value: str | Path | None) -> list[Path]:
                 resolved = candidate.resolve(strict=True)
                 resolved.relative_to(folder)
             except (OSError, RuntimeError, ValueError):
+                logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/inference_paths.py:235", exc_info=True)
                 continue
             if is_regular_nonsymlink_file(resolved):
                 if resolved.suffix.lower() == ".seq":

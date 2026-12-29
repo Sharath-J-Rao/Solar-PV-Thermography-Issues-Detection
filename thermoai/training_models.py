@@ -42,6 +42,7 @@ class TrainRequest(BaseModel):
     incomplete_label_ignore: bool = False
     incomplete_label_warmup_epochs: int | None = Field(default=None, ge=0, le=200)
     include_reviewed_missed_issues: bool = False
+    feedback_only_training: bool = False
     include_grayscale_mirrors: bool = False
     variant: str | None = None
     epochs: int | None = Field(default=None, ge=1, le=2000)

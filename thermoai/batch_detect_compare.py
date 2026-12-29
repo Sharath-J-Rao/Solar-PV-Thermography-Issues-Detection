@@ -369,6 +369,7 @@ def _filter_geojson_to_raster_bounds(
                     valid_feats.append(feat)
                     proj_geoms.append(shp)
                 except Exception:
+                    logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/batch_detect_compare.py:372", exc_info=True)
                     continue
             tree, id_map, wkb_map, tree_indices = _spatial_index(proj_geoms)
             raw_shell = {k: v for k, v in raw.items() if k != "features"}
@@ -614,8 +615,10 @@ def _execute_batch_sites_loop(
             raw_pred_fn = detector_fn
             batch_pred_fn = None
         else:
-            assert adapter is not None
-            raw_pred_fn = lambda tile_img: adapter.predict(tile_img, conf=conf, iou=iou)
+            if adapter is None:
+                raise RuntimeError("Detector adapter is required when detector_fn is not provided.")
+            def raw_pred_fn(tile_img: Any) -> Any:
+                return adapter.predict(tile_img, conf=conf, iou=iou)
             def _predict_tile_batch(tile_imgs: list[Any], _mod: str = pair_mod) -> list[list[Any]]:
                 return [
                     consolidate_detections_for_module_type(

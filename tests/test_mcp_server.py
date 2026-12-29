@@ -160,7 +160,7 @@ def test_job_status_and_inference_summary_omit_errors_and_detection_payloads(tmp
 def test_api_response_size_is_bounded(tmp_path):
     class HugeResponse(_Response):
         def read(self, limit=-1):
-            return b" " * (2 * 1024 * 1024 + 1)
+            return b" " * (8 * 1024 * 1024 + 1)
 
     class HugeOpener(_Opener):
         def open(self, request, timeout):

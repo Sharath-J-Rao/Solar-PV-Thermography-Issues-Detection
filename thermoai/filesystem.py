@@ -8,9 +8,14 @@ import stat
 from pathlib import Path
 
 
+def canonical_image_key(path: str | Path) -> str:
+    """RAD-02: Canonical slash/case/symlink-resolved image key shared across supervision manifests and dataloaders."""
+    return os.path.normcase(os.path.realpath(os.path.expanduser(str(path)))).replace("\\", "/").casefold()
+
+
 def normalized_path_key(path: str | Path) -> str:
     """Return a stable case-insensitive absolute path key for manifest matching."""
-    return os.path.normcase(os.path.abspath(os.path.expanduser(str(path)))).casefold()
+    return os.path.normcase(os.path.abspath(os.path.expanduser(str(path)))).replace("\\", "/").casefold()
 
 
 # Windows name-surrogate reparse tags that redirect path resolution. Ordinary
@@ -86,6 +91,7 @@ def reject_linked_path_components(root: str | Path, candidate: str | Path, *,
         try:
             info = current.lstat()
         except FileNotFoundError:
+            logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/filesystem.py:94", exc_info=True)
             continue
         except OSError as exc:
             raise PathBoundaryError(f"{label} cannot be inspected safely: {exc}") from exc

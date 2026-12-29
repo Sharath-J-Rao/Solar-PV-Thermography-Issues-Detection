@@ -22,14 +22,11 @@ from typing import Any, Callable
 import uuid
 
 from .filesystem import is_link_or_reparse_point, is_regular_nonsymlink_file
-from .copilot_sequence_supervisor import CopilotSequenceSupervisor, _extract_val_map_series
+from .copilot_sequence_supervisor import CopilotSequenceSupervisor, _extract_val_map_series, _extract_val_pr_series, build_ai_provider_advisor
+from .core.time_utils import utc_now_iso as _utc_now_iso
 from .training_models import TrainRequest
 
 logger = logging.getLogger(__name__)
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
 def default_scheduler_lists() -> list[dict[str, Any]]:
@@ -241,6 +238,7 @@ def _sanitize_run_item(raw: Any, index: int) -> dict[str, Any]:
                 if 0 <= ci <= 40 and ci not in focus_classes:
                     focus_classes.append(ci)
             except (TypeError, ValueError):
+                logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/training_scheduler.py:244", exc_info=True)
                 continue
     seq_cls = bool(doc.get("sequential_class_finetuning", bool(focus_classes)))
     if not focus_classes:
@@ -279,6 +277,7 @@ def _sanitize_run_item(raw: Any, index: int) -> dict[str, Any]:
         "lr0": lr0_val,
         "freeze": freeze_val,
         "use_latest_best_pt": bool(doc.get("use_latest_best_pt", True)),
+        "allow_cross_tech_chain": bool(raw.get("allow_cross_tech_chain", False)),
         "base_model_override": base_override,
     }
 
@@ -301,6 +300,27 @@ def _sanitize_run_lists(raw_lists: Any) -> list[dict[str, Any]]:
         items = [_sanitize_run_item(it, i) for i, it in enumerate(raw_items[:50])]
         out.append({"id": lid, "name": name, "description": desc, "items": items})
     return out or default_scheduler_lists()
+
+
+def _normalize_tech_scope(value: Any) -> str | None:
+    raw = str(value or "").strip().casefold().replace("-", "_").replace(" ", "_")
+    if raw in {"poly", "mono", "crystalline_silicon", "crystalline", "cs", "c_si", "csi"}:
+        return "poly"
+    if raw in {"thin_film", "thinfilm", "cdte", "first_solar", "tf"}:
+        return "thin_film"
+    return None
+
+
+def _extract_job_tech_scope(job: dict[str, Any] | None) -> str | None:
+    if not isinstance(job, dict):
+        return None
+    for container in (job.get("request"), job.get("params"), job.get("result"), job):
+        if isinstance(container, dict):
+            for key in ("technology_filter", "technology", "module_technology", "module_type"):
+                scope = _normalize_tech_scope(container.get(key))
+                if scope is not None:
+                    return scope
+    return None
 
 
 def _extract_best_pt_from_job(job: dict[str, Any] | None) -> str | None:
@@ -335,6 +355,8 @@ class TrainingSchedulerService:
         start_training_fn: Callable[[TrainRequest], dict[str, Any]],
         cancel_job_fn: Callable[[str], dict[str, Any]],
         get_live_metrics_fn: Callable[[], dict[str, Any]] | None = None,
+        llm_advisor_fn: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
+        use_default_ai_advisor: bool = True,
         poll_interval_seconds: float = 2.0,
     ) -> None:
         self.app_home = Path(app_home).expanduser().resolve()
@@ -351,10 +373,12 @@ class TrainingSchedulerService:
         self._shutdown_event = threading.Event()
         self._skip_requested = False
         self._thread: threading.Thread | None = None
+        eff_advisor = llm_advisor_fn if llm_advisor_fn is not None else (build_ai_provider_advisor() if use_default_ai_advisor else None)
         self.copilot_supervisor = CopilotSequenceSupervisor(
             app_home=self.app_home,
             settings=self.settings,
             min_poll_interval_seconds=(0.0 if poll_interval_seconds < 1.0 else 30.0),
+            llm_advisor_fn=eff_advisor,
         )
         self._state = self._load_state()
 
@@ -401,15 +425,11 @@ class TrainingSchedulerService:
     def _save_state_locked(self) -> None:
         if is_link_or_reparse_point(self.state_path.parent) or is_link_or_reparse_point(self.state_path):
             return
-        self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.state_path.with_name(f".{self.state_path.name}.{uuid.uuid4().hex}.tmp")
+        from .core.filesystem import atomic_write_json
         try:
-            tmp.write_text(json.dumps(self._state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-            os.replace(tmp, self.state_path)
+            atomic_write_json(self.state_path, self._state, indent=2, ensure_ascii=False, mode=0o644)
         except OSError:
             logger.debug("Failed to persist training scheduler state", exc_info=True)
-        finally:
-            tmp.unlink(missing_ok=True)
 
     def _append_log_locked(self, message: str) -> None:
         ts = datetime.now(timezone.utc).strftime("%H:%M:%S")
@@ -419,10 +439,17 @@ class TrainingSchedulerService:
         if len(logs) > 200:
             del logs[:-200]
 
-    def find_latest_completed_best_pt(self) -> str | None:
-        """Resolve the newest valid best.pt across the scheduler, SQLite completed jobs, and training output dir."""
+    def find_latest_completed_best_pt(self, *, technology: str | None = None) -> str | None:
+        """Resolve the newest valid best.pt scoped by technology across scheduler state, SQLite jobs, and output dirs."""
+        req_tech = _normalize_tech_scope(technology)
         with self._lock:
-            chained = self._state["active"].get("last_completed_best_pt")
+            by_tech = self._state["active"].get("last_completed_best_pt_by_tech")
+            if req_tech is not None:
+                chained = by_tech.get(req_tech) if isinstance(by_tech, dict) else None
+                if not chained and self._state["active"].get("last_completed_best_pt_tech") == req_tech:
+                    chained = self._state["active"].get("last_completed_best_pt")
+            else:
+                chained = self._state["active"].get("last_completed_best_pt")
             if isinstance(chained, str) and chained.strip():
                 p_ch = Path(chained.strip())
                 if is_regular_nonsymlink_file(p_ch) and p_ch.stat().st_size > 0:
@@ -436,6 +463,10 @@ class TrainingSchedulerService:
                     if not isinstance(j, dict) or j.get("kind") != "training" or j.get("status") != "completed":
                         continue
                     full_j = self.store.get_job(str(j["id"])) if hasattr(self.store, "get_job") else j
+                    if req_tech is not None:
+                        job_tech = _extract_job_tech_scope(full_j)
+                        if job_tech != req_tech:
+                            continue
                     found = _extract_best_pt_from_job(full_j)
                     if found:
                         return found
@@ -477,7 +508,7 @@ class TrainingSchedulerService:
                 for run_entry in root_dir.iterdir():
                     if not run_entry.is_dir() or is_link_or_reparse_point(run_entry):
                         continue
-                    # Do not promote a cancelled/failed/in-progress run's incidental weights.
+                    # Do not promote a cancelled/failed/in-progress run's incidental weights; enforce tech scope (AUD-06).
                     run_metadata = run_entry / "run_metadata.json"
                     if run_metadata.exists():
                         try:
@@ -486,8 +517,17 @@ class TrainingSchedulerService:
                             metadata = json.loads(run_metadata.read_text(encoding="utf-8"))
                             if not isinstance(metadata, dict) or metadata.get("status") != "completed":
                                 continue
+                            if req_tech is not None:
+                                meta_tech = _normalize_tech_scope(
+                                    metadata.get("technology_filter") or metadata.get("technology") or metadata.get("module_technology")
+                                )
+                                if meta_tech != req_tech:
+                                    continue
                         except (OSError, ValueError):
+                            logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/training_scheduler.py:533", exc_info=True)
                             continue
+                    elif req_tech is not None:
+                        continue
                     cands = [run_entry / "weights" / "best.pt", run_entry / "best.pt"]
                     for cand in cands:
                         if is_regular_nonsymlink_file(cand) and cand.stat().st_size > 0:
@@ -495,10 +535,11 @@ class TrainingSchedulerService:
                             if newest_pt is None or mtime_ns > newest_pt[0]:
                                 newest_pt = (mtime_ns, str(cand.resolve()))
             except OSError:
+                logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/training_scheduler.py:543", exc_info=True)
                 continue
 
         models_dir = self.app_home / "models"
-        if models_dir.is_dir() and not is_link_or_reparse_point(models_dir):
+        if req_tech is None and models_dir.is_dir() and not is_link_or_reparse_point(models_dir):
             try:
                 for mf in models_dir.iterdir():
                     if is_regular_nonsymlink_file(mf) and mf.name.lower().endswith("_best.pt") and mf.stat().st_size > 0:
@@ -510,6 +551,7 @@ class TrainingSchedulerService:
         return newest_pt[1] if newest_pt is not None else None
 
     def get_status(self) -> dict[str, Any]:
+        """Execute get status on ``TrainingSchedulerService``."""
         with self._lock:
             lists_copy = json.loads(json.dumps(self._state["lists"]))
             active_copy = json.loads(json.dumps(self._state["active"]))
@@ -538,6 +580,7 @@ class TrainingSchedulerService:
         return self.get_status()
 
     def save_lists(self, lists_payload: list[dict[str, Any]]) -> dict[str, Any]:
+        """Execute save lists on ``TrainingSchedulerService``."""
         clean = _sanitize_run_lists(lists_payload)
         with self._lock:
             self._state["lists"] = clean
@@ -607,6 +650,7 @@ class TrainingSchedulerService:
         return snap
 
     def start(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Execute start on ``TrainingSchedulerService``."""
         if not isinstance(payload, dict):
             raise ValueError("Invalid scheduler start payload.")
         dataset_parent = str(payload.get("dataset_parent") or "").strip()
@@ -672,9 +716,23 @@ class TrainingSchedulerService:
                 "val_period": val_period,
                 "imgsz_w": imgsz_w,
                 "imgsz_h": imgsz_h,
+                "prepared_dataset_dir": str(payload.get("prepared_dataset_dir") or "").strip() or None,
+                "val_class_counts": payload.get("val_class_counts") if isinstance(payload.get("val_class_counts"), dict) else None,
             }
             if shared_cfg["split_strategy"] not in {"image", "source_folder", "testing_dataset"}:
-                shared_cfg["split_strategy"] = "source_folder"
+                raise ValueError("Invalid scheduler validation split strategy.")
+            if shared_cfg["split_strategy"] == "testing_dataset":
+                # A separate holdout must exist and must not duplicate the training root.
+                val_raw = shared_cfg.get("validation_dataset_dir")
+                if not val_raw:
+                    raise ValueError("Select the separate validation dataset folder before starting the scheduler.")
+                val_path = Path(val_raw).expanduser()
+                if is_link_or_reparse_point(val_path) or not val_path.is_dir():
+                    raise ValueError(f"Validation dataset folder does not exist or is not a regular directory: {val_raw}")
+                val_path = val_path.resolve()
+                if val_path == ds_path.resolve():
+                    raise ValueError("Separate validation must not use the training dataset folder.")
+                shared_cfg["validation_dataset_dir"] = str(val_path)
 
             queue_items = [
                 {
@@ -702,14 +760,24 @@ class TrainingSchedulerService:
                 "current_job_id": None,
                 "started_utc": _utc_now_iso(),
                 "finished_utc": None,
-                "last_completed_best_pt": self.find_latest_completed_best_pt() if use_latest else None,
+                "last_completed_best_pt": self.find_latest_completed_best_pt(
+                    technology=str(queue_items[0].get("technology_filter") or "") or None
+                ) if use_latest else None,
+                "last_completed_best_pt_tech": _normalize_tech_scope(queue_items[0].get("technology_filter")),
+                "last_completed_best_pt_by_tech": {},
                 "use_latest_best_pt": use_latest,
                 "stuck_timeout_minutes": stuck_mins,
                 "shared_config": shared_cfg,
                 "items": queue_items,
                 "log": [],
             }
-            copilot_auto = bool(payload.get("copilot_autonomous", True))
+            copilot_mod_on = True
+            try:
+                from .connectors.registry import get_connector_registry_for_app_home
+                copilot_mod_on = get_connector_registry_for_app_home(self.app_home).is_enabled("copilot_supervisor")
+            except Exception:
+                logger.debug("ConnectorRegistry copilot_supervisor check skipped", exc_info=True)
+            copilot_auto = bool(payload.get("copilot_autonomous", True)) and copilot_mod_on
             if copilot_auto:
                 first_tech = str(queue_items[0].get("technology_filter") or "poly")
                 self.copilot_supervisor.attach_session(
@@ -719,6 +787,8 @@ class TrainingSchedulerService:
                     initial_champion_pt=self._state["active"].get("last_completed_best_pt"),
                     target_map50=float(payload.get("target_map50", 0.85) or 0.85),
                     target_map50_95=float(payload.get("target_map50_95", 0.60) or 0.60),
+                    target_precision=float(payload.get("target_precision", 0.70) or 0.70),
+                    target_recall=float(payload.get("target_recall", 0.70) or 0.70),
                     technology_track=payload.get("technology_track") if isinstance(payload.get("technology_track"), list) else ["poly", "thin_film"],
                 )
             self._append_log_locked(
@@ -736,6 +806,7 @@ class TrainingSchedulerService:
         return self.get_status()
 
     def stop(self, *, cancel_active_job: bool = False) -> dict[str, Any]:
+        """Execute stop on ``TrainingSchedulerService``."""
         active_job_to_cancel: str | None = None
         with self._lock:
             act = self._state["active"]
@@ -749,6 +820,10 @@ class TrainingSchedulerService:
             else:
                 self._append_log_locked("Stop requested: queue will stop after the current run finishes.")
             self._save_state_locked()
+        # AUD-07: Manual scheduler stop releases Copilot autonomous ownership immediately.
+        self.copilot_supervisor.intervene_human(
+            reason="Operator stopped training scheduler queue." + (" (cancelled active job)" if cancel_active_job else "")
+        )
         if active_job_to_cancel:
             try:
                 self.cancel_job_fn(active_job_to_cancel)
@@ -757,6 +832,7 @@ class TrainingSchedulerService:
         return self.get_status()
 
     def skip_current(self) -> dict[str, Any]:
+        """Execute skip current on ``TrainingSchedulerService``."""
         active_job_to_cancel: str | None = None
         with self._lock:
             act = self._state["active"]
@@ -775,6 +851,7 @@ class TrainingSchedulerService:
         return self.get_status()
 
     def shutdown(self, timeout: float = 3.0) -> None:
+        """Execute shutdown on ``TrainingSchedulerService``."""
         self._stop_event.set()
         self._shutdown_event.set()
         t = self._thread
@@ -792,8 +869,12 @@ class TrainingSchedulerService:
             params["LR0"] = float(item["lr0"])
         if item.get("freeze") is not None:
             params["Freeze"] = int(item["freeze"])
-        if item.get("optimizer"):
-            params["Optimizer"] = str(item["optimizer"])
+        opt_raw = str(item.get("optimizer") or "").strip()
+        if eff_base and (not opt_raw or opt_raw.casefold() == "auto"):
+            # RAD-03: Never pass optimizer="auto" when fine-tuning warm domain weights.
+            params["Optimizer"] = "AdamW"
+        elif opt_raw:
+            params["Optimizer"] = opt_raw
         if item.get("lrf") is not None:
             params["LR_Final"] = float(item["lrf"])
         if item.get("warmup_epochs") is not None:
@@ -802,6 +883,8 @@ class TrainingSchedulerService:
             params["Patience"] = int(item["patience"])
         if item.get("cls") is not None:
             params["Cls"] = float(item["cls"])
+        if item.get("cls_pw") is not None:
+            params["Cls_PW"] = float(item["cls_pw"])
         if item.get("mosaic") is not None:
             params["Mosaic"] = float(item["mosaic"])
         if item.get("close_mosaic") is not None:
@@ -809,6 +892,8 @@ class TrainingSchedulerService:
 
         focus_cls = list(item.get("focus_classes") or [])
         seq_cls = bool(item.get("sequential_class_finetuning") and focus_cls)
+        cons_ep_raw = item.get("sequential_consolidation_epochs")
+        cons_ep = max(0, int(cons_ep_raw)) if cons_ep_raw is not None else (0 if seq_cls else None)
         req_kwargs: dict[str, Any] = {
             "dataset_parent": shared["dataset_parent"],
             "validation_dataset_dir": shared.get("validation_dataset_dir"),
@@ -823,7 +908,7 @@ class TrainingSchedulerService:
             "sequential_class_finetuning": seq_cls,
             "sequential_tech_order": item.get("sequential_tech_order") or "none",
             "sequential_stage_epochs": int(item.get("epochs") or 20) if seq_cls else None,
-            "sequential_consolidation_epochs": 0 if seq_cls else None,
+            "sequential_consolidation_epochs": cons_ep if seq_cls else None,
             "sequential_stage_lr0": float(item["lr0"]) if (seq_cls and item.get("lr0") is not None) else None,
             "sequential_stage_freeze": int(item["freeze"]) if (seq_cls and item.get("freeze") is not None) else None,
             "focus_replay_fraction": float(item.get("focus_replay_fraction", 0.30)),
@@ -844,7 +929,13 @@ class TrainingSchedulerService:
         }
         return TrainRequest.model_validate(req_kwargs)
 
-    def _progress_signature(self, job_doc: dict[str, Any]) -> tuple[Any, ...]:
+    def _progress_signature(
+        self,
+        job_doc: dict[str, Any],
+        *,
+        live_metrics: dict[str, Any] | None = None,
+        fetch_live_metrics: bool = True,
+    ) -> tuple[Any, ...]:
         pr = job_doc.get("progress") if isinstance(job_doc.get("progress"), dict) else {}
         live_ep = None
         live_stage = None
@@ -862,14 +953,16 @@ class TrainingSchedulerService:
                         batch_progress = (live.get("epoch"), live.get("batch"), stage.get("index") if isinstance(stage, dict) else None)
             except (OSError, ValueError, TypeError):
                 logger.debug("Scheduler batch telemetry unavailable", exc_info=True)
-        if callable(self.get_live_metrics_fn):
+        lm_obj: dict[str, Any] | None = live_metrics if isinstance(live_metrics, dict) else None
+        if lm_obj is None and fetch_live_metrics and callable(self.get_live_metrics_fn):
             try:
-                lm = self.get_live_metrics_fn() or {}
-                if lm.get("job_id") in (None, job_doc.get("id"), job_doc.get("job_id")):
-                    live_ep = lm.get("current_epoch") or lm.get("epoch")
-                    live_stage = lm.get("stage_index") or lm.get("current_stage")
+                lm_obj = self.get_live_metrics_fn() or {}
             except Exception:
                 logger.debug("Scheduler live metrics probe skipped", exc_info=True)
+                lm_obj = None
+        if isinstance(lm_obj, dict) and lm_obj.get("job_id") in (None, job_doc.get("id"), job_doc.get("job_id")):
+            live_ep = lm_obj.get("current_epoch") or lm_obj.get("epoch")
+            live_stage = lm_obj.get("stage_index") or lm_obj.get("current_stage")
         return (
             str(job_doc.get("status") or ""),
             str(job_doc.get("phase") or ""),
@@ -883,9 +976,93 @@ class TrainingSchedulerService:
             batch_progress,
         )
 
-    def _run_loop(self) -> None:
+    def resume_interrupted(self, *, reattach_copilot: bool = True) -> dict[str, Any]:
+        """Resume an interrupted scheduler queue after server restart without re-running completed items."""
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                raise ValueError("A training scheduler queue is already running.")
+            act = self._state.get("active") or {}
+            if act.get("status") not in {"interrupted", "stopped"}:
+                raise ValueError(f"Scheduler queue status is '{act.get('status')}', not resumable ('interrupted' or 'stopped').")
+            items = list(act.get("items") or [])
+            if not items:
+                raise ValueError("No queued runs available to resume.")
+            prior_queue_status = str(act.get("status") or "").lower()
+            terminal_item_statuses = {"completed", "failed", "cancelled", "stuck_stopped", "copilot_aborted"}
+            first_pending: int | None = None
+            for i, it in enumerate(items):
+                st = str(it.get("status") or "pending").lower()
+                if st in terminal_item_statuses:
+                    continue
+                if st == "skipped":
+                    if prior_queue_status == "stopped" and not it.get("started_utc"):
+                        it["status"] = "pending"
+                        it["error"] = None
+                    else:
+                        continue
+                elif st in {"running", "interrupted"}:
+                    it["status"] = "pending"
+                    it["error"] = None
+                if first_pending is None:
+                    first_pending = i
+            if first_pending is None:
+                raise ValueError("All items in the interrupted queue already finished.")
+            self._stop_event.clear()
+            self._shutdown_event.clear()
+            self._skip_requested = False
+            act["status"] = "running"
+            act["stop_requested"] = False
+            act["finished_utc"] = None
+            act["current_index"] = first_pending
+            act["current_job_id"] = None
+            self._append_log_locked(
+                f"Resuming interrupted queue '{act.get('list_name') or 'Scheduled Queue'}' from run {first_pending + 1}/{len(items)}."
+            )
+            copilot_mod_on = True
+            try:
+                from .connectors.registry import get_connector_registry_for_app_home
+                copilot_mod_on = get_connector_registry_for_app_home(self.app_home).is_enabled("copilot_supervisor")
+            except Exception:
+                logger.debug("ConnectorRegistry copilot_supervisor resume check skipped", exc_info=True)
+            if reattach_copilot and copilot_mod_on:
+                first_item = items[first_pending]
+                tech_track = []
+                for it in items[first_pending:]:
+                    tf = str(it.get("technology_filter") or "all").strip().casefold()
+                    tk = "thin_film" if tf in {"thin_film", "thinfilm", "tf"} else "poly"
+                    if tk not in tech_track:
+                        tech_track.append(tk)
+                prev_snap = self.copilot_supervisor.get_snapshot()
+                prev_tgt = prev_snap.get("target_metrics") if isinstance(prev_snap, dict) and isinstance(prev_snap.get("target_metrics"), dict) else {}
+                self.copilot_supervisor.attach_session(
+                    list_id=act.get("list_id"),
+                    list_name=act.get("list_name"),
+                    initial_technology=(
+                        "thin_film"
+                        if str(first_item.get("technology_filter") or "").strip().casefold() in {"thin_film", "thinfilm", "tf"}
+                        else "poly"
+                    ),
+                    initial_champion_pt=act.get("last_completed_best_pt"),
+                    target_map50=float(prev_tgt.get("map50", 0.85)),
+                    target_map50_95=float(prev_tgt.get("map50_95", 0.60)),
+                    target_precision=float(prev_tgt.get("precision", 0.70)),
+                    target_recall=float(prev_tgt.get("recall", 0.70)),
+                    technology_track=tech_track or ["poly", "thin_film"],
+                    preserve_existing_steering=True,
+                )
+            self._save_state_locked()
+            self._thread = threading.Thread(
+                target=self._run_loop,
+                kwargs={"start_index": first_pending},
+                name="solarpv-training-scheduler",
+                daemon=True,
+            )
+            self._thread.start()
+        return self.get_status()
+
+    def _run_loop(self, *, start_index: int = 0) -> None:
         try:
-            idx = 0
+            idx = max(0, int(start_index))
             while True:
                 with self._lock:
                     act = self._state["active"]
@@ -902,6 +1079,11 @@ class TrainingSchedulerService:
                         self._append_log_locked("Scheduler stopped by user request.")
                         self._save_state_locked()
                         return
+                    if str(act["items"][idx].get("status") or "").lower() in {
+                        "completed", "failed", "cancelled", "skipped", "stuck_stopped", "copilot_aborted",
+                    }:
+                        idx += 1
+                        continue
                     self._skip_requested = False
                     act["current_index"] = idx
                     item = dict(act["items"][idx])
@@ -911,15 +1093,42 @@ class TrainingSchedulerService:
 
                 chained_pt: str | None = None
                 if use_latest_global and item.get("use_latest_best_pt", True) and not item.get("base_model_override"):
-                    chained_pt = self.find_latest_completed_best_pt()
-                copilot_prep = self.copilot_supervisor.prepare_run_overrides(item, chained_pt=chained_pt)
+                    item_tech_scope = None if bool(item.get("allow_cross_tech_chain", False)) else item.get("technology_filter")
+                    chained_pt = self.find_latest_completed_best_pt(technology=item_tech_scope)
+                val_counts = item.get("val_class_counts") or shared.get("val_class_counts")
+                if not isinstance(val_counts, dict):
+                    prep_dir = shared.get("prepared_dataset_dir")
+                    if isinstance(prep_dir, str) and prep_dir.strip():
+                        mf_path = Path(prep_dir.strip()) / "dataset_manifest.json"
+                        if is_regular_nonsymlink_file(mf_path):
+                            try:
+                                mf_doc = json.loads(mf_path.read_text(encoding="utf-8"))
+                                if isinstance(mf_doc, dict):
+                                    val_counts = mf_doc.get("val_class_counts_by_id") or mf_doc.get("val_class_counts")
+                            except (OSError, ValueError):
+                                val_counts = None
+                if not isinstance(val_counts, dict):
+                    val_ds_dir = shared.get("validation_dataset_dir") or shared.get("prepared_dataset_dir") or shared.get("dataset_parent")
+                    if isinstance(val_ds_dir, str) and val_ds_dir.strip() and Path(val_ds_dir.strip()).is_dir():
+                        try:
+                            from .dataset_stat_cache import get_shared_dataset_stat_cache
+                            cached_val_counts = get_shared_dataset_stat_cache(self.app_home).scan_split_class_counts(val_ds_dir.strip(), split="val")
+                            if cached_val_counts:
+                                val_counts = cached_val_counts
+                        except Exception:
+                            logging.getLogger(__name__).debug("Shared DatasetStatCache val_class_counts lookup skipped", exc_info=True)
+                copilot_prep = self.copilot_supervisor.prepare_run_overrides(
+                    item,
+                    chained_pt=chained_pt,
+                    val_class_counts=val_counts if isinstance(val_counts, dict) else None,
+                )
                 if copilot_prep.get("applied"):
                     c_cfg = copilot_prep.get("config") or {}
                     c_hp = copilot_prep.get("hyperparameters") or {}
                     if c_cfg.get("base_checkpoint"):
                         chained_pt = str(c_cfg["base_checkpoint"])
                     if c_hp.get("epochs"):
-                        item["epochs"] = int(c_hp["epochs"])
+                        item["epochs"] = max(1, min(int(item["epochs"]), int(c_hp["epochs"])))  # Never exceed the operator-configured epoch budget.
                     if c_hp.get("lr0"):
                         item["lr0"] = float(c_hp["lr0"])
                     if c_hp.get("optimizer"):
@@ -932,13 +1141,17 @@ class TrainingSchedulerService:
                         item["patience"] = int(c_hp["patience"])
                     if c_hp.get("cls") is not None:
                         item["cls"] = float(c_hp["cls"])
+                    if c_hp.get("cls_pw") is not None:
+                        item["cls_pw"] = float(c_hp["cls_pw"])
+                    if c_hp.get("consolidation_epochs") is not None:
+                        item["sequential_consolidation_epochs"] = int(c_hp["consolidation_epochs"])
                     if c_hp.get("mosaic") is not None:
                         item["mosaic"] = float(c_hp["mosaic"])
                     if c_hp.get("close_mosaic") is not None:
                         item["close_mosaic"] = int(c_hp["close_mosaic"])
                     if c_hp.get("val_period"):
                         shared["val_period"] = int(c_hp["val_period"])
-                    if c_cfg.get("focus_classes"):
+                    if "focus_classes" in c_cfg and isinstance(c_cfg["focus_classes"], list) and (item.get("focus_classes") or c_cfg["focus_classes"]):
                         item["focus_classes"] = list(c_cfg["focus_classes"])
 
                 with self._lock:
@@ -994,10 +1207,14 @@ class TrainingSchedulerService:
                     self._append_log_locked(f"Run {idx + 1}/{total_runs} active: job {job_id[:10]}.")
                     self._save_state_locked()
 
-                # Poll active job until terminal state OR stuck-run timeout triggers auto-stop & advance
+                # Poll active job until terminal state OR stuck-run / Copilot abort triggers auto-stop & advance
                 last_sig: tuple[Any, ...] | None = None
                 last_advance_mono = time.monotonic()
+                last_telemetry_mtime_ns: int | None = None
+                cached_live_snap: dict[str, Any] | None = None
                 stuck_triggered = False
+                copilot_aborted = False
+                copilot_abort_reason: str | None = None
 
                 while True:
                     job_doc = (
@@ -1022,7 +1239,10 @@ class TrainingSchedulerService:
                         best_pt = _extract_best_pt_from_job(full_job) if j_status == "completed" else None
                         with self._lock:
                             cur_it = self._state["active"]["items"][idx]
-                            if stuck_triggered:
+                            if copilot_aborted:
+                                cur_it["status"] = "copilot_aborted"
+                                cur_it["error"] = copilot_abort_reason or "Aborted early by Copilot due to consecutive validation degradation."
+                            elif stuck_triggered:
                                 cur_it["status"] = "stuck_stopped"
                                 cur_it["error"] = f"Auto-stopped after stalling for {self._state['active']['stuck_timeout_minutes']:g} min."
                             elif self._skip_requested:
@@ -1035,8 +1255,12 @@ class TrainingSchedulerService:
                             cur_it["best_pt"] = best_pt
                             cur_it["ended_utc"] = _utc_now_iso()
                             self._state["active"]["current_job_id"] = None
+                            done_tech = _normalize_tech_scope(item.get("technology_filter"))
                             if best_pt:
                                 self._state["active"]["last_completed_best_pt"] = best_pt
+                                self._state["active"]["last_completed_best_pt_tech"] = done_tech
+                                if done_tech is not None:
+                                    self._state["active"].setdefault("last_completed_best_pt_by_tech", {})[done_tech] = best_pt
                             self._append_log_locked(
                                 f"Run {idx + 1}/{total_runs} finished with status '{cur_it['status']}'"
                                 + (f" · saved best.pt -> {Path(best_pt).name}" if best_pt else "")
@@ -1045,21 +1269,36 @@ class TrainingSchedulerService:
                             self._save_state_locked()
                         if j_status == "completed":
                             full_res = (full_job or {}).get("result") if isinstance((full_job or {}).get("result"), dict) else {}
-                            m_series = _extract_val_map_series(full_res.get("metrics") if isinstance(full_res, dict) else None)
+                            metrics_obj = full_res.get("metrics") if isinstance(full_res, dict) else None
+                            m_series = _extract_val_map_series(metrics_obj)
                             cand_m50 = m_series[-1][1] if m_series else None
                             cand_m95 = m_series[-1][2] if m_series else None
+                            pr_series = _extract_val_pr_series(metrics_obj)
+                            cand_p = pr_series[-1][1] if pr_series else None
+                            cand_r = pr_series[-1][2] if pr_series else None
+                            cand_cw = None
+                            if isinstance(metrics_obj, dict):
+                                cand_cw = metrics_obj.get("classwise") or metrics_obj.get("per_class")
+                            if cand_cw is None and isinstance(full_res, dict):
+                                cand_cw = full_res.get("classwise")
                             c_out = self.copilot_supervisor.on_run_completed(
                                 technology=item.get("technology_filter"),
                                 candidate_best_pt=best_pt,
                                 map50=cand_m50,
                                 map50_95=cand_m95,
+                                precision=cand_p,
+                                recall=cand_r,
                                 run_name=run_name,
                                 job_id=job_id,
+                                classwise=cand_cw,
                             )
                             if c_out.get("applied"):
                                 with self._lock:
                                     if c_out.get("champion_best_pt"):
                                         self._state["active"]["last_completed_best_pt"] = c_out["champion_best_pt"]
+                                        if done_tech is not None:
+                                            self._state["active"]["last_completed_best_pt_tech"] = done_tech
+                                            self._state["active"].setdefault("last_completed_best_pt_by_tech", {})[done_tech] = c_out["champion_best_pt"]
                                     if c_out.get("transition_decision"):
                                         self._append_log_locked(f"[COPILOT] {c_out['transition_decision']['reasoning']}")
                                     if c_out.get("stop_pipeline"):
@@ -1068,11 +1307,37 @@ class TrainingSchedulerService:
                                     self._save_state_locked()
                         break
 
+                    # Fetch live_metrics at most ONCE per tick (only when telemetry mtime changes or supervisor can poll).
+                    live_snap: dict[str, Any] | None = cached_live_snap
+                    if callable(self.get_live_metrics_fn):
+                        pr_dir = (job_doc.get("progress") or {}).get("run_dir") if isinstance(job_doc.get("progress"), dict) else None
+                        cur_mtime_ns: int | None = None
+                        if isinstance(pr_dir, str) and pr_dir:
+                            t_file = Path(pr_dir) / "live_metrics.json"
+                            try:
+                                if is_regular_nonsymlink_file(t_file):
+                                    cur_mtime_ns = int(t_file.stat().st_mtime_ns)
+                            except OSError:
+                                cur_mtime_ns = None
+                        should_fetch_live = (
+                            cached_live_snap is None
+                            or cur_mtime_ns is None
+                            or cur_mtime_ns != last_telemetry_mtime_ns
+                            or self.copilot_supervisor.can_poll_now()
+                        )
+                        if should_fetch_live:
+                            try:
+                                live_snap = self.get_live_metrics_fn()
+                                cached_live_snap = live_snap if isinstance(live_snap, dict) else None
+                                last_telemetry_mtime_ns = cur_mtime_ns
+                            except Exception:
+                                logger.debug("Scheduler live metrics probe skipped", exc_info=True)
+
                     # Check progress advancement for stuck watchdog (never trigger while explicitly paused!)
                     is_paused = j_phase in {"paused", "pause_requested"} or str(
                         (job_doc.get("progress") or {}).get("pause_state") or ""
                     ).strip().lower() == "paused"
-                    sig = self._progress_signature(job_doc)
+                    sig = self._progress_signature(job_doc, live_metrics=live_snap, fetch_live_metrics=False)
                     now_m = time.monotonic()
                     if is_paused or last_sig is None or sig != last_sig:
                         last_sig = sig
@@ -1099,14 +1364,14 @@ class TrainingSchedulerService:
                                 self._save_state_locked()
                             break
 
-                    if not stuck_triggered and callable(self.get_live_metrics_fn):
+                    if not stuck_triggered and not copilot_aborted and live_snap is not None:
                         try:
-                            live_snap = self.get_live_metrics_fn()
                             c_eval = self.copilot_supervisor.evaluate_live_metrics(live_snap, job_id=job_id, run_name=run_name)
                             if c_eval.get("should_abort"):
-                                stuck_triggered = True
+                                copilot_aborted = True
+                                copilot_abort_reason = str((c_eval.get("decision") or {}).get("reasoning") or "Copilot early abort.")
                                 with self._lock:
-                                    self._append_log_locked(f"[COPILOT ABORT] {c_eval['decision']['reasoning']}")
+                                    self._append_log_locked(f"[COPILOT ABORT] {copilot_abort_reason}")
                                     self._save_state_locked()
                                 self.cancel_job_fn(job_id)
                         except Exception as exc:

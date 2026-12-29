@@ -918,6 +918,7 @@ def infer_dataset_parent_from_prepared_summary(summary: dict[str, Any] | None) -
             source_dir = Path(raw_dir).expanduser().resolve(strict=True)
             source_yaml = Path(raw_yaml).expanduser().resolve(strict=True)
         except (OSError, RuntimeError, ValueError):
+            logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/training.py:921", exc_info=True)
             continue
         if (not source_dir.is_dir() or not source_yaml.is_file()
                 or source_yaml.name.casefold() != "data.yaml" or source_yaml.parent != source_dir):
@@ -950,57 +951,6 @@ def infer_dataset_parent_from_prepared_summary(summary: dict[str, Any] | None) -
             "Select the real Datasets folder and click Scan & prepare again."
         )
     return common
-
-
-def _remove_deleted_images_from_image_lists(
-    config: dict[str, Any], root: Path, removed_images: Iterable[str], yaml_path: Path
-) -> int:
-    """Remove migrated-away image paths from train/val .txt lists, backing up each list."""
-    removed = {str(Path(item).expanduser().resolve()).casefold() for item in removed_images}
-    if not removed:
-        return 0
-    changed = 0
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
-    backup_root = yaml_path.parent / "_label_backups" / stamp / "image_lists"
-    for key in ("train", "val"):
-        entries = config.get(key)
-        for raw in (entries if isinstance(entries, list) else [entries]):
-            if raw in (None, ""):
-                continue
-            list_path = _resolve_entry(str(raw), root)
-            if not list_path.is_file() or list_path.suffix.lower() != ".txt":
-                continue
-            try:
-                original = list_path.read_text(encoding="utf-8-sig")
-            except OSError as exc:
-                raise TrainingDataError(f"Cannot update image-list file after boundary cleanup: {list_path}: {exc}") from exc
-            kept: list[str] = []
-            removed_any = False
-            for line in original.splitlines():
-                clean = line.strip()
-                if not clean or clean.startswith("#"):
-                    kept.append(line)
-                    continue
-                item = Path(clean).expanduser()
-                image_path = (item if item.is_absolute() else root / item).resolve()
-                if str(image_path).casefold() in removed:
-                    removed_any = True
-                else:
-                    kept.append(line)
-            if removed_any:
-                try:
-                    relative = list_path.resolve().relative_to(yaml_path.parent.resolve())
-                except ValueError:
-                    relative = Path("external") / list_path.name
-                backup = backup_root / relative
-                backup.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(list_path, backup)
-                temporary = list_path.with_name(list_path.name + ".cleanup.tmp")
-                body = "\n".join(kept)
-                temporary.write_text(body + ("\n" if original.endswith(("\n", "\r")) else ""), encoding="utf-8")
-                temporary.replace(list_path)
-                changed += 1
-    return changed
 
 
 def _known_absent_indices(config: dict[str, Any], names: list[str], yaml_path: Path) -> list[int]:
@@ -1064,6 +1014,7 @@ def _source_module_type(config: dict[str, Any], yaml_path: Path) -> str:
         try:
             candidate = normalize_module_type(parent.name, allow_mixed=True)
         except ValueError:
+            logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/training.py:1067", exc_info=True)
             continue
         if candidate in {"crystalline_silicon", "thin_film", "mixed"}:
             inferred.add(candidate)
@@ -1095,6 +1046,7 @@ def _source_module_type(config: dict[str, Any], yaml_path: Path) -> str:
 
 
 def folder_supervision_group_id(module_type: str, active_classes: list[int] | tuple[int, ...], absent_classes: list[int] | tuple[int, ...] = (), negative_weight: float = 1.0) -> str:
+    """Execute folder supervision group id."""
     normalized_type = normalize_module_type(module_type, allow_mixed=False)
     material = f"{normalized_type}|" + ",".join(str(int(item)) for item in sorted(set(int(x) for x in active_classes)))
     if absent_classes:
@@ -1121,11 +1073,8 @@ def _cached_quick_fingerprint(image_path_str: str, mtime_ns: int, size_bytes: in
 
 @lru_cache(maxsize=65536)
 def _cached_file_sha256(image_path_str: str, mtime_ns: int, size_bytes: int) -> str:
-    hasher = hashlib.sha256()
-    with open(image_path_str, "rb") as image_handle:
-        for chunk in iter(lambda: image_handle.read(1024 * 1024), b""):
-            hasher.update(chunk)
-    return hasher.hexdigest()
+    from .core.hashing import sha256_file
+    return sha256_file(image_path_str)
 
 
 @lru_cache(maxsize=65536)
@@ -1181,8 +1130,8 @@ def _canonical_obb_box_signature(raw_line: str) -> tuple[str, str] | None:
 @lru_cache(maxsize=1)
 def _cached_legacy_class_names() -> list[str]:
     """Load legacy v1 taxonomy names once per process instead of re-reading classes_v1.json per folder."""
-    from .config import DEFAULT_CLASSES_PATH, load_class_map
-    legacy_map = load_class_map(DEFAULT_CLASSES_PATH.with_name("classes_v1.json"))
+    from .config import DEFAULT_CLASSES_PATH, load_class_map, load_legacy_v1_class_map
+    legacy_map = load_legacy_v1_class_map()
     return [legacy_map.model_by_index[i]["name"] for i in range(len(legacy_map.model_by_index))]
 
 
@@ -1746,8 +1695,300 @@ def _split_negative_records_by_source_folder(
         )
     return training, validation, warnings
 
+def _filter_tech_yaml_stage(
+    y_path: Path,
+    *,
+    extra_yaml_set: set[Path],
+    technology_filter: str,
+) -> Path | None:
+    """Filter a candidate dataset YAML by technology using fast scalar header peeking."""
+    peek = _fast_peek_yaml_metadata(y_path)
+    is_extra = y_path in extra_yaml_set
+    need_full = bool(peek.get("module_type_complex")) or (is_extra and bool(peek.get("training_only_complex")))
+    if need_full:
+        y_cfg = _safe_yaml_load(y_path)
+    else:
+        y_cfg = {
+            "module_type": peek.get("module_type"),
+            "training_only": bool(peek.get("training_only")),
+        }
+    if is_extra and not bool(y_cfg.get("training_only", False)):
+        raise TrainingDataError(
+            f"Additional source {y_path} is not marked training_only: true. "
+            "Only reviewer-derived training-only datasets can use this input."
+        )
+    return y_path if _source_module_type(y_cfg, y_path) == technology_filter else None
+
+
+def _negative_conflicts_technology_stage(sample_dict: dict[str, str], active_filter: str) -> bool:
+    """Return True when a negative sample's path ancestry explicitly belongs to the opposite PV technology."""
+    if active_filter not in {"crystalline_silicon", "thin_film"}:
+        return False
+    for raw_p in (sample_dict.get("source"), sample_dict.get("path")):
+        if not raw_p:
+            continue
+        for part in Path(str(raw_p)).parts:
+            try:
+                part_tech = normalize_module_type(part, allow_mixed=False)
+            except ValueError:
+                logging.getLogger(__name__).debug("Non-technology path token skipped during negative filter", exc_info=True)
+                continue
+            if part_tech in {"crystalline_silicon", "thin_film"} and part_tech != active_filter:
+                return True
+    return False
+
+
+def _run_parallel_stat_hash_stage(
+    fn: Callable[[str, int, int], str],
+    rows: list[tuple[Path, int, int]],
+) -> list[tuple[Path, int, int, str]]:
+    """Run a stat-keyed fingerprint or SHA-256 helper across file rows using a bounded thread pool."""
+    if not rows:
+        return []
+    workers = min(len(rows), min(8, max(1, os.cpu_count() or 4)))
+    if workers <= 1:
+        return [(r[0], r[1], r[2], fn(str(r[0]), r[1], r[2])) for r in rows]
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return list(pool.map(lambda r: (r[0], r[1], r[2], fn(str(r[0]), r[1], r[2])), rows))
+
+
+def _read_canonical_box_map_stage(img_p: Path) -> dict[str, str]:
+    """Parse canonical OBB box signatures for an image's paired label file."""
+    lbl_p = _image_label_path(img_p)
+    if not lbl_p.is_file():
+        return {}
+    out_boxes: dict[str, str] = {}
+    try:
+        for raw_ln in lbl_p.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+            parsed = _canonical_obb_box_signature(raw_ln)
+            if parsed is not None and parsed[0] not in out_boxes:
+                out_boxes[parsed[0]] = parsed[1]
+    except OSError:
+        logging.getLogger(__name__).debug("Could not read label file during content dedup: %s", lbl_p)
+    return out_boxes
+
+
+def _dedup_or_merge_split_by_content_stage(
+    split_list: list[Path],
+    stat_rows: list[tuple[Path, int, int]],
+    split_name: str,
+    *,
+    neg_staged_set: set[Path],
+    merged_dir: Path,
+    canonical_names: list[str],
+    image_groups: dict[str, str],
+    group_masks: dict[str, list[int]],
+    group_absent_masks: dict[str, list[int]],
+    group_labels: dict[str, list[str]],
+    group_module_types: dict[str, str],
+    skipped_duplicate_images: list[dict[str, str]],
+    consolidated_per_image_counts: dict[Path, tuple[tuple[int, int], ...]],
+) -> tuple[list[Path], int, int, int, int]:
+    """Deduplicate byte-identical split images (keep latest) or merge distinct reviewed OBB labels on shared tiles."""
+    by_size: dict[int, list[tuple[Path, int, int]]] = {}
+    for row in stat_rows:
+        by_size.setdefault(row[2], []).append(row)
+    multi_size_rows = [row for grp in by_size.values() if len(grp) > 1 for row in grp]
+    if not multi_size_rows:
+        return split_list, 0, 0, 0, 0
+    fp_rows = _run_parallel_stat_hash_stage(_cached_quick_fingerprint, multi_size_rows)
+    by_fp: dict[str, list[tuple[Path, int, int]]] = {}
+    for p_item, m_ns, sz_b, fp in fp_rows:
+        by_fp.setdefault(fp, []).append((p_item, m_ns, sz_b))
+    multi_fp_rows = [row for grp in by_fp.values() if len(grp) > 1 for row in grp]
+    if not multi_fp_rows:
+        return split_list, 0, 0, 0, 0
+    hashed_rows = _run_parallel_stat_hash_stage(_cached_file_sha256, multi_fp_rows)
+    by_digest: dict[str, list[Path]] = {}
+    mtime_by_path: dict[Path, int] = {}
+    for p_item, m_ns, _s, dig in hashed_rows:
+        eff_mtime = int(m_ns)
+        try:
+            lbl_c = _image_label_path(p_item)
+            if lbl_c.is_file():
+                eff_mtime = max(eff_mtime, int(lbl_c.stat().st_mtime_ns))
+        except OSError:
+            logging.getLogger(__name__).debug("Label mtime stat skipped for %s", p_item)
+        mtime_by_path[p_item] = eff_mtime
+        lst = by_digest.setdefault(dig, [])
+        if p_item not in lst:
+            lst.append(p_item)
+
+    multiplicity_by_path: dict[Path, int] = {}
+    for p_orig in split_list:
+        multiplicity_by_path[p_orig] = multiplicity_by_path.get(p_orig, 0) + 1
+
+    replacement_for_primary: dict[Path, tuple[Path, int]] = {}
+    drop_paths: set[Path] = set()
+    true_duplicates_dropped = 0
+    neg_dups_skipped = 0
+    multibox_tiles_added = 0
+    feedback_boxes_merged_added = 0
+
+    for dig, group_paths in by_digest.items():
+        if len(group_paths) <= 1:
+            continue
+        pos_paths = [gp for gp in group_paths if gp not in neg_staged_set]
+        neg_paths_in_grp = [gp for gp in group_paths if gp in neg_staged_set]
+        if pos_paths and neg_paths_in_grp:
+            # Positive annotations always win over contradictory empty negative copies of the exact same image bytes
+            for np_drop in neg_paths_in_grp:
+                drop_paths.add(np_drop)
+                neg_dups_skipped += 1
+            if len(pos_paths) == 1:
+                continue
+            group_paths = pos_paths
+
+        # HR-98-DEDUP-KEEP-LATEST: Prefer non-grayscale mirror, then keep the LATEST copy (highest mtime_ns)
+        # when exact identical duplicates exist across folders.
+        ordered_grp = sorted(
+            group_paths,
+            key=lambda gp: (
+                1 if gp.stem.casefold().endswith("_gray") else 0,
+                -mtime_by_path.get(gp, 0),
+                str(gp).casefold(),
+            ),
+        )
+        primary_path = ordered_grp[0]
+        box_maps = {gp: _read_canonical_box_map_stage(gp) for gp in ordered_grp}
+        primary_sigs = set(box_maps[primary_path].keys())
+        merged_boxes: dict[str, str] = {}
+        for gp in ordered_grp:
+            for b_sig, b_line in box_maps[gp].items():
+                if b_sig not in merged_boxes:
+                    merged_boxes[b_sig] = b_line
+
+        primary_gid = image_groups.get(_path_key(primary_path))
+        primary_act = tuple(sorted(int(x) for x in group_masks.get(primary_gid, ()))) if primary_gid else ()
+        primary_abs = tuple(sorted(int(x) for x in group_absent_masks.get(primary_gid, ()))) if primary_gid else ()
+        all_identical_labels = all(set(box_maps[gp].keys()) == primary_sigs for gp in ordered_grp[1:])
+        all_identical_masks = all(
+            (
+                tuple(sorted(int(x) for x in group_masks.get(image_groups.get(_path_key(gp), ""), ()))) == primary_act
+                and tuple(sorted(int(x) for x in group_absent_masks.get(image_groups.get(_path_key(gp), ""), ()))) == primary_abs
+            )
+            for gp in ordered_grp[1:]
+        )
+        max_mult = max(multiplicity_by_path.get(gp, 1) for gp in ordered_grp)
+
+        if all_identical_labels and all_identical_masks:
+            for gp in ordered_grp[1:]:
+                drop_paths.add(gp)
+                true_duplicates_dropped += 1
+                if len(skipped_duplicate_images) < 50:
+                    skipped_duplicate_images.append({
+                        "skipped_path": str(gp),
+                        "kept_path": str(primary_path),
+                        "reason": f"duplicate_content_in_{split_name}_split",
+                    })
+            if max_mult > multiplicity_by_path.get(primary_path, 1):
+                replacement_for_primary[primary_path] = (primary_path, max_mult)
+            continue
+
+        # HR-79-DEDUP-FEEDBACK-MERGE: Stage consolidated image + unioned OBB label file + unioned supervision mask.
+        cons_root = merged_dir / "consolidated_feedback" / split_name
+        cons_img_dir = cons_root / "images"
+        cons_lbl_dir = cons_root / "labels"
+        cons_img_dir.mkdir(parents=True, exist_ok=True)
+        cons_lbl_dir.mkdir(parents=True, exist_ok=True)
+        safe_st = re.sub(r"[^A-Za-z0-9._-]+", "_", primary_path.stem)[:64] or "tile"
+        cons_stem = f"{dig[:16]}_{safe_st}"
+        cons_img_path = cons_img_dir / f"{cons_stem}{primary_path.suffix.lower()}"
+        cons_lbl_path = cons_lbl_dir / f"{cons_stem}.txt"
+        if not cons_img_path.exists():
+            try:
+                os.link(primary_path, cons_img_path)
+            except OSError:
+                shutil.copy2(primary_path, cons_img_path)
+        merged_lines_list = list(merged_boxes.values())
+        cons_lbl_path.write_text(("\n".join(merged_lines_list) + "\n") if merged_lines_list else "", encoding="utf-8")
+
+        cls_hist: dict[int, int] = {}
+        for ln_m in merged_lines_list:
+            c_i = int(ln_m.split()[0])
+            cls_hist[c_i] = cls_hist.get(c_i, 0) + 1
+        consolidated_per_image_counts[cons_img_path] = tuple(sorted(cls_hist.items()))
+
+        union_active: set[int] = set(cls_hist.keys())
+        contrib_absent_sets: list[set[int]] = []
+        resolved_mod_type = "other"
+        for gp in ordered_grp:
+            gid_g = image_groups.get(_path_key(gp))
+            if gid_g:
+                union_active.update(int(x) for x in group_masks.get(gid_g, ()))
+                contrib_absent_sets.append({int(x) for x in group_absent_masks.get(gid_g, ())})
+                mt_g = str(group_module_types.get(gid_g) or "other")
+                if mt_g in {"crystalline_silicon", "thin_film"} and resolved_mod_type == "other":
+                    resolved_mod_type = mt_g
+        inter_absent = sorted((set.intersection(*contrib_absent_sets) if contrib_absent_sets else set()) - set(cls_hist.keys()))
+        active_sorted = sorted(union_active | set(inter_absent))
+        merged_gid = folder_supervision_group_id(resolved_mod_type, active_sorted, inter_absent)
+        group_masks[merged_gid] = active_sorted
+        group_absent_masks[merged_gid] = inter_absent
+        group_labels[merged_gid] = [canonical_names[idx_c] for idx_c in active_sorted if 0 <= idx_c < len(canonical_names)]
+        group_module_types[merged_gid] = resolved_mod_type
+        image_groups[_path_key(cons_img_path)] = merged_gid
+
+        for gp in ordered_grp[1:]:
+            drop_paths.add(gp)
+        replacement_for_primary[primary_path] = (cons_img_path, max_mult)
+        multibox_tiles_added += 1
+        feedback_boxes_merged_added += len(merged_lines_list)
+
+    if not drop_paths and not replacement_for_primary:
+        return split_list, 0, neg_dups_skipped, multibox_tiles_added, feedback_boxes_merged_added
+    rebuilt: list[Path] = []
+    emitted_primaries: set[Path] = set()
+    for p_orig in split_list:
+        if p_orig in drop_paths:
+            continue
+        if p_orig in replacement_for_primary:
+            if p_orig not in emitted_primaries:
+                emitted_primaries.add(p_orig)
+                rep_path, rep_mult = replacement_for_primary[p_orig]
+                rebuilt.extend([rep_path] * rep_mult)
+            continue
+        rebuilt.append(p_orig)
+    return rebuilt, true_duplicates_dropped, neg_dups_skipped, multibox_tiles_added, feedback_boxes_merged_added
+
+
+def _accumulate_split_counts_stage(
+    split_imgs: list[Path],
+    *,
+    cached_counts_by_img: dict[Path, tuple[tuple[int, int], ...]],
+    canonical_names: list[str],
+) -> tuple[dict[str, int], dict[str, int]]:
+    """Aggregate per-class instance counts by class name and numeric index for a prepared split."""
+    acc_by_name: dict[str, int] = {}
+    acc_by_id: dict[str, int] = {}
+    for _img_path in split_imgs:
+        pairs = cached_counts_by_img.get(_img_path)
+        if pairs is None:
+            _lbl_path = _image_label_path(_img_path)
+            if not _lbl_path.is_file():
+                continue
+            try:
+                _st = _lbl_path.stat()
+                if _st.st_size == 0:
+                    continue
+                pairs = _validate_and_count_single_obb_label(
+                    str(_lbl_path), int(_st.st_mtime_ns), int(_st.st_size), len(canonical_names)
+                )
+            except (OSError, ValueError, TrainingDataError):
+                logging.getLogger(__name__).debug("Skipped unreadable label file during split count accumulation", exc_info=True)
+                continue
+        for _cidx, _cnt in pairs:
+            if 0 <= _cidx < len(canonical_names):
+                _cname = canonical_names[_cidx]
+                _cid_key = str(int(_cidx))
+                acc_by_name[_cname] = acc_by_name.get(_cname, 0) + int(_cnt)
+                acc_by_id[_cid_key] = acc_by_id.get(_cid_key, 0) + int(_cnt)
+    return acc_by_name, acc_by_id
+
+
 def prepare_virtual_dataset(
-    parent_dir: str | Path,
+    parent_dir: str | Path | None,
     output_root: str | Path,
     *,
     validation_fraction: float = 0.2,
@@ -1759,6 +2000,7 @@ def prepare_virtual_dataset(
     training_only_yamls: list[str | Path] | None = None,
     expected_dataset_yamls: list[str] | None = None,
     include_grayscale_mirrors: bool = False,
+    feedback_only_training: bool = False,
     progress_callback: Callable[[str, str], None] | None = None,
 ) -> dict[str, Any]:
     """Create path lists and a YOLO YAML while preserving positive source datasets.
@@ -1784,13 +2026,25 @@ def prepare_virtual_dataset(
         raise TrainingDataError("Validation fraction must be between 0.05 and 0.50")
     if split_strategy not in {"image", "source_folder", "testing_dataset"}:
         raise TrainingDataError("Split strategy must be 'image', 'source_folder', or 'testing_dataset'")
-    parent = Path(parent_dir).expanduser().resolve()
-    _emit_progress("discover", f"Discovering dataset folders under {parent}…")
-    if include_grayscale_mirrors:
-        yaml_files, discovered_mirror_yamls = _discover_dataset_and_mirror_yamls(parent)
-    else:
-        yaml_files = discover_dataset_yamls(parent)
+    if feedback_only_training:
+        parent = (
+            Path(parent_dir).expanduser().resolve()
+            if (parent_dir is not None and str(parent_dir).strip())
+            else (Path(output_root).expanduser().resolve() / "_harvested_feedback_only")
+        )
+        _emit_progress("discover", "Preparing harvested-feedback-only training dataset (no parent dataset folder scan)…")
+        yaml_files = []
         discovered_mirror_yamls = []
+    else:
+        if parent_dir is None or not str(parent_dir).strip():
+            raise TrainingDataError("Provide a dataset parent folder or enable feedback_only_training.")
+        parent = Path(parent_dir).expanduser().resolve()
+        _emit_progress("discover", f"Discovering dataset folders under {parent}…")
+        if include_grayscale_mirrors:
+            yaml_files, discovered_mirror_yamls = _discover_dataset_and_mirror_yamls(parent)
+        else:
+            yaml_files = discover_dataset_yamls(parent)
+            discovered_mirror_yamls = []
     if expected_dataset_yamls is not None:
         try:
             expected = {Path(value).expanduser().resolve(strict=True) for value in expected_dataset_yamls}
@@ -1810,6 +2064,12 @@ def prepare_virtual_dataset(
             extra_yaml_files.append(candidate)
     yaml_files = list(yaml_files) + extra_yaml_files
     if not yaml_files:
+        if feedback_only_training:
+            raise TrainingDataError(
+                "Train with ONLY Harvested Feedback is enabled, but no harvested feedback datasets "
+                "(1.0× Confirmed TP or 2.0× Missed Issues) have been saved yet. "
+                "Harvest feedback from Detect & Review or Batch GeoJSON comparison first."
+            )
         raise TrainingDataError(f"No data.yaml files were found inside: {parent}")
 
     validation_yaml_files: list[Path] = []
@@ -1890,23 +2150,9 @@ def prepare_virtual_dataset(
         _emit_progress("filter_tech", f"Filtering {total_filter_n:,} dataset(s) for technology '{technology_filter}'…")
 
         def _filter_tech_yaml(y_path: Path) -> Path | None:
-            # HR-95: Fast scalar header peek avoids 8,500+ pure-Python PyYAML parses contending on the GIL!
-            peek = _fast_peek_yaml_metadata(y_path)
-            is_extra = y_path in extra_yaml_set
-            need_full = bool(peek.get("module_type_complex")) or (is_extra and bool(peek.get("training_only_complex")))
-            if need_full:
-                y_cfg = _safe_yaml_load(y_path)
-            else:
-                y_cfg = {
-                    "module_type": peek.get("module_type"),
-                    "training_only": bool(peek.get("training_only")),
-                }
-            if is_extra and not bool(y_cfg.get("training_only", False)):
-                raise TrainingDataError(
-                    f"Additional source {y_path} is not marked training_only: true. "
-                    "Only reviewer-derived training-only datasets can use this input."
-                )
-            return y_path if _source_module_type(y_cfg, y_path) == technology_filter else None
+            return _filter_tech_yaml_stage(
+                y_path, extra_yaml_set=extra_yaml_set, technology_filter=technology_filter
+            )
 
         filter_workers = min(total_filter_n, min(8, max(1, os.cpu_count() or 4)))
         last_ft_emit = _time_mod.monotonic()
@@ -2020,6 +2266,11 @@ def prepare_virtual_dataset(
                 f"Additional source {source['yaml_path']} is not marked training_only: true. "
                 "Only reviewer-derived training-only datasets can use this input."
             )
+    if feedback_only_training and split_strategy != "testing_dataset":
+        for source in sources:
+            if source["yaml_path"] in extra_set:
+                source["_feedback_only_splittable"] = True
+                source["training_only"] = False
     from .config import validate_class_names
     for source in sources:
         try:
@@ -2125,7 +2376,35 @@ def prepare_virtual_dataset(
     # Choose held-out folders only after all class occurrences are known.
     source_split_details: dict[str, Any] = {}
     validation_source_indices: set[int] = set()
-    if split_strategy == "source_folder":
+    feedback_only_pooled_val_paths: set[Path] = set()
+    feedback_only_single_image_fallback = False
+    if feedback_only_training and split_strategy != "testing_dataset":
+        if split_strategy == "source_folder":
+            try:
+                validation_source_indices, source_split_details = _select_validation_source_folders(
+                    sources, unique_source_images, validation_fraction, int(seed)
+                )
+            except TrainingDataError:
+                validation_source_indices, source_split_details = set(), {
+                    "selected_validation_folders": 0,
+                    "requested_validation_folders": 0,
+                    "warnings": ["Harvested feedback folders could not form a whole-folder holdout; falling back to pooled image-level split."],
+                }
+        if split_strategy == "image" or not validation_source_indices:
+            pooled_fb_imgs = [
+                img
+                for idx_fb, src_fb in enumerate(sources)
+                if src_fb.get("_feedback_only_splittable", False)
+                for img in unique_source_images[idx_fb]
+            ]
+            if len(pooled_fb_imgs) >= 2:
+                shuf_fb = list(pooled_fb_imgs)
+                rng.shuffle(shuf_fb)
+                fb_val_n = min(len(shuf_fb) - 1, max(1, int(round(len(shuf_fb) * validation_fraction))))
+                feedback_only_pooled_val_paths = set(shuf_fb[:fb_val_n])
+            elif len(pooled_fb_imgs) == 1:
+                feedback_only_single_image_fallback = True
+    elif split_strategy == "source_folder":
         validation_source_indices, source_split_details = _select_validation_source_folders(
             sources, unique_source_images, validation_fraction, int(seed)
         )
@@ -2227,6 +2506,15 @@ def prepare_virtual_dataset(
             # They can never leak into validation metrics under either split strategy.
             training, validation = list(images), []
             split_label = "training-only"
+        elif feedback_only_training and source.get("_feedback_only_splittable", False) and (feedback_only_pooled_val_paths or feedback_only_single_image_fallback):
+            if feedback_only_single_image_fallback:
+                training = list(images)
+                validation = list(images)
+                split_label = "feedback-only (single-tile self-val)"
+            else:
+                validation = [img for img in images if img in feedback_only_pooled_val_paths]
+                training = [img for img in images if img not in feedback_only_pooled_val_paths]
+                split_label = "feedback-only (pooled split)"
         elif split_strategy == "image":
             # Preserve the original per-folder image-level split behaviour.
             if len(images) < 2:
@@ -2316,24 +2604,19 @@ def prepare_virtual_dataset(
     positive_paths = {str(item).casefold() for item in globally_seen}
     positive_hashes: set[str] = set()
     duplicate_negative_images_skipped = 0
+    from .dataset_stat_cache import get_shared_dataset_stat_cache
+    _stat_cache_home = Path(os.environ.get("SOLARPV_APP_HOME") or Path(output_root).expanduser().resolve())
+    _shared_stat_cache = get_shared_dataset_stat_cache(_stat_cache_home)
+
     def _hash_image_file(img_p: Path) -> str:
-        st = img_p.stat()
-        return _cached_file_sha256(str(img_p), int(st.st_mtime_ns), int(st.st_size))
+        try:
+            return _shared_stat_cache.get_or_compute_sha256(img_p)
+        except OSError:
+            st = img_p.stat()
+            return _cached_file_sha256(str(img_p), int(st.st_mtime_ns), int(st.st_size))
 
     def _negative_conflicts_technology(sample_dict: dict[str, str], active_filter: str) -> bool:
-        if active_filter not in {"crystalline_silicon", "thin_film"}:
-            return False
-        for raw_p in (sample_dict.get("source"), sample_dict.get("path")):
-            if not raw_p:
-                continue
-            for part in Path(str(raw_p)).parts:
-                try:
-                    part_tech = normalize_module_type(part, allow_mixed=False)
-                except ValueError:
-                    continue
-                if part_tech in {"crystalline_silicon", "thin_film"} and part_tech != active_filter:
-                    return True
-        return False
+        return _negative_conflicts_technology_stage(sample_dict, active_filter)
 
     resolved_negative_candidates: list[tuple[dict[str, str], Path, int]] = []
     negative_candidate_sizes: set[int] = set()
@@ -2423,6 +2706,23 @@ def prepare_virtual_dataset(
             "sha256": digest,
         })
 
+    # Section 15.2 recall-recovery guard: cap pure-background/hard-negative tiles at <=10% on full training runs (>=50 positive tiles)
+    # unless overridden via SOLARPV_MAX_NEG_TILE_FRACTION (0 disables cap). Small unit fixtures (<50 positives) remain unaffected.
+    negative_cap_trimmed_count = 0
+    if negative_records and len(train_images) >= 50:
+        raw_cap_frac = os.environ.get("SOLARPV_MAX_NEG_TILE_FRACTION", "0.10").strip()
+        try:
+            cap_frac = float(raw_cap_frac) if raw_cap_frac else 0.10
+        except ValueError:
+            cap_frac = 0.10
+        if cap_frac > 0.0:
+            from .recall_recovery import cap_hard_negative_tile_count
+            allowed_neg = cap_hard_negative_tile_count(len(train_images), len(negative_records), max_fraction=cap_frac)
+            if 0 < allowed_neg < len(negative_records):
+                negative_cap_trimmed_count = len(negative_records) - allowed_neg
+                negative_records = negative_records[:allowed_neg]
+
+    _shared_stat_cache.flush()
     out_base = Path(output_root).expanduser().resolve()
     # Curated negatives are copied into the temporary virtual dataset. Estimate
     # those copies before creating output folders so low-disk failures are early
@@ -2556,14 +2856,7 @@ def prepare_virtual_dataset(
     _emit_progress("dedup", f"Checking cross-split & within-split duplicates ({len(train_images):,} train / {len(val_images):,} val)…")
     # HR-91-FAST-SCAN-V3: Run 3-stage content dedup cascade
     # (exact byte size -> 8 KiB head+tail fingerprint -> full SHA-256 only on true fingerprint matches).
-    def _run_parallel(fn, rows: list[tuple[Path, int, int]]) -> list[tuple[Path, int, int, str]]:
-        if not rows:
-            return []
-        workers = min(len(rows), min(8, max(1, os.cpu_count() or 4)))
-        if workers <= 1:
-            return [(r[0], r[1], r[2], fn(str(r[0]), r[1], r[2])) for r in rows]
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            return list(pool.map(lambda r: (r[0], r[1], r[2], fn(str(r[0]), r[1], r[2])), rows))
+    _run_parallel = _run_parallel_stat_hash_stage
 
     # Defensive sweep for any newly staged image so zero blank NoData tiles ever reach SHA-256 comparison.
     late_blank_paths: set[Path] = set()
@@ -2604,7 +2897,7 @@ def prepare_virtual_dataset(
                 shared_sizes.add(row[2])
 
     leaked_train_paths: set[Path] = set()
-    if shared_sizes:
+    if shared_sizes and not feedback_only_single_image_fallback:
         val_collision_candidates = [row for row in val_stat_rows if row[2] in shared_sizes]
         val_fps = _run_parallel(_cached_quick_fingerprint, val_collision_candidates)
         train_fps = _run_parallel(_cached_quick_fingerprint, train_collision_candidates)
@@ -2639,192 +2932,31 @@ def prepare_virtual_dataset(
     consolidated_per_image_counts: dict[Path, tuple[tuple[int, int], ...]] = {}
     neg_staged_set = set(negative_train_images) | set(negative_val_images)
 
-    def _read_canonical_box_map(img_p: Path) -> dict[str, str]:
-        lbl_p = _image_label_path(img_p)
-        if not lbl_p.is_file():
-            return {}
-        out_boxes: dict[str, str] = {}
-        try:
-            for raw_ln in lbl_p.read_text(encoding="utf-8-sig", errors="replace").splitlines():
-                parsed = _canonical_obb_box_signature(raw_ln)
-                if parsed is not None and parsed[0] not in out_boxes:
-                    out_boxes[parsed[0]] = parsed[1]
-        except OSError:
-            logging.getLogger(__name__).debug("Could not read label file during content dedup: %s", lbl_p)
-        return out_boxes
-
     def _dedup_or_merge_split_by_content(
         split_list: list[Path],
         stat_rows: list[tuple[Path, int, int]],
         split_name: str,
     ) -> tuple[list[Path], int]:
         nonlocal consolidated_multibox_tiles, consolidated_feedback_boxes_merged, duplicate_negative_images_skipped
-        by_size: dict[int, list[tuple[Path, int, int]]] = {}
-        for row in stat_rows:
-            by_size.setdefault(row[2], []).append(row)
-        multi_size_rows = [row for grp in by_size.values() if len(grp) > 1 for row in grp]
-        if not multi_size_rows:
-            return split_list, 0
-        fp_rows = _run_parallel(_cached_quick_fingerprint, multi_size_rows)
-        by_fp: dict[str, list[tuple[Path, int, int]]] = {}
-        for p_item, m_ns, sz_b, fp in fp_rows:
-            by_fp.setdefault(fp, []).append((p_item, m_ns, sz_b))
-        multi_fp_rows = [row for grp in by_fp.values() if len(grp) > 1 for row in grp]
-        if not multi_fp_rows:
-            return split_list, 0
-        hashed_rows = _run_parallel(_cached_file_sha256, multi_fp_rows)
-        by_digest: dict[str, list[Path]] = {}
-        mtime_by_path: dict[Path, int] = {}
-        for p_item, m_ns, _s, dig in hashed_rows:
-            eff_mtime = int(m_ns)
-            try:
-                lbl_c = _image_label_path(p_item)
-                if lbl_c.is_file():
-                    eff_mtime = max(eff_mtime, int(lbl_c.stat().st_mtime_ns))
-            except OSError:
-                logging.getLogger(__name__).debug("Label mtime stat skipped for %s", p_item)
-            mtime_by_path[p_item] = eff_mtime
-            lst = by_digest.setdefault(dig, [])
-            if p_item not in lst:
-                lst.append(p_item)
-
-        multiplicity_by_path: dict[Path, int] = {}
-        for p_orig in split_list:
-            multiplicity_by_path[p_orig] = multiplicity_by_path.get(p_orig, 0) + 1
-
-        replacement_for_primary: dict[Path, tuple[Path, int]] = {}
-        drop_paths: set[Path] = set()
-        true_duplicates_dropped = 0
-
-        for dig, group_paths in by_digest.items():
-            if len(group_paths) <= 1:
-                continue
-            pos_paths = [gp for gp in group_paths if gp not in neg_staged_set]
-            neg_paths_in_grp = [gp for gp in group_paths if gp in neg_staged_set]
-            if pos_paths and neg_paths_in_grp:
-                # Positive annotations always win over contradictory empty negative copies of the exact same image bytes
-                for np_drop in neg_paths_in_grp:
-                    drop_paths.add(np_drop)
-                    duplicate_negative_images_skipped += 1
-                if len(pos_paths) == 1:
-                    continue
-                group_paths = pos_paths
-
-            # HR-98-DEDUP-KEEP-LATEST: Prefer non-grayscale mirror, then keep the LATEST copy (highest mtime_ns)
-            # when exact identical duplicates exist across folders.
-            ordered_grp = sorted(
-                group_paths,
-                key=lambda gp: (
-                    1 if gp.stem.casefold().endswith("_gray") else 0,
-                    -mtime_by_path.get(gp, 0),
-                    str(gp).casefold(),
-                ),
-            )
-            primary_path = ordered_grp[0]
-            box_maps = {gp: _read_canonical_box_map(gp) for gp in ordered_grp}
-            primary_sigs = set(box_maps[primary_path].keys())
-            merged_boxes: dict[str, str] = {}
-            for gp in ordered_grp:
-                for b_sig, b_line in box_maps[gp].items():
-                    if b_sig not in merged_boxes:
-                        merged_boxes[b_sig] = b_line
-
-            # Check whether all paths carry the exact same OBB boxes AND same supervision active/absent masks
-            primary_gid = image_groups.get(_path_key(primary_path))
-            primary_act = tuple(sorted(int(x) for x in group_masks.get(primary_gid, ()))) if primary_gid else ()
-            primary_abs = tuple(sorted(int(x) for x in group_absent_masks.get(primary_gid, ()))) if primary_gid else ()
-            all_identical_labels = all(set(box_maps[gp].keys()) == primary_sigs for gp in ordered_grp[1:])
-            all_identical_masks = all(
-                (
-                    tuple(sorted(int(x) for x in group_masks.get(image_groups.get(_path_key(gp), ""), ()))) == primary_act
-                    and tuple(sorted(int(x) for x in group_absent_masks.get(image_groups.get(_path_key(gp), ""), ()))) == primary_abs
-                )
-                for gp in ordered_grp[1:]
-            )
-            max_mult = max(multiplicity_by_path.get(gp, 1) for gp in ordered_grp)
-
-            if all_identical_labels and all_identical_masks:
-                # Genuine byte + label duplicate (e.g. copied dataset folder or byte-identical _gray mirror)
-                for gp in ordered_grp[1:]:
-                    drop_paths.add(gp)
-                    true_duplicates_dropped += 1
-                    if len(skipped_duplicate_images) < 50:
-                        skipped_duplicate_images.append({
-                            "skipped_path": str(gp),
-                            "kept_path": str(primary_path),
-                            "reason": f"duplicate_content_in_{split_name}_split",
-                        })
-                if max_mult > multiplicity_by_path.get(primary_path, 1):
-                    replacement_for_primary[primary_path] = (primary_path, max_mult)
-                continue
-
-            # HR-79-DEDUP-FEEDBACK-MERGE: Multiple reviewed feedback boxes (or complementary class labels) share one tile!
-            # Stage a consolidated image + unioned OBB label file + unioned supervision mask so ZERO reviewed boxes are lost!
-            cons_root = merged_dir / "consolidated_feedback" / split_name
-            cons_img_dir = cons_root / "images"
-            cons_lbl_dir = cons_root / "labels"
-            cons_img_dir.mkdir(parents=True, exist_ok=True)
-            cons_lbl_dir.mkdir(parents=True, exist_ok=True)
-            safe_st = re.sub(r"[^A-Za-z0-9._-]+", "_", primary_path.stem)[:64] or "tile"
-            cons_stem = f"{dig[:16]}_{safe_st}"
-            cons_img_path = cons_img_dir / f"{cons_stem}{primary_path.suffix.lower()}"
-            cons_lbl_path = cons_lbl_dir / f"{cons_stem}.txt"
-            if not cons_img_path.exists():
-                try:
-                    os.link(primary_path, cons_img_path)
-                except OSError:
-                    shutil.copy2(primary_path, cons_img_path)
-            merged_lines_list = list(merged_boxes.values())
-            cons_lbl_path.write_text(("\n".join(merged_lines_list) + "\n") if merged_lines_list else "", encoding="utf-8")
-
-            # Compute per-class instance counts & unioned supervision group across all contributing folders
-            cls_hist: dict[int, int] = {}
-            for ln_m in merged_lines_list:
-                c_i = int(ln_m.split()[0])
-                cls_hist[c_i] = cls_hist.get(c_i, 0) + 1
-            consolidated_per_image_counts[cons_img_path] = tuple(sorted(cls_hist.items()))
-
-            union_active: set[int] = set(cls_hist.keys())
-            contrib_absent_sets: list[set[int]] = []
-            resolved_mod_type = "other"
-            for gp in ordered_grp:
-                gid_g = image_groups.get(_path_key(gp))
-                if gid_g:
-                    union_active.update(int(x) for x in group_masks.get(gid_g, ()))
-                    contrib_absent_sets.append({int(x) for x in group_absent_masks.get(gid_g, ())})
-                    mt_g = str(group_module_types.get(gid_g) or "other")
-                    if mt_g in {"crystalline_silicon", "thin_film"} and resolved_mod_type == "other":
-                        resolved_mod_type = mt_g
-            inter_absent = sorted((set.intersection(*contrib_absent_sets) if contrib_absent_sets else set()) - set(cls_hist.keys()))
-            active_sorted = sorted(union_active | set(inter_absent))
-            merged_gid = folder_supervision_group_id(resolved_mod_type, active_sorted, inter_absent)
-            group_masks[merged_gid] = active_sorted
-            group_absent_masks[merged_gid] = inter_absent
-            group_labels[merged_gid] = [canonical_names[idx_c] for idx_c in active_sorted if 0 <= idx_c < len(canonical_names)]
-            group_module_types[merged_gid] = resolved_mod_type
-            image_groups[_path_key(cons_img_path)] = merged_gid
-
-            for gp in ordered_grp[1:]:
-                drop_paths.add(gp)
-            replacement_for_primary[primary_path] = (cons_img_path, max_mult)
-            consolidated_multibox_tiles += 1
-            consolidated_feedback_boxes_merged += len(merged_lines_list)
-
-        if not drop_paths and not replacement_for_primary:
-            return split_list, 0
-        rebuilt: list[Path] = []
-        emitted_primaries: set[Path] = set()
-        for p_orig in split_list:
-            if p_orig in drop_paths:
-                continue
-            if p_orig in replacement_for_primary:
-                if p_orig not in emitted_primaries:
-                    emitted_primaries.add(p_orig)
-                    rep_path, rep_mult = replacement_for_primary[p_orig]
-                    rebuilt.extend([rep_path] * rep_mult)
-                continue
-            rebuilt.append(p_orig)
-        return rebuilt, true_duplicates_dropped
+        rebuilt, dropped, neg_sk, mb_t, fb_m = _dedup_or_merge_split_by_content_stage(
+            split_list,
+            stat_rows,
+            split_name,
+            neg_staged_set=neg_staged_set,
+            merged_dir=merged_dir,
+            canonical_names=canonical_names,
+            image_groups=image_groups,
+            group_masks=group_masks,
+            group_absent_masks=group_absent_masks,
+            group_labels=group_labels,
+            group_module_types=group_module_types,
+            skipped_duplicate_images=skipped_duplicate_images,
+            consolidated_per_image_counts=consolidated_per_image_counts,
+        )
+        duplicate_negative_images_skipped += neg_sk
+        consolidated_multibox_tiles += mb_t
+        consolidated_feedback_boxes_merged += fb_m
+        return rebuilt, dropped
 
     train_images, dup_train_within = _dedup_or_merge_split_by_content(train_images, train_stat_rows, "train")
     val_images, dup_val_within = _dedup_or_merge_split_by_content(val_images, val_stat_rows, "val")
@@ -2922,6 +3054,7 @@ def prepare_virtual_dataset(
             if split_strategy == "image"
             else ("Testing dataset as validation" if split_strategy == "testing_dataset" else "Source-folder holdout")
         ),
+        "feedback_only_training": bool(feedback_only_training),
         "include_grayscale_mirrors": bool(include_grayscale_mirrors),
         "grayscale_mirror_train_images": sum(
             int(item.get("train_images", 0))
@@ -2983,6 +3116,7 @@ def prepare_virtual_dataset(
         "held_out_negatives_skipped": holdout_skips,
         "negative_category_splits": negative_category_splits if negative_records else {},
         "negative_duplicate_images_skipped": duplicate_negative_images_skipped,
+        "negative_cap_trimmed_count": negative_cap_trimmed_count,
         "duplicate_images_skipped": total_duplicate_images_skipped,
         "cross_split_leakage_skipped": cross_split_leakage_skipped,
         "within_split_duplicate_images_skipped": within_split_duplicate_images_skipped,
@@ -3014,30 +3148,9 @@ def prepare_virtual_dataset(
         cached_counts_by_img.update(_src.get("per_image_class_counts") or {})
 
     def _accumulate_split_counts(split_imgs: list[Path]) -> tuple[dict[str, int], dict[str, int]]:
-        acc_by_name: dict[str, int] = {}
-        acc_by_id: dict[str, int] = {}
-        for _img_path in split_imgs:
-            pairs = cached_counts_by_img.get(_img_path)
-            if pairs is None:
-                _lbl_path = _image_label_path(_img_path)
-                if not _lbl_path.is_file():
-                    continue
-                try:
-                    _st = _lbl_path.stat()
-                    if _st.st_size == 0:
-                        continue
-                    pairs = _validate_and_count_single_obb_label(
-                        str(_lbl_path), int(_st.st_mtime_ns), int(_st.st_size), len(canonical_names)
-                    )
-                except (OSError, ValueError, TrainingDataError):
-                    continue
-            for _cidx, _cnt in pairs:
-                if 0 <= _cidx < len(canonical_names):
-                    _cname = canonical_names[_cidx]
-                    _cid_key = str(int(_cidx))
-                    acc_by_name[_cname] = acc_by_name.get(_cname, 0) + int(_cnt)
-                    acc_by_id[_cid_key] = acc_by_id.get(_cid_key, 0) + int(_cnt)
-        return acc_by_name, acc_by_id
+        return _accumulate_split_counts_stage(
+            split_imgs, cached_counts_by_img=cached_counts_by_img, canonical_names=canonical_names
+        )
 
     class_counts, train_class_counts_by_id = _accumulate_split_counts(train_images)
     val_class_counts, val_class_counts_by_id = _accumulate_split_counts(val_images)
@@ -3091,6 +3204,7 @@ def prepare_virtual_dataset(
         "negative_train_images": len(negative_train_images),
         "negative_val_images": len(negative_val_images),
         "negative_duplicate_images_skipped": duplicate_negative_images_skipped,
+        "negative_cap_trimmed_count": negative_cap_trimmed_count,
         "duplicate_images_skipped": total_duplicate_images_skipped,
         "cross_split_leakage_skipped": cross_split_leakage_skipped,
         "within_split_duplicate_images_skipped": within_split_duplicate_images_skipped,
@@ -3115,6 +3229,7 @@ def prepare_virtual_dataset(
         "training_only_images": sum(len(unique_source_images[index]) for index, source in enumerate(sources) if source.get("training_only", False)),
         "reviewed_missed_issues_images": sum(len(unique_source_images[index]) for index, source in enumerate(sources) if source.get("reviewed_missed_issues", False)),
         "confirmed_positive_feedback_images": sum(len(unique_source_images[index]) for index, source in enumerate(sources) if source.get("confirmed_positive_feedback", False)),
+        "feedback_only_training": bool(feedback_only_training),
         "include_grayscale_mirrors": bool(include_grayscale_mirrors),
         "grayscale_mirror_train_images": manifest["grayscale_mirror_train_images"],
         "grayscale_mirror_val_images": manifest["grayscale_mirror_val_images"],
@@ -3134,12 +3249,11 @@ def _classes_in_label_file(image_path: Path) -> set[int]:
             parts = raw_line.strip().split()
             if not parts:
                 continue
-            try:
-                cls_idx = int(float(parts[0]))
-            except ValueError:
+            from .dataset_stat_cache import parse_strict_yolo_class_id
+            cls_idx = parse_strict_yolo_class_id(parts[0], max_id=40)
+            if cls_idx is None:
                 continue
-            if 0 <= cls_idx <= 40:
-                found.add(cls_idx)
+            found.add(cls_idx)
     except OSError:
         return set()
     return found
@@ -3186,12 +3300,11 @@ def count_split_class_instances(data_yaml: str | Path, split_key: str) -> dict[i
                 parts = raw_ln.strip().split()
                 if len(parts) < 5:
                     continue
-                try:
-                    c_i = int(float(parts[0]))
-                except ValueError:
+                from .dataset_stat_cache import parse_strict_yolo_class_id
+                c_i = parse_strict_yolo_class_id(parts[0], max_id=255)
+                if c_i is None:
                     continue
-                if c_i >= 0:
-                    counts[c_i] = counts.get(c_i, 0) + 1
+                counts[c_i] = counts.get(c_i, 0) + 1
         except OSError:
             logging.getLogger(__name__).debug("Skipped unreadable label file during split count: %s", lbl)
     return counts
@@ -3352,9 +3465,9 @@ def _isolate_focus_tile_copy(
             parts = raw_ln.strip().split()
             if len(parts) < 5:
                 continue
-            try:
-                c_i = int(float(parts[0]))
-            except ValueError:
+            from .dataset_stat_cache import parse_strict_yolo_class_id
+            c_i = parse_strict_yolo_class_id(parts[0], max_id=255)
+            if c_i is None:
                 continue
             if c_i == int(target_class_index):
                 kept_lines.append(raw_ln.strip())
@@ -3644,6 +3757,7 @@ def stage_technology_virtual_dataset(
                 if mt in {"crystalline_silicon", "thin_film"}:
                     return mt
             except ValueError:
+                logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/training.py:3665", exc_info=True)
                 continue
         return "all"
 
@@ -3825,6 +3939,7 @@ def update_replay_bank(
             if _cached_is_all_zero_blank_image(str(img), int(_img_st.st_mtime_ns), int(_img_st.st_size)):
                 continue
         except OSError:
+            logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/training.py:3846", exc_info=True)
             continue
         lbl = _image_label_path(img)
         if not lbl.is_file():
@@ -4495,6 +4610,7 @@ def list_training_runs(
     active_run_name: str | None = None,
     active_status: str | None = None,
 ) -> list[dict[str, Any]]:
+    """Execute list training runs."""
     root = Path(runs_root)
     if not root.is_dir():
         return []
@@ -4617,6 +4733,7 @@ def prune_training_runs(
         try:
             resolved_child = child.resolve(strict=True)
         except OSError:
+            logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/training.py:4638", exc_info=True)
             continue
         if resolved_child.parent != resolved_root:
             continue

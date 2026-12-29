@@ -397,7 +397,7 @@ def extract_flir_fff_celsius(data: bytes) -> np.ndarray | None:
     if raw_record is None or len(raw_record) <= 32:
         return None
 
-    cal, cam_is_le = _parse_fff_camera_info(cam_record) if cam_record else (None, ep == "<")
+    cal, _cam_is_le = _parse_fff_camera_info(cam_record) if cam_record else (None, ep == "<")
 
     r_tag_le = struct.unpack_from("<H", raw_record, 0)[0]
     r_tag_be = struct.unpack_from(">H", raw_record, 0)[0]
@@ -614,6 +614,7 @@ def _extract_flir_via_exiftool_cli(image_path: Path) -> np.ndarray | None:
             )
             return flir_raw_to_celsius(raw_arr, cal)
     except Exception:
+        logging.getLogger(__name__).debug("ExifTool FLIR thermal extraction fallback failed", exc_info=True)
         return None
     return None
 
@@ -652,7 +653,7 @@ def extract_flir_celsius_from_file(image_path: str | Path) -> np.ndarray | None:
 
     # Tier 3: Optional flirpy library (if installed in user environment)
     try:
-        from flirpy.io.fff import Fff  # type: ignore
+        from flirpy.io.fff import Fff
 
         fff_obj = Fff(raw_bytes)
         rad = np.array(fff_obj.get_radiometric_image(dtype="float"), dtype=np.float32, copy=True)
@@ -709,7 +710,7 @@ def extract_tiff_or_sentera_celsius(path: Path) -> np.ndarray | None:
     band_scale = 1.0
     band_offset = 0.0
     band_nodata: float | None = None
-    band_desc = ""
+    _band_desc = ""
 
     # Prefer rasterio for multi-band GeoTIFF / BigTIFF / LZW float32 predictor=3 support
     try:
@@ -747,7 +748,7 @@ def extract_tiff_or_sentera_celsius(path: Path) -> np.ndarray | None:
             raw_band = ds.read(chosen_bidx)
             selected_band = np.asarray(raw_band)
             band_unit = units[chosen_bidx - 1] if (chosen_bidx - 1) < len(units) else ""
-            band_desc = descriptions[chosen_bidx - 1] if (chosen_bidx - 1) < len(descriptions) else ""
+            _band_desc = descriptions[chosen_bidx - 1] if (chosen_bidx - 1) < len(descriptions) else ""
             band_scale = float(ds.scales[chosen_bidx - 1]) if ds.scales and len(ds.scales) >= chosen_bidx else 1.0
             band_offset = float(ds.offsets[chosen_bidx - 1]) if ds.offsets and len(ds.offsets) >= chosen_bidx else 0.0
             band_nodata = float(ds.nodatavals[chosen_bidx - 1]) if ds.nodatavals and ds.nodatavals[chosen_bidx - 1] is not None else None
@@ -779,7 +780,7 @@ def extract_tiff_or_sentera_celsius(path: Path) -> np.ndarray | None:
                         arr_p = np.asarray(img)
                         if any(tok in page_desc for tok in _THERMAL_BAND_TOKENS):
                             chosen_arr = arr_p
-                            band_desc = page_desc
+                            _band_desc = page_desc
                             break
                         if chosen_arr is None and arr_p.ndim == 2 and arr_p.dtype in (np.uint16, np.float32, np.float64):
                             chosen_arr = arr_p

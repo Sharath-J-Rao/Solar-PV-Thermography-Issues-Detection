@@ -23,6 +23,8 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__ as APP_VERSION
+from .core.filesystem import atomic_replace_with_retry
+from .filesystem import sha256_file as _sha256_file
 from .filesystem import (copy_regular_file_verified, is_link_or_reparse_point, is_real_directory,
                          is_regular_nonsymlink_file, open_regular_file_verified,
                          reject_linked_path_components)
@@ -37,34 +39,26 @@ MAX_RETAINED_BACKUPS = 10
 DB_NAME = "database.sqlite3"
 VLM_DB_NAME = "vlm_review_proposals.sqlite3"
 CONFIG_NAMES = ("user_settings.json", "ui_state.json")
-ALLOWED_MEMBERS = {"manifest.json", DB_NAME, VLM_DB_NAME, *CONFIG_NAMES}
+LEDGER_JSON_MEMBERS = (
+    "config/modules_state.json",
+    "cache/training_scheduler/run_ledger.json",
+)
+ALLOWED_MEMBERS = {"manifest.json", DB_NAME, VLM_DB_NAME, *CONFIG_NAMES, *LEDGER_JSON_MEMBERS}
 _EVIDENCE_MEMBER = re.compile(
     r"^(?:projects/[A-Za-z0-9_-]{1,128}/evidence/inference|"
     r"cache/inference_evidence/[A-Za-z0-9_-]{1,128})/[A-Za-z0-9_-]{1,128}\.json\.gz$"
 )
 _VLM_RAG_MEMBER = re.compile(r"^vlm_rag/[A-Za-z0-9._-]{1,128}_rules\.json$")
+_CLASS_THRESH_MEMBER = re.compile(r"^models/(?:[A-Za-z0-9._-]{1,128}/){0,3}class_conf_thresholds\.json$")
 
 
 class BackupError(ValueError):
     """Raised when a backup cannot be safely created, validated or restored."""
 
 
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with open_regular_file_verified(path) as stream:
-        while chunk := stream.read(1024 * 1024):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def _atomic_json(path: Path, payload: dict[str, Any]) -> None:
-    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-    try:
-        temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
-                             encoding="utf-8")
-        os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
+    from .core.filesystem import atomic_write_json
+    atomic_write_json(path, payload, indent=2, ensure_ascii=False, allow_nan=False, mode=0o644)
 
 
 def _validate_config_file(path: Path, filename: str) -> None:
@@ -135,6 +129,7 @@ def _prune_backups(backup_dir: Path) -> None:
             if is_regular_nonsymlink_file(path):
                 candidates.append((path.lstat().st_mtime, path))
         except OSError:
+            logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/backup.py:138", exc_info=True)
             continue
     candidates.sort(key=lambda item: item[0], reverse=True)
     for _, obsolete in candidates[MAX_RETAINED_BACKUPS:]:
@@ -347,6 +342,35 @@ def create_backup_file(
                 staged_files[rel_rag] = staged_rag
                 files[rel_rag] = {"sha256": _sha256_file(staged_rag), "size": staged_rag.stat().st_size}
 
+        # CBF-04: Archive Switchboard modules_state.json, Copilot run_ledger.json & model class_conf_thresholds.json
+        for rel_ledger in LEDGER_JSON_MEMBERS:
+            src_ledger = home / rel_ledger
+            if is_link_or_reparse_point(src_ledger):
+                raise BackupError(f"Application state ledger cannot be a symbolic link or reparse point: {rel_ledger}")
+            if src_ledger.exists():
+                if not is_regular_nonsymlink_file(src_ledger):
+                    raise BackupError(f"Application state ledger must be a regular file: {rel_ledger}")
+                staged_ledger = work / rel_ledger
+                staged_ledger.parent.mkdir(parents=True, exist_ok=True)
+                copy_regular_file_verified(src_ledger, staged_ledger, max_bytes=MAX_CONFIG_BYTES)
+                _validate_config_file(staged_ledger, rel_ledger)
+                staged_files[rel_ledger] = staged_ledger
+                files[rel_ledger] = {"sha256": _sha256_file(staged_ledger), "size": staged_ledger.stat().st_size}
+        models_dir = home / "models"
+        if models_dir.exists() and not is_link_or_reparse_point(models_dir) and is_real_directory(models_dir):
+            for ct_src in sorted(models_dir.rglob("class_conf_thresholds.json")):
+                if is_link_or_reparse_point(ct_src) or not is_regular_nonsymlink_file(ct_src):
+                    continue
+                rel_ct = ct_src.relative_to(home).as_posix()
+                if not _CLASS_THRESH_MEMBER.fullmatch(rel_ct):
+                    continue
+                staged_ct = work / rel_ct
+                staged_ct.parent.mkdir(parents=True, exist_ok=True)
+                copy_regular_file_verified(ct_src, staged_ct, max_bytes=MAX_CONFIG_BYTES)
+                _validate_config_file(staged_ct, rel_ct)
+                staged_files[rel_ct] = staged_ct
+                files[rel_ct] = {"sha256": _sha256_file(staged_ct), "size": staged_ct.stat().st_size}
+
         for name in CONFIG_NAMES:
             source = home / name
             if is_link_or_reparse_point(source):
@@ -406,7 +430,7 @@ def create_backup_file(
                 raise BackupError("Created backup exceeds the configured archive size limit.")
             # Apply the same integrity and size rules used during restore.
             _validate_archive(temporary_output)
-            os.replace(temporary_output, output)
+            atomic_replace_with_retry(temporary_output, output)
         finally:
             temporary_output.unlink(missing_ok=True)
 
@@ -442,7 +466,7 @@ def _validate_archive(archive_path: Path) -> dict[str, Any]:
                     if info.file_size > member_limit:
                         raise BackupError(f"Backup member is too large: {name}")
                     total_uncompressed += info.file_size
-                unsupported = [name for name in names if name not in ALLOWED_MEMBERS and not _EVIDENCE_MEMBER.fullmatch(name) and not _VLM_RAG_MEMBER.fullmatch(name)]
+                unsupported = [name for name in names if name not in ALLOWED_MEMBERS and not _EVIDENCE_MEMBER.fullmatch(name) and not _VLM_RAG_MEMBER.fullmatch(name) and not _CLASS_THRESH_MEMBER.fullmatch(name)]
                 if not names or unsupported or "manifest.json" not in names or DB_NAME not in names:
                     raise BackupError("Backup contains missing or unsupported archive entries.")
                 if total_uncompressed > MAX_MEMBER_BYTES:
@@ -496,6 +520,8 @@ def _restore_backup_file_locked(store: SQLiteStore, app_home: str | Path, archiv
     manifest = _validate_archive(archive_file)
     evidence_members = [name for name in manifest["files"] if _EVIDENCE_MEMBER.fullmatch(name)]
     rag_members = [name for name in manifest["files"] if _VLM_RAG_MEMBER.fullmatch(name)]
+    ledger_members = [name for name in manifest["files"] if name in LEDGER_JSON_MEMBERS]
+    class_thresh_members = [name for name in manifest["files"] if _CLASS_THRESH_MEMBER.fullmatch(name)]
     existing_local_rag = []
     if is_real_directory(home / "vlm_rag") and not is_link_or_reparse_point(home / "vlm_rag"):
         existing_local_rag = [
@@ -503,7 +529,7 @@ def _restore_backup_file_locked(store: SQLiteStore, app_home: str | Path, archiv
             if _VLM_RAG_MEMBER.fullmatch(f"vlm_rag/{p.name}")
         ]
     includes_vlm_memory = VLM_DB_NAME in manifest["files"]
-    managed_relative_names = list(dict.fromkeys([*CONFIG_NAMES, VLM_DB_NAME, *rag_members, *existing_local_rag, *evidence_members]))
+    managed_relative_names = list(dict.fromkeys([*CONFIG_NAMES, *ledger_members, *class_thresh_members, VLM_DB_NAME, *rag_members, *existing_local_rag, *evidence_members]))
     managed_paths = [Path(store.path), *(home / name for name in managed_relative_names)]
     for managed_path in managed_paths:
         try:
@@ -548,7 +574,7 @@ def _restore_backup_file_locked(store: SQLiteStore, app_home: str | Path, archiv
             with zipfile.ZipFile(archive_stream, "r") as archive:
                 for name, member_metadata in manifest["files"].items():
                     if name not in ALLOWED_MEMBERS or name == "manifest.json":
-                        if not _EVIDENCE_MEMBER.fullmatch(name) and not _VLM_RAG_MEMBER.fullmatch(name):
+                        if not _EVIDENCE_MEMBER.fullmatch(name) and not _VLM_RAG_MEMBER.fullmatch(name) and not _CLASS_THRESH_MEMBER.fullmatch(name):
                             raise BackupError("Unsupported restore member")
                     target = reject_linked_path_components(stage_dir, stage_dir / name, label="Restore archive member")
                     target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -567,7 +593,7 @@ def _restore_backup_file_locked(store: SQLiteStore, app_home: str | Path, archiv
                         staged_schema = _check_database(target, allow_older_schema=True)
                         if staged_schema != int(manifest.get("schema_version", -1)):
                             raise BackupError("Backup manifest schema version does not match the embedded SQLite database.")
-                    elif name in CONFIG_NAMES:
+                    elif name in CONFIG_NAMES or name in LEDGER_JSON_MEMBERS or _CLASS_THRESH_MEMBER.fullmatch(name):
                         _validate_config_file(target, name)
                     elif name == VLM_DB_NAME:
                         _check_vlm_memory_database(target)
@@ -611,7 +637,8 @@ def _restore_backup_file_locked(store: SQLiteStore, app_home: str | Path, archiv
                     logging.getLogger(__name__).debug("Ignored unreadable worker heartbeat %s during restore check", hb_file, exc_info=True)
 
         # WAL must be checkpointed before replacing the main database file.
-        checkpoint_connection = store.connect()
+        store.close_pooled_connections()
+        checkpoint_connection = store.connect(pooled=False)
         try:
             busy_job = checkpoint_connection.execute(
                 "SELECT id, kind, status, phase FROM jobs "
@@ -657,13 +684,13 @@ def _restore_backup_file_locked(store: SQLiteStore, app_home: str | Path, archiv
             Path(str(store.path) + suffix).unlink(missing_ok=True)
             Path(str(home / VLM_DB_NAME) + suffix).unlink(missing_ok=True)
 
-        os.replace(staged_db, store.path)
+        atomic_replace_with_retry(staged_db, store.path)
         apply_started = True
         for name in CONFIG_NAMES:
             target = home / name
             staged = stage_dir / name
             if staged.is_file():
-                os.replace(staged, target)
+                atomic_replace_with_retry(staged, target)
             else:
                 target.unlink(missing_ok=True)
         if includes_vlm_memory:
@@ -673,7 +700,7 @@ def _restore_backup_file_locked(store: SQLiteStore, app_home: str | Path, archiv
             _check_vlm_memory_database(staged)
             for suffix in ("-wal", "-shm"):
                 Path(str(target) + suffix).unlink(missing_ok=True)
-            os.replace(staged, target)
+            atomic_replace_with_retry(staged, target)
         else:
             # Pre-VLM backups must not leave stale local VLM memory or WAL sidecars behind.
             vlm_target = home / VLM_DB_NAME
@@ -686,20 +713,29 @@ def _restore_backup_file_locked(store: SQLiteStore, app_home: str | Path, archiv
             staged = stage_dir / name
             target.parent.mkdir(parents=True, exist_ok=True)
             reject_linked_path_components(home, target, label="Restored VLM RAG rules")
-            os.replace(staged, target)
+            atomic_replace_with_retry(staged, target)
         for name in evidence_members:
             target = home / name
             staged = stage_dir / name
             target.parent.mkdir(parents=True, exist_ok=True)
             reject_linked_path_components(home, target, label="Restored inference evidence")
-            os.replace(staged, target)
+            atomic_replace_with_retry(staged, target)
+        for name in (*ledger_members, *class_thresh_members):
+            target = home / name
+            staged = stage_dir / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            reject_linked_path_components(home, target, label="Restored state ledger")
+            atomic_replace_with_retry(staged, target)
 
         # Clear any ephemeral Co-Pilot and VLM pending-action tokens from pre-restore sessions
         # so stale tokens cannot execute against restored database state.
+        _ALLOWED_RESTORE_LEDGER_TABLES: frozenset[str] = frozenset({"pending_actions", "vlm_pending_actions"})
         for ledger_file, tbl_name in (
             (home / "ai_pending_actions.sqlite3", "pending_actions"),
             (home / VLM_DB_NAME, "vlm_pending_actions"),
         ):
+            if tbl_name not in _ALLOWED_RESTORE_LEDGER_TABLES:
+                raise BackupError(f"Disallowed restore ledger table: {tbl_name!r}")
             if is_regular_nonsymlink_file(ledger_file):
                 try:
                     p_conn = sqlite3.connect(str(ledger_file), timeout=5.0)
@@ -717,6 +753,7 @@ def _restore_backup_file_locked(store: SQLiteStore, app_home: str | Path, archiv
 
         # Re-open through the production store to validate schema/migrations.
         restored_store = SQLiteStore(store.path)
+        restored_store.close_pooled_connections()
         _check_database(restored_store.path)
         _prune_backups(backup_dir)
         return {
@@ -745,7 +782,7 @@ def _restore_backup_file_locked(store: SQLiteStore, app_home: str | Path, archiv
             backup_copy = rollback_dir / relative
             if is_regular_nonsymlink_file(backup_copy):
                 path.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(backup_copy, path)
+                atomic_replace_with_retry(backup_copy, path)
             elif not existed_before.get(path, False):
                 path.unlink(missing_ok=True)
         preserve_rollback = False

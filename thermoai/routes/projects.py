@@ -6,11 +6,17 @@ import io
 import re
 from typing import Any, Literal
 
+from ..auth import tenant_allows_project
+from ..export import _safe_csv_cell
+from ..schemas import CreateProjectRequest, CreateRunRequest
+from ..store import StoreError
+
 try:
-    from fastapi import APIRouter, HTTPException, Query
+    from fastapi import APIRouter, HTTPException, Query, Request
     from fastapi.responses import Response
 except ImportError:  # pragma: no cover - headless test fallback
     APIRouter = Any  # type: ignore[misc,assignment]
+    Request = Any  # type: ignore[misc,assignment]
     Response = Any  # type: ignore[misc,assignment]
     def Query(default: Any = None, **_kw: Any) -> Any:  # type: ignore[no-redef]
         return default
@@ -21,17 +27,16 @@ except ImportError:  # pragma: no cover - headless test fallback
             self.detail = detail
 
 
-from ..export import _safe_csv_cell
-from ..schemas import CreateProjectRequest, CreateRunRequest
-from ..store import StoreError
 
 
 def build_router(store: Any) -> APIRouter:
+    """Execute build router."""
     router = APIRouter(tags=["projects"])
 
     @router.get("/api/v1/projects")
-    def list_projects() -> list[dict[str, Any]]:
-        projects = store.list_projects()
+    def list_projects(http_request: Request) -> list[dict[str, Any]]:
+        principal = getattr(getattr(http_request, "state", None), "principal", None)
+        projects = [p for p in store.list_projects() if tenant_allows_project(principal, p)]
         enriched: list[dict[str, Any]] = []
         for proj in projects:
             item = dict(proj)
@@ -50,9 +55,14 @@ def build_router(store: Any) -> APIRouter:
         return enriched
 
     @router.post("/api/v1/projects", status_code=201)
-    def create_project(request: CreateProjectRequest) -> dict[str, Any]:
+    def create_project(request: CreateProjectRequest, http_request: Request) -> dict[str, Any]:
         try:
-            return store.create_project(request.name, request.settings)
+            principal = getattr(getattr(http_request, "state", None), "principal", None)
+            p_tenant = str(getattr(principal, "tenant_id", "") or "").strip()
+            proj_settings = dict(request.settings or {})
+            if p_tenant and p_tenant != "default":
+                proj_settings["tenant_id"] = p_tenant
+            return store.create_project(request.name, proj_settings)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 

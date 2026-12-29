@@ -23,10 +23,12 @@ from typing import Any
 from typing import TYPE_CHECKING
 from pydantic import BaseModel, Field
 
+from .config import canonical_class_taxonomy
+from .ingest import inspect_asset
+from .tiling import TileWindow, make_tile_windows
+
 if TYPE_CHECKING:
     from fastapi import APIRouter
-
-from .config import canonical_class_taxonomy
 
 
 def load_annotation_classes() -> dict[str, Any]:
@@ -36,13 +38,12 @@ def load_annotation_classes() -> dict[str, Any]:
     in thermoai.config and expose its canonical document here for compatibility.
     """
     return canonical_class_taxonomy()
-from .ingest import inspect_asset
-from .tiling import TileWindow, make_tile_windows
 
 _TILE_ID = re.compile(r"^r(\d{4,})_c(\d{4,})$")
 
 
 class AnnotationError(ValueError):
+    """Domain exception raised for annotation error failures."""
     pass
 
 
@@ -106,6 +107,7 @@ def _render_tile_png_with_reader(info, win: TileWindow, read_window, value_range
 
 
 def render_tile_png(path: str, win: TileWindow, *, kind: str | None = None) -> bytes:
+    """Execute render tile png."""
     from .inference import _open_asset_window_reader
 
     info = _inspect(path)
@@ -307,11 +309,13 @@ def render_overview_png(path: str, width: int, height: int, max_side: int, *, en
 # ---------------------------------------------------------------- export
 
 class LabelIn(BaseModel):
+    """Validated request/response schema for label in."""
     class_id: int
     points: list[list[float]]
 
 
 class ExportRequest(BaseModel):
+    """Validated request/response schema for export request."""
     asset_path: str = Field(min_length=1)
     out_dir: str = Field(min_length=1)
     tile_width: int = Field(default=1024, ge=64, le=4096)
@@ -343,6 +347,7 @@ def _axis_hits(starts: list[int], size: int, total: int, lo: float, hi: float) -
 
 
 def export_dataset(req: ExportRequest, taxonomy: dict[str, Any]) -> dict[str, Any]:
+    """Execute export dataset."""
     info = _inspect(req.asset_path)
     W, H = info.width, info.height
     by_id = {int(c["class_id"]): c for c in taxonomy["classes"]}
@@ -421,7 +426,7 @@ def export_dataset(req: ExportRequest, taxonomy: dict[str, Any]) -> dict[str, An
     for i, lab in enumerate(req.labels):
         px = [p[0] for p in lab.points]
         py = [p[1] for p in lab.points]
-        area = 0.5 * abs(sum(px[k] * py[(k + 1) % 4] - px[(k + 1) % 4] * py[k] for k in range(4)))
+        _area = 0.5 * abs(sum(px[k] * py[(k + 1) % 4] - px[(k + 1) % 4] * py[k] for k in range(4)))
         polygon = Polygon(lab.points)
         reason = None
         if not polygon.is_valid or polygon.area < 1.0:
@@ -628,9 +633,9 @@ def export_dataset(req: ExportRequest, taxonomy: dict[str, Any]) -> dict[str, An
         "classes_used": [{"class_id": int(cid), "class_name": by_id[cid]["name"],
                           "class_display_name": by_id[cid]["display_name"]} for cid in used],
         "tiles": tiles_meta, "unassigned_labels": unassigned,
-        "labels_source_px": [{"class_id": l.class_id, "class_name": by_id[l.class_id]["name"],
-                              "class_display_name": by_id[l.class_id]["display_name"],
-                              "points": l.points} for l in req.labels],
+        "labels_source_px": [{"class_id": lbl.class_id, "class_name": by_id[lbl.class_id]["name"],
+                              "class_display_name": by_id[lbl.class_id]["display_name"],
+                              "points": lbl.points} for lbl in req.labels],
     }, indent=2), encoding="utf-8")
 
     return {"dataset_dir": str(root.resolve()), "data_yaml": str((root / "data.yaml").resolve()),
@@ -654,10 +659,8 @@ def _normalize_export_asset_path(asset_path: str | Path | None) -> str:
 def _review_export_db(root: Path) -> sqlite3.Connection:
     """Open the small SQLite index used for reviewer-derived dataset exports."""
     root.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(root / ".review_export_index.sqlite3", timeout=10.0)
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA journal_mode=WAL")
-    connection.execute("PRAGMA synchronous=NORMAL")
+    from .core.sqlite import open_tuned_sqlite
+    connection = open_tuned_sqlite(root / ".review_export_index.sqlite3", busy_timeout_ms=30000, wal=True, row_factory=sqlite3.Row)
     connection.execute("""CREATE TABLE IF NOT EXISTS review_export_index (
         annotation_id TEXT PRIMARY KEY,
         manifest_path TEXT NOT NULL UNIQUE,
@@ -713,6 +716,7 @@ def _bootstrap_review_export_index(root: Path) -> None:
                          ap_norm or None, iss_sha),
                     )
                 except (OSError, json.JSONDecodeError, TypeError, ValueError):
+                    logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/annotation.py:716", exc_info=True)
                     continue
             connection.execute(
                 "INSERT OR REPLACE INTO review_export_index_meta(key,value) VALUES('legacy_scan_complete','1')"
@@ -872,7 +876,7 @@ def export_reviewed_missed_issue(
     safe_class = re.sub(r"[^a-z0-9]+", "_", str(class_item["name"]).casefold()).strip("_") or "class"
     resolved_root = Path(output_root).expanduser().resolve()
     sample_parent = resolved_root / f"class_{int(class_index):02d}_{safe_class}" / sample_id
-    dataset_dir = sample_parent / f"{source.stem}_dataset"
+    _dataset_dir = sample_parent / f"{source.stem}_dataset"
 
     # One initial migration imports legacy manifests; repeat lookups are indexed in SQLite.
     _bootstrap_review_export_index(resolved_root)
@@ -1196,6 +1200,7 @@ def deduplicate_reviewed_feedback_keep_latest(output_root: str | Path) -> dict[s
                 continue
             doc = json.loads(mp_res.read_text(encoding="utf-8"))
         except (OSError, ValueError):
+            logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/annotation.py:1199", exc_info=True)
             continue
         tiles = [t for t in (doc.get("tiles") or []) if isinstance(t, dict) and int(t.get("labels", 0)) > 0]
         if len(tiles) != 1:
@@ -1214,6 +1219,7 @@ def deduplicate_reviewed_feedback_keep_latest(output_root: str | Path) -> dict[s
                 if ln.strip() and not ln.strip().startswith("#")
             ]
         except OSError:
+            logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/annotation.py:1217", exc_info=True)
             continue
         if not raw_lines:
             continue
@@ -1237,6 +1243,7 @@ def deduplicate_reviewed_feedback_keep_latest(output_root: str | Path) -> dict[s
                         h.update(chunk)
                 img_sha = h.hexdigest()
             except OSError:
+                logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/annotation.py:1240", exc_info=True)
                 continue
             by_sha.setdefault(img_sha, []).append((latest_mtime, aid, mp_res, sample_parent))
         for entries in by_sha.values():
@@ -1816,12 +1823,14 @@ def _constrain_annotation_path(
 
 
 class FolderImageLabelsIn(BaseModel):
+    """Validated request/response schema for folder image labels in."""
     image_path: str = Field(min_length=1)
     labels: list[LabelIn] = Field(default_factory=list, max_length=50000)
     reviewed: bool = False
 
 
 class FolderExportRequest(BaseModel):
+    """Validated request/response schema for folder export request."""
     folder_path: str = Field(min_length=1)
     out_dir: str = Field(min_length=1)
     items: list[FolderImageLabelsIn] = Field(default_factory=list, max_length=50000)
@@ -1833,6 +1842,7 @@ _ANNOT_IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tif
 
 
 def list_annotation_folder_images(folder_path: str) -> dict[str, Any]:
+    """Execute list annotation folder images."""
     from .filesystem import is_link_or_reparse_point, is_regular_nonsymlink_file
 
     root = Path(folder_path).expanduser()
@@ -1881,6 +1891,7 @@ def list_annotation_folder_images(folder_path: str) -> dict[str, Any]:
 
 
 def export_folder_dataset(req: FolderExportRequest, taxonomy: dict[str, Any]) -> dict[str, Any]:
+    """Execute export folder dataset."""
     from PIL import Image
     from .filesystem import is_link_or_reparse_point
 
@@ -2003,6 +2014,7 @@ def export_folder_dataset(req: FolderExportRequest, taxonomy: dict[str, Any]) ->
     }
 
 def build_router(*, allowed_root: str | Path | None = None) -> "APIRouter":
+    """Execute build router."""
     from fastapi import APIRouter, HTTPException, Query
     from fastapi.responses import Response
     from .filesystem import PathBoundaryError
@@ -2019,6 +2031,30 @@ def build_router(*, allowed_root: str | Path | None = None) -> "APIRouter":
             return canonical_class_taxonomy()
         except AnnotationError as exc:
             raise fail(exc) from exc
+
+    @router.get("/inspect")
+    def inspect_annotation_asset(path: str = Query(..., min_length=1)) -> dict[str, Any]:
+        """HR-199-API-01: Lightweight path-jailed raster dimension & CRS inspection endpoint for Review/Zoom UI."""
+        try:
+            safe_path = _constrain_annotation_path(path, allowed_root=boundary, must_exist=True, label="Annotation asset")
+            info = _inspect(safe_path)
+        except PathBoundaryError as exc:
+            raise fail(exc, 403) from exc
+        except Exception as exc:
+            raise fail(exc) from exc
+        return {
+            "path": info.path,
+            "kind": info.kind,
+            "width": info.width,
+            "height": info.height,
+            "band_count": info.band_count,
+            "dtypes": list(info.dtypes),
+            "crs": info.crs,
+            "georeferenced": info.crs is not None,
+            "calibration_state": info.calibration_state,
+            "warnings": list(info.warnings),
+            "sha256": info.sha256,
+        }
 
     @router.get("/asset")
     def asset(path: str = Query(..., min_length=1), tile_width: int = Query(1024, ge=64, le=4096),

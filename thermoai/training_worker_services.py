@@ -51,6 +51,7 @@ class TrainingWorkerServices:
         }
 
     def update_training_snapshot(self, **values: Any) -> None:
+        """Execute update training snapshot on ``TrainingWorkerServices``."""
         with self._snapshot_lock:
             self._snapshot.update(values)
             snapshot = dict(self._snapshot)
@@ -107,7 +108,7 @@ class TrainingWorkerServices:
 
     def normalize_legacy_virtual_dataset_request(self, request: Any) -> Any:
         """Normalize expired virtual-merge YAML inputs to their durable source."""
-        if request.dataset_parent or not request.data_yaml:
+        if getattr(request, "feedback_only_training", False) or request.dataset_parent or not request.data_yaml:
             return request
         candidate = Path(request.data_yaml).expanduser().resolve()
         cache_root = (self.app_home / "cache" / "datasets").resolve()
@@ -130,6 +131,7 @@ class TrainingWorkerServices:
         return request.model_copy(update={"dataset_parent": str(source_parent), "data_yaml": None})
 
     def resolve_configured_runs_dir(self, value: str | Path | None) -> Path:
+        """Execute resolve configured runs dir on ``TrainingWorkerServices``."""
         try:
             return resolve_within_root(
                 self.app_home, Path(value or "runs/obb").expanduser(),
@@ -139,9 +141,11 @@ class TrainingWorkerServices:
             raise SettingsError("RunsDir must remain inside the selected installation folder") from exc
 
     def negative_sample_store(self) -> Any:
+        """Execute negative sample store on ``TrainingWorkerServices``."""
         from .negative_samples import NegativeSampleStore
         return NegativeSampleStore(self.app_home / "negative_samples" / "negative_samples.json")
 
     def execute(self, request: Any) -> dict[str, Any]:
+        """Execute execute on ``TrainingWorkerServices``."""
         from .training_job_runner import execute_training_job
         return execute_training_job(request, services=self, http_exception_cls=TrainingExecutionError)

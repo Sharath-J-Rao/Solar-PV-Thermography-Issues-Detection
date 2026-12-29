@@ -1,5 +1,6 @@
 """Authenticated, project-root-only file maintenance shared by REST and MCP."""
 from __future__ import annotations
+import logging
 
 import ast
 import base64
@@ -104,6 +105,7 @@ def project_file_operation(root: Path, doc: dict[str, Any], *, busy: Any = lambd
                     item = _path(root, item.relative_to(root).as_posix())
                     entries.append({"path": item.relative_to(root).as_posix(), "directory": item.is_dir(), "bytes": None if item.is_dir() else item.stat().st_size})
                 except (OSError, PermissionError, ValueError):
+                    logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/project_maintenance.py:107", exc_info=True)
                     continue
             return {"entries": entries[offset:offset + limit], "total": len(entries), "offset": offset}
         if action == "stat":
@@ -187,7 +189,8 @@ def project_file_operation(root: Path, doc: dict[str, Any], *, busy: Any = lambd
             _assert_expected(target, doc.get("expected_sha256"))
             backup = _backup(root, target)
             _assert_expected(target, doc.get("expected_sha256"))
-            os.replace(temp, target)
+            from .core.filesystem import atomic_replace_with_retry
+            atomic_replace_with_retry(temp, target)
             return {"path": rel, "bytes": target.stat().st_size, "sha256": _sha(target), "backup": backup, "restart_required": target.suffix.casefold() in {".py", ".js", ".html", ".css"}}
         finally:
             temp.unlink(missing_ok=True)

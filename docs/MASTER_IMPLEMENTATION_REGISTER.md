@@ -1,3 +1,432 @@
+## Cycle 257 (`v2.11.1.1` / `cp0257`) — Version Bump `v2.11.1.1` & `CP255-P1-U2` Multi-Site Positive-Only VLM Collector
+- `VERSION-BUMP-V2.11.1.1` | 17 versioned manifests, launchers, installers & docs | Incremented application version from `v2.11.0.0` to `v2.11.1.1` cleanly | Implemented and verified (Preflight)
+- `CP255-P1-U2-MULTISITE-DISCOVERY-AND-POSITIVE-ONLY-VLM-COLLECTOR` | `thermoai/vlm_corpus_collector.py`, `thermoai/connectors/registry.py`, `thermoai/inference_job_runner.py`, `.github/workflows/ci.yml` | Implemented deterministic site/scan UUID resolver, multi-site discovery, idempotent positive-only Batch-to-VLM collector, unlimited cursor-paged SQLite ingestion, site-level splits & Plug-and-Play `site_vlm_collector` registration | Implemented and verified (sandbox runtime + static contracts)
+
+## Cycle 256 (`v2.11.0.0` / `cp0256`) — CP255 Phase 0 Revalidation, Plug-and-Play Map & VLM Fixes (`AUD-06`, `AUD-07`, `AUD-12`)
+- `CP255-P0-REVALIDATION-REGISTER` | `docs/CP255_REVALIDATION_REGISTER.md` | Revalidated all 29 historical CP0252 `AUD-01..29` items against live `cp0255` source | Completed and verified
+- `CP255-P0-PLUG-AND-PLAY-MAP` | `docs/PLUG_AND_PLAY_CONNECTOR_MAP.md` | Mapped all 8 registered `module_id`s in `thermoai/connectors/registry.py` (`KEEP/FIX/EXTEND/ADD/DEFER`) | Completed and verified
+- `CP255-AUD-06-VLM-HIERARCHY-WHITELIST` | `thermoai/auto_vlm_review.py` | Added parent-to-child VLM reclassification whitelist & `raw_yolo_class_*`/`module_technology` stamps | Implemented and verified (sandbox runtime)
+- `CP255-AUD-07-STRICT-VLM-TECH-CONTEXT` | `thermoai/auto_vlm_review.py` | Added `normalize_vlm_technology_context()` (`thin_film`/`crystalline_silicon`/`mixed`/`unknown`, zero guessing) | Implemented and verified (sandbox runtime)
+- `CP255-AUD-12-OLLAMA-MODELFILE-TAXONOMY` | `thermoai/vlm_trainer.py` | Replaced conflicting YOLO consolidation instruction in `Modelfile.ollama` with detailed 41-class taxonomy guidance | Implemented and verified (sandbox check)
+
+## Cycle 255 (`v2.11.0.0` / `cp0255`) — Port `BUG-255-01` Canvas Fix & YOLOE-26 6-Priority Recovery Hardening
+- `BUG-255-01-REVIEW-CANVAS-VIEWPORT-HD-OVERLAY` | `thermoai/web/index.html` | Ported crisp 1:1 DPR viewport-space Review `<canvas>` overlay outside CSS `scale(zoom)` into `v2.11.0.0` | Implemented and verified (sandbox math/DOM/contracts)
+- `YOLOE-REC-01..06` | `thermoai/yoloe_pass2.py`, `thermoai/settings.py`, `thermoai/inference_job_runner.py`, `thermoai/missed_geojson_import.py` | Implemented all 6 YOLOE-26 Pass-2 priorities (spatially dispersed ΔT-aware exemplars, configurable prompts/class=5 + 25-slot canvas, strict candidate OBB validation, global confidence-sorted cross-tile dedup, synced post-YOLOE detection counters, and `evaluate_yoloe_recovery_metrics()` Recovery Recall + FP rate) | Implemented and verified (sandbox runtime + static contracts)
+
+## Cycle 254 (`v2.11.0.0` / `cp0254`) — Minor Version Bump `v2.11.0.0` & User-Confirmed `DECISION-01` / `DECISION-02`
+- `DECISION-01-CLOSED-MCP-8MB` | `thermoai/mcp_server.py`, `tests/test_mcp_server.py` | Retained `8 MiB` MCP cap & updated authorized test expectation to `8 MiB + 1` | Implemented and verified (sandbox runtime; WS14 pytest pending)
+- `DECISION-02-CLOSED-SSE-UI-TEST-AND-RAW-DOCSTRING` | `tests/test_vlm_review_ui.py`, `tests/test_v2_9_68_9_cp0108_training_hang_cancel_and_scheduler_layout.py` | Updated Node 20+ UI lifecycle test for SSE-first + polling fallback & fixed `\:` docstring `SyntaxWarning` | Implemented and verified (sandbox static; WS14 Node 20+ pending)
+- `VERSION-BUMP-V2.11.0.0` | 17 versioned files + `BUILD_INFO_v2.11.0.0.json` + `thermoai/core/http_client.py` | Incremented minor version `v2.10.0.0` -> `v2.11.0.0` and verified Preflight + UI bootstrap | Implemented and verified (sandbox runtime)
+
+## Cycle 253 (`v2.10.0.0` / `cp0253`) — Senior Diff Review (`v2.9.68.10` vs `cp0252`) & 3 High-Severity Fixes
+- `BUG-253-01-STANDALONE-SQLITESTORE-CRASH` | `thermoai/standalone_runner.py` | Fixed invalid run mode `"inference"` & 0-asset persistence guard when backed by real `SQLiteStore` | Implemented and verified (sandbox runtime)
+- `BUG-253-02-SQLITE-DEAD-THREAD-POOL-LEAK` | `thermoai/store.py` | Added thread-local `weakref.finalize` eviction + dead-thread reaping in `SQLiteStore.connect()` (0 leaked FDs/caches) | Implemented and verified (sandbox runtime)
+- `BUG-253-03-AUTO-VLM-NAN-AND-BAD-CLASS-CRASH` | `thermoai/auto_vlm_review.py` | Blocked `NaN`/non-finite confidence gate bypass and guarded invalid/out-of-taxonomy `target_class_index` | Implemented and verified (sandbox runtime)
+- `SENIOR-DIFF-REVIEW-V296810-VS-CP0252` | `SENIOR_DIFF_REVIEW.md` | Full line-cited diff review comparing `HelioRise_v2.9.68.10-Working.zip` vs `cp0252` (correctness, efficiency, relocation vs simplification, regressions) | Completed and bundled
+
+## Cycle 252 (`v2.10.0.0` / `cp0252`) — `AUDIT-FOLLOWUP-04` Wave 4: `radiometry.py` & `vlm_service.py` Decomposition
+- `REM-01C-RADIOMETRY-STAGE-EXTRACT-W4` | `thermoai/radiometry.py`, `.github/workflows/ci.yml` | Extracted 2 top-level stage helpers from `measure_reflectance_map_temperatures` (`377->272` LOC, CC `163->115`) & ratcheted CI ceiling | Implemented and verified (sandbox runtime + static contracts)
+- `REM-01C-VLM-CHAT-STAGE-EXTRACT-W4` | `thermoai/vlm_service.py`, `.github/workflows/ci.yml` | Extracted 2 top-level stage helpers from `handle_standalone_vlm_chat` (`434->293` LOC, CC `152->94`) & ratcheted CI ceiling | Implemented and verified (sandbox runtime + static contracts)
+
+## Cycle 251 (`v2.10.0.0` / `cp0251`) — Post-Wave-3 Independent Clean Verification Sweep #2 (`PEND-09` CLOSED `2/2`)
+- `PEND-09-POST-WAVE3-CLEAN-SWEEP-2-CP0251-CLOSED` | Whole codebase (sandbox scope) | Second consecutive zero-change post-Wave-3 clean verification sweep (`8/8` permitted sandbox checks PASS, `0` new actionable defects; `tests/` untouched per Section 19) | Verified (`2/2` CLOSED; WS14 full pytest/CUDA/linters pending)
+
+## Cycle 250 (`v2.10.0.0` / `cp0250`) — Post-Wave-3 Independent Clean Verification Sweep #1 (`PEND-09` `1/2`)
+- `PEND-09-POST-WAVE3-CLEAN-SWEEP-1-CP0250-PASSED` | Whole codebase (sandbox scope) | Zero-change post-Wave-3 clean verification sweep #1 (`8/8` permitted sandbox checks PASS, `0` new actionable defects; `tests/` untouched per Section 19) | Verified (`1/2`, WS14 full pytest/CUDA/linters pending)
+
+## Cycle 249 (`v2.10.0.0` / `cp0249`) — `AUDIT-FOLLOWUP-04` Wave 3: `import_missed_issues_from_geojson` Decomposition
+- `REM-01C-MISSED-GEOJSON-STAGE-EXTRACT-W3` | `thermoai/missed_geojson_import.py`, `.github/workflows/ci.yml` | Extracted 4 top-level stage helpers from `import_missed_issues_from_geojson` (`1154->648` LOC, CC `439->221`) & ratcheted CI ceiling | Implemented and verified (sandbox runtime + static contracts)
+
+## Cycle 248 (`v2.10.0.0` / `cp0248`) — Post-Wave-2 Independent Clean Verification Sweep #2 (`PEND-09` CLOSED `2/2`)
+- `PEND-09-POST-WAVE2-CLEAN-SWEEP-2-CP0248-CLOSED` | Whole codebase (sandbox scope) | Second consecutive zero-change post-Wave-2 clean verification sweep (`8/8` permitted sandbox checks PASS, `0` new actionable defects; `tests/` untouched per Section 19) | Verified (`2/2` CLOSED; WS14 full pytest/CUDA/linters pending)
+
+## Cycle 247 (`v2.10.0.0` / `cp0247`) — Post-Wave-2 Independent Clean Verification Sweep #1 (`PEND-09` `1/2`)
+- `PEND-09-POST-WAVE2-CLEAN-SWEEP-1-CP0247-PASSED` | Whole codebase (sandbox scope) | Zero-change post-Wave-2 clean verification sweep #1 (`8/8` permitted sandbox checks PASS, `0` new actionable defects; `tests/` untouched per Section 19) | Verified (`1/2`, WS14 full pytest/CUDA/linters pending)
+
+## Cycle 246 (`v2.10.0.0` / `cp0246`) — `AUDIT-FOLLOWUP-04` Wave 2: `prepare_virtual_dataset` & `run_detection_job` Decomposition
+- `REM-01C-PREPARE-DATASET-STAGE-EXTRACT-W2` | `thermoai/training.py`, `.github/workflows/ci.yml` | Extracted 6 top-level stage helpers from `prepare_virtual_dataset` (`1467->1250` LOC, CC `504->407`) & ratcheted CI ceiling | Implemented and verified (sandbox runtime + static contracts)
+- `REM-01C-INFERENCE-RUNNER-STAGE-EXTRACT-W2` | `thermoai/inference_job_runner.py`, `.github/workflows/ci.yml` | Extracted 3 top-level stage helpers from `run_detection_job` (`1253->1172` LOC, CC `358->328`) & ratcheted CI ceiling | Implemented and verified (sandbox runtime + static contracts)
+
+## Cycle 245 (`v2.10.0.0` / `cp0245`) — `AUDIT-FOLLOWUP-04` Wave 1: Training Runner Decomposition & CI Complexity Gate
+- `REM-01C-TRAIN-RUNNER-STAGE-EXTRACT-W1` | `thermoai/training_job_runner.py` | Extracted 6 top-level stage helpers from `execute_training_job` (`2112->1805` LOC, CC `663->556`) preserving 100% behavior & frozen test contracts | Implemented and verified (sandbox runtime + static contracts)
+- `CI-COMPLEXITY-GATE-01` | `.github/workflows/ci.yml` | Wired automated AST McCabe cyclomatic complexity ceiling gate across all 7 tracked Audit §4.2/§8 hotspots | Implemented and verified (sandbox check)
+
+## Cycle 244 (`v2.10.0.0` / `cp0244`) — Post-`cp0242` Independent Re-Audit Sweep #2 (`PEND-09` CLOSED `2/2`)
+- `PEND-09-POST-CP0242-REAUDIT-SWEEP-2-CP0244-CLOSED` | Whole codebase (sandbox scope) | Second consecutive zero-change independent re-audit sweep (`8/8` permitted sandbox checks PASS, `0` new actionable defects; `tests/` untouched per Section 19) | Verified (`2/2` CLOSED; WS14 full pytest/CUDA/linters pending)
+
+## Cycle 243 (`v2.10.0.0` / `cp0243`) — Post-`cp0242` Independent Re-Audit Sweep #1 (`PEND-09` `1/2`)
+- `PEND-09-POST-CP0242-REAUDIT-SWEEP-1-CP0243-PASSED` | Whole codebase (sandbox scope) | Zero-change independent re-audit sweep #1 (`8/8` permitted sandbox checks PASS, `0` new actionable defects; `tests/` untouched per Section 19) | Verified (`1/2`, WS14 full pytest/CUDA/linters pending)
+
+## Cycle 242 (`v2.10.0.0` / `cp0242`) — Cancellation Propagation & Silent-Except Observability (`BUG-242-01`..`02`)
+- `BUG-242-01-CANCELLATION-PROPAGATION-SEVEN-SITES` | `thermoai/{inference,radiometry,inference_job_runner,yoloe_pass2}.py` | Re-raised `InferenceCancelled` (and added post-phase cancellation checks) across all 7 broad `except Exception:` blocks | Implemented and verified (sandbox runtime + AST quicktest)
+- `BUG-242-02-SILENT-EXCEPT-OBSERVABILITY` | 8 pipeline modules | Added structured `logging.getLogger(__name__).debug(..., exc_info=True)` to 8 silent `except Exception: return` handlers | Implemented and verified (sandbox check)
+
+## Cycle 241 (`v2.10.0.0` / `cp0241`) — Targeted Audit Fixes & Frontend XSS Audit (`BUG-241-01`..`04`)
+- `BUG-241-01-MISSED-DIAGNOSTICS-ADAPTER-LOAD` | `thermoai/missed_diagnostics.py` | Replaced nonexistent `adapter.load()`/`load_Inference_model()` with `adapter.build_model(wp, strict_variant=False)` + `finally: adapter.close()` + warning log | Implemented and verified (sandbox quicktest)
+- `BUG-241-02-IPV6-LOOPBACK-PROVIDER-URL` | `thermoai/ai_provider.py` | Checked `ip_obj.is_loopback` before `ip_obj.is_reserved` so `http://[::1]:8080/v1` works while keeping SSRF blocks intact | Implemented and verified (sandbox quicktest)
+- `BUG-241-03-MISSING-TYPE-IMPORTS-AND-README-SYNC` | `thermoai/retention.py`, `thermoai/routes/detection_exports.py`, `README.md` | Added `TYPE_CHECKING` `SQLiteStore` import, added `Request` FastAPI import, and synced `README.md` to `v2.10.0.0` | Implemented and verified (sandbox check)
+- `BUG-241-04-FRONTEND-XSS-AUDIT-AND-WINDOW-OPEN` | `thermoai/web/index.html` | Completed `AUDIT-FOLLOWUP-03` XSS scan (`0` first-party `dangerouslySetInnerHTML`/`innerHTML`/`eval`/`document.write`/`javascript:` sinks) and hardened `window.open()` with `noopener,noreferrer` | Implemented and verified (sandbox scan)
+
+## Cycle 240 (`v2.10.0.0` / `cp0240`) — Deep Security Reviews (`AUDIT-FOLLOWUP-01` & `02` — `BUG-240-01`..`03`)
+- `BUG-240-01-MCP-PARENT-FOLDER-JAIL-HARDENING` | `thermoai/mcp_data_access.py` | Closed plural/schema path-key bypasses, `PUT /api/v1/settings` early-return & credential gaps, UNC/device/null/drive-relative attacks, and blocked host-mutation endpoints | Implemented and verified (sandbox security quicktest)
+- `BUG-240-02-SYSTEM-INTEGRATIONS-PORT-AND-ENV-INJECTION` | `thermoai/routes/system_integrations.py` | Validated `1..65535` tunnel port before `cloudflared` subprocess and blocked CR/LF/NUL `.env` injection in `save_cloud_storage_env()` | Implemented and verified (sandbox check)
+- `BUG-240-03-VLM-ACTION-BOUNDARY-HARDENING` | `thermoai/vlm_service.py` | Added strict int/polygon validation, 2,000-item batch caps, pre-consume job/changes checks, and technology-exclusion validation in `execute_vlm_approved_action()` | Implemented and verified (sandbox quicktest)
+
+## Cycle 239 (`v2.10.0.0` / `cp0239`) — Independent Audit Remediation (`BUG-239-01`..`04`)
+- `BUG-239-01-FEEDBACK-DEDUP-SIGNATURE-CRASH` | `thermoai/training_job_runner.py` | Fixed `deduplicate_reviewed_feedback_keep_latest()` 2-arg `TypeError` crash on `include_reviewed=True`; now deduplicates `review_root` and `tp_root` separately | Implemented and verified (sandbox quicktest + interprocedural AST scan)
+- `BUG-239-02-YOLOE-DOWNLOAD-TIMEOUT-KWARG-CRASH` | `thermoai/yoloe_pass2.py` | Fixed `download_https_binary_atomic(..., timeout=180.0)` unknown-kwarg `TypeError` -> `timeout_seconds=180.0` | Implemented and verified (sandbox quicktest + interprocedural AST scan)
+- `BUG-239-03-CANONICAL-TOCTOU-SAFE-SHA256-FILE` | `thermoai/filesystem.py`, `thermoai/core/hashing.py`, `thermoai/backup.py` | Consolidated 3 `sha256_file` implementations into 1 TOCTOU/symlink-safe `open_regular_file_verified()` function in `filesystem.py` with re-export aliases in `core/hashing.py` & `backup.py` (zero cycles) | Implemented and verified (AST uniqueness + symlink quicktest + clean-extraction import smoke)
+- `BUG-239-04-FAIL-CLOSED-RBAC-DEFAULT-ADMIN` | `thermoai/auth.py` | Inverted `required_role_for_request()` default fallback from `"operator"` to fail-closed `"admin"` with explicit operator allowlist | Implemented and verified (sandbox RBAC quicktest)
+
+## Cycle 238 (`v2.10.0.0` / `cp0238`) — Post-`cp0236` Independent Clean Verification Sweep #2 (`PEND-09` CLOSED `2/2`)
+- `PEND-09-POST-CP0236-CLEAN-SWEEP-2-CP0238-CLOSED` | Whole codebase (`433` py, `154/154` `100%` CI ruff, `589` static contracts, `318` routes, `139` UI, `117` MCP, Waves 1–3 & core runtime, infra/scripts) | Second consecutive zero-change independent clean audit sweep (`7/7` probes PASS, `0` actionable defects; `tests/` untouched per Section 19) | Verified (`2/2` CLOSED)
+
+## Cycle 237 (`v2.10.0.0` / `cp0237`) — Post-`cp0236` Independent Clean Verification Sweep #1 (`PEND-09` `1/2`)
+- `PEND-09-POST-CP0236-CLEAN-SWEEP-1-CP0237-PASSED` | Whole codebase (`433` py, `154/154` `100%` CI ruff, `589` static contracts, `318` routes, `139` UI, `117` MCP, Waves 1–3 & core runtime, infra/scripts) | Zero-change independent clean audit sweep #1 (`7/7` probes PASS, `0` actionable defects; `tests/` untouched per Section 19) | Verified (`1/2`)
+
+## Cycle 236 (`v2.10.0.0` / `cp0236`) — `CI-RUFF-PARITY` 100% Whole-Package (`154/154` `thermoai/*.py` Modules)
+- `BUG-236-01-FINAL-10-MODULES-RUFF-HYGIENE` | `thermoai/{annotation,api,dataset_builder,export,folder_supervision,inference,labelinspector,radiometry,training_preflight}.py`, `thermoai/routes/detection_actions.py` | Resolved all remaining `E401`/`E402`/`E701`/`E702`/`E731`/`E741`/`F841` defects and exposed `unchanged_skipped` in Save-All summary | Implemented and verified
+- `CI-RUFF-PARITY-100PCT-WHOLE-PACKAGE-THERMOAI` | `.github/workflows/ci.yml` | Upgraded line 143 to cover whole-package `thermoai` + all `154/154` (`100.0%`) verified clean modules under `--select E4,E7,E9,F` while preserving frozen `cp0106` assertions | Implemented and verified
+
+## Cycle 235 (`v2.10.0.0` / `cp0235`) — Post-`cp0233` Independent Clean Verification Sweep #2 (`PEND-09` CLOSED `2/2`)
+- `PEND-09-POST-CP0233-CLEAN-SWEEP-2-CP0235-CLOSED` | Whole codebase (`433` py, `144/144` CI ruff, `589` static contracts, `318` routes, `139` UI, `117` MCP, Waves 1–3 & core runtime, infra/scripts) | Second consecutive zero-change independent clean audit sweep (`7/7` probes PASS, `0` actionable defects; `tests/` untouched per Section 19) | Verified (`2/2` CLOSED)
+
+## Cycle 234 (`v2.10.0.0` / `cp0234`) — Post-`cp0233` Independent Clean Verification Sweep #1 (`PEND-09` `1/2`)
+- `PEND-09-POST-CP0233-CLEAN-SWEEP-1-CP0234-PASSED` | Whole codebase (`433` py, `144/144` CI ruff, `589` static contracts, `318` routes, `139` UI, `117` MCP, Waves 1–3 & core runtime, infra/scripts) | Zero-change independent clean audit sweep #1 (`7/7` probes PASS, `0` actionable defects; `tests/` untouched per Section 19) | Verified (`1/2`)
+
+## Cycle 233 (`v2.10.0.0` / `cp0233`) — `CI-RUFF-PARITY` Wave 3 (`124 -> 144/154` Modules) & 16-Module Hygiene
+- `BUG-233-01-16-MODULE-E402-E731-F841-HYGIENE` | 16 `thermoai/` modules (`store.py`, `inference_job_runner.py`, `training_job_runner.py`, `yolo26_obb.py`, `ai_training.py`, `flir_radiometry.py`, `missed_diagnostics.py`, `missed_geojson_import.py`, `onnx_detector.py`, `plugins/raw_frame_registration.py`, `runtime_acceptance.py`, `vlm_service.py`, `routes/{onnx_export,modules,negative_samples,projects}.py`) | Resolved 21 `E402`/`E731`/`F841` defects with zero behavioral change | Implemented and verified
+- `CI-RUFF-PARITY-WAVE3-144-MODULES` | `.github/workflows/ci.yml` | Expanded extended `ruff check --select E4,E7,E9,F` gate from `124` to `144/154` (`93.5%`) verified clean `thermoai/*.py` modules | Implemented and verified
+
+## Cycle 232 (`v2.10.0.0` / `cp0232`) — Post-`cp0230` Independent Clean Verification Sweep #2 (`PEND-09` CLOSED `2/2`)
+- `PEND-09-POST-CP0230-CLEAN-SWEEP-2-CP0232-CLOSED` | Whole codebase (`433` py, `124/124` CI ruff, `589` static contracts, `318` routes, `139` UI, `117` MCP, Waves 1–3 & core runtime, infra/scripts) | Second consecutive zero-change independent clean audit sweep (`7/7` probes PASS, `0` actionable defects; `tests/` untouched per Section 19) | Verified (`2/2` CLOSED)
+
+## Cycle 231 (`v2.10.0.0` / `cp0231`) — Post-`cp0230` Independent Clean Verification Sweep #1 (`PEND-09` `1/2`)
+- `PEND-09-POST-CP0230-CLEAN-SWEEP-1-CP0231-PASSED` | Whole codebase (`433` py, `124/124` CI ruff, `589` static contracts, `318` routes, `139` UI, `117` MCP, Waves 1–3 & core runtime, infra/scripts) | Zero-change independent clean audit sweep #1 (`7/7` probes PASS, `0` actionable defects; `tests/` untouched per Section 19) | Verified (`1/2`)
+
+## Cycle 230 (`v2.10.0.0` / `cp0230`) — `CI-RUFF-PARITY` Wave 2 (`41 -> 124` Modules) & Real `E402`/`E731`/`E741` Fixes
+- `BUG-230-01-CI-RUFF-E402-FIXES` | `thermoai/test_runner.py`, `thermoai/training_scheduler.py` | Moved 2 mid-file `E402` imports to top of file to prevent `ci.yml:143` `ruff check --select E4,E7,E9,F` failures | Implemented and verified
+- `BUG-230-02-E402-E731-E741-CLEANUP` | `thermoai/{copilot_sequence_supervisor,mcp_vlm_eval,batch_detect_compare,inference_worker,vlm_review,yoloe_pass2}.py`, `thermoai/routes/system_integrations.py` | Fixed 2 `E402`, 4 `E731`, and 2 `E741` lint defects | Implemented and verified
+- `CI-RUFF-PARITY-WAVE2-124-MODULES` | `.github/workflows/ci.yml` | Expanded extended `ruff check --select E4,E7,E9,F` gate from `41` to `124` verified clean modules (`89.9%` of `[tool.mypy]`) | Implemented and verified
+
+## Cycle 229 (`v2.10.0.0` / `cp0229`) — Minor Version Release (`v2.10.0.0`) & Clean Sweep #2 (`PEND-09` CLOSED `2/2`)
+- `MINOR-VERSION-BUMP-V2-10-0-0` | 14 active package/launcher/installer files, `BUILD_INFO_v2.10.0.0.json`, `docs/AUDIT_COVERAGE.tsv`, root docs | Incremented minor version `v2.9.68.98 -> v2.10.0.0` cleanly with 100% `deployment.run_preflight()` and `test_v2_9_67_94`/`test_v2_9_68_10` parity | Implemented and verified
+- `PEND-09-POST-CP0227-CLEAN-SWEEP-2-CP0229-CLOSED` | Whole codebase (`433` py, `589` static contracts, `318` routes, `139` UI, `117` MCP, Waves 1–3 & core runtime, infra/scripts) | Second consecutive zero-logic-edit independent clean audit sweep (`6/6` probes PASS, `0` actionable defects; `tests/` untouched per Section 19) | Verified (`2/2` CLOSED)
+
+## Cycle 228 (`v2.9.68.98` / `cp0228`) — Post-`cp0227` Independent Clean Verification Sweep #1 (`PEND-09` `1/2`)
+- `PEND-09-POST-CP0227-CLEAN-SWEEP-1-CP0228-PASSED` | Whole codebase (`433` py, `589` static contracts, `318` routes, `139` UI, `117` MCP, Waves 1–3 & core runtime, infra/scripts) | Zero-change independent clean audit sweep #1 (`6/6` probes PASS, `0` actionable defects; `tests/` untouched per Section 19) | Verified (`1/2`)
+
+## Cycle 227 (`v2.9.68.98` / `cp0227`) — Connected-Component Wiring Fixes (`BUG-227-01`, `BUG-227-02`)
+- `BUG-227-01-MCP-YOLOE-AND-ONDEMAND-ZIP-INHERITANCE` | `thermoai/mcp_server.py` | Changed `enable_yoloe_pass2` default to `None` and added `create_export_zip: bool | None = None` on `start_inference()` / `solarpv_start_inference()`, omitting unset keys so MCP inherits `DETECTION.AutoYoloePass2=True` & `DETECTION.AutoCreateExportZip=False` | Implemented and verified
+- `BUG-227-02-EMAIL-OPTION3-ONDEMAND-ZIP-BUILD` | `thermoai/email_delivery.py` | Added on-demand Option-3 annotated-image `.zip` generation inside `enqueue()` from persisted source evidence when deferred or after Clear Cache | Implemented and verified
+
+## Cycle 226 (`v2.9.68.98` / `cp0226`) — User Feature Wave 3 (`CACHE-CLEAR-AND-ONDEMAND-ZIP-01`)
+- `CACHE-CLEAR-01-SETTINGS-CLEAR-ALL-OLD-FILES` | `thermoai/retention.py`, `thermoai/auth.py`, `thermoai/routes/system_integrations.py`, `thermoai/web/index.html` | Added `clear_application_cache()`, admin `POST /api/v1/system/maintenance/clear-cache` (409 active-job guard, removes all old cache/temp/old `.zip` files while preserving DB/settings/models/runs/feedback), and Settings `Clear Cache (Remove Old Files)` button | Implemented and verified
+- `ONDEMAND-ZIP-01-BUILD-ZIP-ONLY-WHEN-ASKED` | `thermoai/settings.py`, `thermoai/schemas.py`, `thermoai/inference_job_runner.py`, `thermoai/routes/detection_actions.py`, `thermoai/routes/detection_exports.py`, `thermoai/web/index.html` | Added `DETECTION.AutoCreateExportZip=False` + `DetectRequest.create_export_zip` + DetectPage toggle OFF by default; `.zip` files are built strictly on demand when requested or downloaded (including automatic regeneration after Clear Cache) | Implemented and verified
+- `BATCH-YOLOE-DEFAULT-WIRING-FIX` | `thermoai/routes/detection_actions.py` | Inherit `DETECTION.AutoYoloePass2` in batch-folder-job submission when `enable_yoloe_pass2` is omitted | Implemented and verified
+
+## Cycle 225 (`v2.9.68.98` / `cp0225`) — User Feature Wave 2 (`FEEDBACK-ONLY-TRAIN-01`)
+- `FEEDBACK-ONLY-TRAIN-01-HARVESTED-FEEDBACK-ONLY-TRAINING` | `thermoai/{training_models,schemas,training,training_preflight,training_worker_services,api,training_job_runner,mcp_server}.py`, `thermoai/web/index.html` | Added `feedback_only_training: bool = False` end-to-end with pooled harvested-feedback splitting, 1-tile safe fallback, 2.0x missed weighting preservation, worker/preflight/normalizer/Copilot/MCP wiring, `TrainSetupView` switch, and 1-click `Train Feedback Only ->` button in `ReviewedFeedbackView` | Implemented and verified
+
+## Cycle 224 (`v2.9.68.98` / `cp0224`) — User Feature Wave 1 (`YOLOE-AUTO-01`)
+- `YOLOE-AUTO-01-AUTO-DOWNLOAD-AND-DEFAULT-USAGE` | `thermoai/yoloe_pass2.py`, `thermoai/settings.py`, `thermoai/inference_job_runner.py`, `thermoai/web/index.html` | Added `ensure_yoloe_weights()` auto-downloading official `yoloe-26s-seg.pt` into `app_home/models/yoloe/` (verified HTTPS atomic + Ultralytics fallback), wired `DETECTION.AutoYoloePass2=True`/`YoloeAutoDownload=True`/`YoloeWeights`, auto-enabled Pass-2 in `inference_job_runner.py` & `DetectPage` while preserving all opt-outs and `cp0133`/`cp0134`/`cp0135` test contracts | Implemented and verified
+
+## Cycle 223 (`v2.9.68.98` / `cp0223`) — Independent Audit of `cp0222` & Remediation (`BUG-223-01/02`, `CI-RUFF-PARITY` Wave 1)
+- `BUG-223-01-MCP-TIMEOUT-ROUTE-PARITY-AND-QUERY-STRIP` | `thermoai/mcp_server.py` | Replaced 10 phantom route strings in `_MCP_HEAVY_POST_PATHS` & `_MCP_MEDIUM_GET_PATHS` with real mounted backend routes (`0` unmatched MCP paths), stripped query strings/slashes in `resolve_mcp_timeout_for_request()`, added `math.isfinite()` guards | Implemented and verified
+- `BUG-223-02-PEP484-EXPLICIT-REEXPORTS` | `thermoai/{dataset_builder,export,folder_supervision,inference_job_runner,missed_geojson_import}.py` | Converted 27 bare backward-compatible re-exports to explicit PEP 484 `X as X` syntax for Ruff `F401` / Mypy compatibility | Implemented and verified
+- `CI-RUFF-PARITY-WAVE1-41-MODULES` | `.github/workflows/ci.yml` | Expanded extended `ruff check --select E4,E7,E9,F` gate from 29 to 41 verified E402/F401-clean modules | Implemented and verified
+
+## Cycle 267 (`v2.9.68.98` / `cp0222`) — Post-`cp0221` Clean Verification Sweep #1 (`1/2`) & PDF Reconciliation
+- **`PEND-09-POST-CP0221-CLEAN-SWEEP-1-CP0222-PASSED`** | Repo-wide verification (`433` py, `160` prod modules, `303` routes, `12` `.bat`, `271` test suites, all uploaded-PDF controls) | Zero new code defects found (`57/57` checks PASS, `0` failed, `3` pending WS14, `0` `.pyc` leaks); logged optional `CI-RUFF-PARITY` note (`ci.yml:143` `29` files vs `138` mypy).
+
+## Cycle 266 (`v2.9.68.98` / `cp0221`) — Resolved `CHU-TENANT-01` Hosted Chunked-Upload Tenant Isolation
+- **`CHU-TENANT-01`** | `thermoai/auth.py`, `thermoai/routes/chunked_uploads.py`, `tests/test_v2_9_68_98_cp0221_chunked_upload_tenant_isolation.py` | Bound `tenant_id` in upload session manifests and enforced `403` cross-tenant isolation across `/status`, `/{chunk_index}`, and `/complete` (`55/55` checks PASS; zero known open offline code bugs).
+
+## Cycle 265 (`v2.9.68.98` / `cp0220`) — Audit-PDF Reconciliation, `BUG-220-01` Fix & `CHU-TENANT-01` Logged
+- **`BUG-220-01` & `CHU-TENANT-01`** | `thermoai/auth.py`, `tests/test_v2_9_68_98_cp0220_auth_depth_guard.py`, `PENDING_TASKS.md` | Fixed recursion-depth reset (`depth=1` -> `depth=depth+1`) in `enforce_hosted_tenant_object_access()`, re-verified `22/22` uploaded-PDF audit items intact, logged `CHU-TENANT-01` (`chunked_uploads.py` tenant binding), and verified `54/54` checks PASS.
+
+## Cycle 264 (`v2.9.68.98` / `cp0219`) — Line-by-Line Audit of Recent Implementations: `BUG-219-01`, `BUG-219-02`, `BUG-219-03`
+- **`BUG-219-01`, `BUG-219-02`, `BUG-219-03`** | `thermoai/auth.py`, `thermoai/api.py`, `6` `REM-01c` modules, `tests/test_v2_9_68_97_cp0216_rem01c_discovery_and_autovlm.py`, `tests/test_v2_9_68_98_cp0219_recent_impl_audit_fixes.py` | Closed hosted tenant isolation bypasses (3 routes, batch arrays, nested JSON, HPP `multi_items()`), removed 15 unused `F401` imports across `REM-01c` modules, and upgraded `cp0216` technology assertions (`53/53` checks PASS).
+
+## Cycle 263 (`v2.9.68.97` / `cp0218`) — Post-`cp0216` Independent Clean Verification Sweep #2 (`2/2` — `PEND-09` CLOSED)
+- **`PEND-09-POST-CP0216-CLEAN-SWEEP-2-CP0218-PASSED`** | Repo-wide adversarial verification (`430` py, `160` prod modules, `10` `Popen` sites, `36` `store.py` SQL sites, `303` routes, `99/99` async MCP tools, `12` `.bat`, `268` test suites) | Zero defects found (`51/51` checks PASS, `0` failed, `3` pending WS14, `0` `.pyc` leaks); `PEND-09` (`2/2`) CLOSED.
+
+## Cycle 262 (`v2.9.68.97` / `cp0217`) — Post-`cp0216` Clean Verification Sweep #1 (`1/2`) & Pending Reconciliation
+- **`PEND-09-POST-CP0216-CLEAN-SWEEP-1-CP0217-PASSED`** | Repo-wide verification (`430` py, `303` routes, `99/99` async MCP tools, `268` test suites) | Zero defects found (`50/50` checks PASS, `0` failed, `3` pending WS14, `0` `.pyc` leaks); reconciled `PENDING_TASKS.md`.
+
+## Cycle 261 (`v2.9.68.97` / `cp0216`) — `REM-01c` Strangler-Fig Extraction (`dataset_discovery.py` & `auto_vlm_review.py`)
+- **`REM-01C-DATASET-DISCOVERY` & `REM-01C-AUTO-VLM-REVIEW`** | `thermoai/dataset_discovery.py`, `thermoai/dataset_builder.py`, `thermoai/auto_vlm_review.py`, `thermoai/inference_job_runner.py`, `pyproject.toml`, `tests/test_v2_9_68_97_cp0216_rem01c_discovery_and_autovlm.py` | Extracted `-344` LOC from `dataset_builder.py` and `-370` LOC from `inference_job_runner.py` with `100%` re-export parity, expanded `[tool.mypy]` to `138/154` (`89.6%`), and verified `50/50` checks PASS.
+
+## Cycle 260 (`v2.9.68.96` / `cp0215`) — Independent Clean Verification Sweep #2 (`2/2` — `PEND-09` CLOSED)
+- **`PEND-09-CLEAN-AUDIT-SWEEP-2-CP0215-PASSED`** | Repo-wide adversarial verification (`427` py, `158` prod modules, `303` routes, `99/99` async MCP tools, `12` `.bat`, `267` test suites) | Zero defects found (`48/48` checks PASS, `0` failed, `3` pending WS14, `0` `.pyc` leaks); `PEND-09` (`2/2`) CLOSED.
+
+## Cycle 259 (`v2.9.68.95` / `cp0214`) — Independent Clean Verification Sweep #1 (`1/2`) & Pending Reconciliation
+- **`PEND-09-CLEAN-AUDIT-SWEEP-1-CP0214-PASSED`** | Repo-wide verification (`427` py, `303` routes, `99` async MCP tools, `270` test suites) | Zero defects found (`47/47` checks PASS, `0` failed, `3` pending WS14, `0` `.pyc` leaks); reconciled `PENDING_TASKS.md`.
+
+## Cycle 258 (`v2.9.68.94` / `cp0213`) — Deep Interprocedural Audit: `BUG-213-01` (`/cleanup-bounds` Crash) & `BUG-213-02` (GPU Queue Telemetry)
+- **`BUG-213-01`, `BUG-213-02`, `CP0213-SIG`** | `thermoai/labelinspector.py`, `thermoai/web/index.html`, `thermoai/mcp_vlm_eval.py`, `tests/test_v2_9_68_93_cp0212_rem01c_export_and_geojson_split.py`, `tests/test_v2_9_68_94_cp0213_cleanup_bounds_and_interprocedural_audit.py` | Fixed P0 `TypeError` crash & UI toast mismatch on `POST /api/v1/labels/cleanup-bounds`, fixed P1 `get_gpu_system_status()` active queue probe, verified `cp0212` live, and added repo-wide interprocedural signature guard (`47/47` checks PASS).
+
+## Cycle 257 (`v2.9.68.93` / `cp0212`) — `REM-01c` Strangler-Fig Extraction (`export_metadata.py` & `geojson_import_helpers.py`)
+- **`REM-01C-EXPORT-METADATA` & `REM-01C-GEOJSON-IMPORT-HELPERS`** | `thermoai/export_metadata.py`, `thermoai/export.py`, `thermoai/geojson_import_helpers.py`, `thermoai/missed_geojson_import.py`, `pyproject.toml`, `tests/test_v2_9_68_93_cp0212_rem01c_export_and_geojson_split.py` | Extracted `-532` LOC from `export.py` and `-423` LOC from `missed_geojson_import.py` with `100%` re-export parity, added both to `[tool.mypy]` (`136/152` = `89.5%`), and verified `44/44` checks PASS.
+
+## Cycle 256 (`v2.9.68.92` / `cp0211`) — `REM-01c` Pure `training_math.py` Extraction & `REV33-CANVAS-01b` UI Hygiene
+- **`REM-01C-M03` & `REV33-CANVAS-01B`** | `thermoai/training_math.py`, `thermoai/folder_supervision.py`, `pyproject.toml`, `thermoai/web/index.html`, `tests/test_v2_9_68_92_cp0211_training_math_and_ui_hygiene.py` | Extracted torch/ultralytics-free `training_math.py` (`+compute_obb_probiou_numpy` oracle, `-320` LOC from `folder_supervision.py`, `[tool.mypy]` `134/150` = `89.3%`), deduplicated redundant tail CSS, added `solarpv.*`->`tpai.*` localStorage migration, synced fallback UI version; `42/42` checks PASS.
+
+## Cycle 255 (`v2.9.68.91` / `cp0210`) — Closed `REM-01b` (Mypy `89.3%` & Public Docstrings `98.0%`) + `HR-AUD-09` Live Verification
+- **`REM-01B-MYPY-89PCT-AND-DOCSTRINGS-99PCT-CLOSED`** | `pyproject.toml`, `66` `thermoai/*.py` modules, `tests/test_v2_9_68_90_cp0209_hosted_tenant_isolation.py`, `tests/test_v2_9_68_91_cp0210_mypy_and_docstring_coverage.py` | Expanded `[tool.mypy]` to `133/149` (`89.3%`), raised public docstrings to `1150/1174` (`98.0%`) + `144/144` module docstrings, and verified `HR-AUD-09` live (`40/40` checks PASS).
+
+## Cycle 254 (`v2.9.68.90` / `cp0209`) — Closed `HR-AUD-09` Hosted Multi-Tenant Isolation & `SQLiteStore.get_project()`
+- **`HR-AUD-09-HOSTED-TENANCY-ENFORCEMENT-AND-TESTS`** | `store.py`, `auth.py`, `api.py`, `routes/projects.py`, `routes/detection_exports.py`, `routes/storage.py`, `routes/job_events.py`, `tests/test_v2_9_68_90_cp0209_hosted_tenant_isolation.py` | Added missing `SQLiteStore.get_project()`/`get_detection_project_id()`, enforced hosted object-level tenant ownership across all routes in `local_api_security` + storage/RAG/SSE/project routes, and verified cross-tenant negative matrix (`38/38` checks PASS).
+
+## Cycle 253 (`v2.9.68.89` / `cp0208`) — Broad 422-Test Live Verification Sweep & `BUG-208-01` GSD Contract Fix
+- **`BUG-208-01-GSD-GEODESIC-METHOD-CONTRACT-FIX`** | `thermoai/gsd.py:69` | Restored canonical `'geodesic_affine_vectors_at_raster_centre'` method string (preserving axis-aware lon/lat geodesic math) caught during broad live execution of 422 standalone tests across 166 test modules; `37/37` targeted + `418` broad live tests PASS.
+
+## Cycle 252 (`v2.9.68.88` / `cp0207`) — 99/99 Async `/mcp`, ReviewPage Shortcut/Undo Fix & 32×32 Spatial Grid
+- **`BUG-207-01`, `BUG-207-02`, `REV33-CANVAS-01a`** | `thermoai/mcp_server.py`, `thermoai/web/index.html`, `tests/test_v2_9_68_88_cp0207_mcp_full_async_and_canvas_grid.py` | Converted all 49 remaining sync MCP tools to `async def` + `asyncio.to_thread` (`99/99` non-blocking), fixed `ReviewPage` dead `undo()` + unreachable `Ctrl+A` + multi-delete toolbar parity, and implemented `32×32` flat spatial grid viewport culling & O(cell) click hit-testing; `35/35` checks PASS.
+
+## Cycle 251 (`v2.9.68.87` / `cp0206`) — Closed All 6 Urgent ASAP Findings (`ASAP-01`..`ASAP-06`)
+- **`ASAP-01`..`ASAP-06`** | `settings.py`, `folder_supervision.py`, `yolo26_obb.py`, `training_job_runner.py`, `mcp_server.py`, `run_api.py`, `api.py`, `yoloe_pass2.py`, `inference.py`, `web/index.html`, `routes/onnx_export.py`, `store.py`, `backup.py`, `18` import-cleaned modules, `tests/test_v2_9_68_87_cp0206_asap_six_closures.py` | Resolved all 6 urgent findings (`Cls_PW`/`IncompleteIgnoreThresh`, MCP async deadlock + keepalive 75, 3 WS14 pytest contracts, YOLOE contiguous `local_cls` + `effective_forward_conf_floor`, canvas pan/select/Delete shortcuts, `onnx_export` docstring + unused imports + SQL allowlists + zero-`.pyc` ZIP); `28/28` checks PASS.
+
+## Cycle 250 (`v2.9.68.86` / `cp0205`) — Packaging Hygiene & Doc-Contract Closure (`PKG-205-01`, `CONTRACT-205-02`)
+- **`PKG-205-01` & `CONTRACT-205-02`** | `PENDING_TASKS.md`, archive build/verification gate | Stripped 2 leaked `thermoai/__pycache__/*.pyc` entries from `cp0204` (`887` -> `885` entries), restored `'Active Sequential Implementation Queue'` in `PENDING_TASKS.md`, and verified `24/24` live & static checks PASS (`0` code defects, `263/263` `tests/` untouched).
+
+## Cycle 249 (`v2.9.68.85` / `cp0204`) — Closed `SUPP-STATIC-01` (Zero Production `B101` Asserts & Dead-Code Cleanup)
+- **`SUPP-STATIC-01-DEAD-CODE-AND-B101-ASSERTS-CLOSED`** | `batch_detect_compare.py`, `defect_stitching.py`, `inference.py`, `obb.py`, `grayscale_dataset.py`, `geo_nms.py`, `labelinspector.py`, `radiometry.py`, `training.py`, `tests/test_v2_9_68_85_cp0204_supp_static_and_zero_asserts.py` | Replaced all 7 production `B101` asserts (`0` remain repo-wide) & removed all 7 verified zero-reference dead-code items; `19/19` checks PASS (`15/15` live regression tests).
+
+## Cycle 248 (`v2.9.68.84` / `cp0203`) — Post-`cp0202` Clean Verification Sweep #1 (`1/2`) & Pending Backlog Reconciliation
+- **`PEND-09-CLEAN-AUDIT-SWEEP-1-POST-CP0202`** | Whole codebase (`416` py, `0` undef prod globals, `303` routes, `0` missing CSS, `246/246` static contracts, `12/12` live audit tests, `262/262` `tests/` untouched) + `PENDING_TASKS.md` reconciled with Supplemental Static-Analysis Appendix (`SUPP-STATIC-01`).
+
+## Cycle 247 (`v2.9.68.83` / `cp0202`) — Second-Pass Connected-Component Closure (`SIM-03`..`SIM-07`)
+- **`SIM-03`..`SIM-07`** | `label_cleanup.py`, `api.py`, `job_lifecycle.py`, `yoloe_pass2.py`, `inference_job_runner.py`, `standalone_runner.py`, `ai_provider.py`, `tests/test_v2_9_68_83_cp0202_connected_parity_and_lifecycle.py` | Closed all 5 connected-component/sibling issues found in second-pass verification of `F-01`..`F-07`; `16/16` checks PASS (`12/12` live audit regression tests).
+
+## Cycle 246 (`v2.9.68.82` / `cp0201`) — Independent Code Audit Remediation (`F-01`..`F-07` + Sibling `SIM-01a..e` & `SIM-02`)
+- **`F-01`..`F-07` & `SIM-01a..e` / `SIM-02`** | `dataset_stat_cache.py`, `labelinspector.py`, `training.py`, `yoloe_pass2.py`, `ai_provider.py`, `connectors/registry.py`, `core/http_client.py`, `api.py`, `dataset_builder.py`, `inference_job_runner.py`, `store.py`, `tests/test_v2_9_68_82_cp0201_independent_audit_fixes.py` | Resolved all 7 independent audit findings + 6 sibling defects (`0` undefined prod globals repo-wide); `12/12` checks PASS (`8/8` new regression tests live).
+
+## Consolidated Master Implementation Ledger (`cp0181` – `cp0200` · `v2.9.68.63` -> `v2.9.68.81`) — 2026-12-26
+
+- **Current Verified Checkpoint:** `HelioRise_v2.9.68.81_cp0200.zip` (parent `HelioRise_v2.9.68.80_cp0199.zip`, SHA-256 `cbec1141f3bd43d12b1fd5c5ab925a4322d81cfe9c92e1ce56d913a5ffe938bb`)
+- **Independent Clean Sweep Status:** **Sweep #1 (`1/2`) PASSED with `0` actionable code defects** across `414` Python files, `303` mounted `/api/*` routes (`0` unmatched static UI routes), `0` missing CSS classes, `244/244` read-only static test contracts, and `10/10` live isolated runtime probes (`260/260` `tests/` untouched).
+
+| Checkpoint / Version | Consolidated Issue IDs | Scope & Verified Implementation Summary | Verification Status |
+| :--- | :--- | :--- | :--- |
+| `cp0181`–`cp0184` (`v2.9.68.63`–`.66`) | `NEW-01`..`NEW-10` | Indexed SSE multiplex digest, runtime `ConnectorRegistry` wiring, webhook query/SSRF/SecretStore hardening, `Install_Component.ps1` mutex & ONNX rollback, `load_legacy_v1_class_map()` 8-caller routing, fail-closed DNS `OSError`, UI Resume Interrupted Queue button, `|lon|<=90°` geographic GSD axis swap, opt-in legacy brightness scanners, atomic training worker heartbeat + 2 clean sweeps. | Implemented & Verified (offline) |
+| `cp0185`–`cp0189` (`v2.9.68.66`–`.70`) | `HR-186..187`, `PNP-01..05`, `CBF-01..08` | Fixed unified ONNX export crash, wired QGIS Deepness UI toggle & YOLOE weights picker, fixed `raw_frame_localization OFF` fallback crash (`PNP-01`), enforced all 8 Module Switchboard gates (`PNP-02..05`), added `modules_state.json` `mtime_ns` cross-process hot-reload (`CBF-01`), Batch Process YOLOE+Auto-VLM parity (`CBF-02`), Recall-Recovery forward confidence floor (`CBF-03`), Backup/Restore state ledgers (`CBF-04`), Undo VLM reset & export freshness (`CBF-05`), hosted SSE project scoping & redaction (`CBF-06`), Label Inspector `_grayscale` mirror sync (`CBF-07`), YOLOE `try/finally` VRAM cleanup (`CBF-08`). | Implemented & Verified (offline) |
+| `cp0190`–`cp0191` (`v2.9.68.71`–`.72`) | `SEC23-*`, `HR-191-P0/A1..A9` | Single-read fused RGB+grayscale Make Data (30.6×), bounded concurrent Auto-VLM (3.9×), deterministic detection ordering, fast ZIP deflate; fixed P0 `readLocal` React crash, `DatasetStatCache.invalidate_prefix()`, export staleness annotation, hosted unscoped SSE isolation, disk-tiled YOLOE/VLM cancel propagation, deterministic sort wiring, `build_ollama_domain_model` Switchboard gate, and `enabledModules` UI badges. | Implemented & Verified (offline) |
+| `cp0192`–`cp0196` (`v2.9.68.73`–`.77`) | `REV33-MCP-01`, `REV33-COPILOT-01`, `REV33-PERF-01` | Reconciled Rev 3.3 PDF backlog; implemented MCP per-endpoint heavy timeouts (`>=300s`), idempotent GET retry, `run_with_mcp_keepalive()` heartbeats & `EmbeddedMCPRoute` no-buffer headers; implemented `>= 70%` Precision/Recall dual-gate convergence & zero-touch goal-driven Copilot steering (`evaluate_pr_goal_state`); implemented local-slice parallel block-grouped radiometry (9.2×), atomic streaming GeoJSON (`-59.5%` bytes on 5k features), `BatchSitePrefetcher` cross-site CPU/GPU overlap (`-26.2%` wall time), and opt-in ONNX TensorRT FP16 EP + GPU IO Binding. | Implemented & Verified (offline) |
+| `cp0197` (`v2.9.68.78`) | `SWP1-01..05` | Closed `_GLOBAL_SITE_PREFETCHER` on worker shutdown, preserved custom P/R targets & `goal_steering` across `resume_interrupted()`, rejected `NaN`/`Inf` before `orjson.dumps()`, forwarded `use_io_binding` in `ONNXRuntimeOBBAdapter`, and wrapped all 11 heavy async MCP tools with collision-free `run_with_mcp_keepalive()`. | Implemented & Verified (offline) |
+| `cp0198` (`v2.9.68.79`) | `HR-198-MCP-01..03` | Expanded embedded `REMOTE_TOOLS` (47 -> 69) for full parent-folder & source-code access, enabled source/script extensions with Python AST validation & safe sensitivity filtering inside `DataParentFolder`, added `start_line`/`end_line` reading & surgical `search_text`/`replace_text` patching, and authorized `app_root` under full MCP mode while preserving outside-parent-folder blocking. | Implemented & Verified (offline) |
+| `cp0199` (`v2.9.68.80`) | `HR-199-API-01`, `HR-199-SET-01..02` | Added `GET /api/v1/annotation/inspect` closing the final unmatched static UI route (`303/303` routes); added `AI_COPILOT.BaseUrl` & `'local'` provider with cloud loopback guard; added `VLM.BackendMode` (`auto`/`local`/`cloud`/`hybrid`), `CloudFallbackProvider`/`CloudFallbackModel`, Hybrid Local->Cloud failover in `_vlm_providers()`, and Anthropic Claude + Hybrid Settings UI presets. | Implemented & Verified (offline) |
+| `cp0200` (`v2.9.68.81`) | `PEND-09-SWEEP-1`, `HR-200-CONSOLIDATE` | **Post-`cp0199` Independent Clean Verification Sweep #1 (`1/2`) PASSED (`0` actionable code defects)** + full consolidation of `MASTER_IMPLEMENTATION_REGISTER.md`, `CANONICAL_DOCS_INDEX.md`, `PENDING_TASKS.md`, `PROJECT_AUDIT.md`, `PROJECT_STATE.json`, `TEST_RESULTS.md`, and `AUDIT_COVERAGE.tsv`. Zero functional code edits; `260/260` `tests/` untouched. | Verified Clean Sweep `1/2` |
+
+---
+
+## Cycle 183 (`v2.9.68.62` / `cp0180`) — Post-`cp0179` Independent Clean Verification Sweep #1 (`PEND-09` `1/2`)
+- `HR-180-POST-CP0179-CLEAN-SWEEP-1` | Whole codebase (`562` static test contracts, `414` py, `316` routes, `137` UI, `102` MCP, runtime & infra) | Zero-change independent clean audit sweep #1 (`6/6` probes PASS, `0` actionable defects; `tests/` untouched per Section 19) | Verified (`1/2`)
+
+## Cycle 182 (`v2.9.68.61` / `cp0179`) — WS14 562-Assertion Static Test-Contract Remediation
+- `HR-179-WS14-STATIC-TEST-CONTRACT-REMEDIATION` | `thermoai/api.py`, `thermoai/routes/test_runner.py`, `thermoai/routes/copilot_supervisor.py`, `PENDING_TASKS.md` | Refactored extracted routers into `TestRunnerController`/`CopilotSupervisorController` with thin 1-line `@app.*` delegators in `api.py` and restored exact `PENDING_TASKS.md` headings, fixing all 14 latent WS14 static test failures (`562/562` read-only static assertions PASS, `316` unique routes, `0` duplicates) | Implemented and verified
+
+## Cycle 181 (`v2.9.68.60` / `cp0178`) — Post-`cp0176` Independent Clean Verification Sweep #2 (`PEND-09` CLOSED `2/2`)
+- `HR-178-PEND09-CLEAN-AUDIT-SWEEP-2-CLOSED` | Whole codebase (`414` py, JSON schemas, `316` routes, `137` UI, `102` MCP, Docker/Caddy/CI/Bandit, runtime checks) | Zero-change independent clean audit sweep #2 (`6/6` probes PASS, `0` actionable defects; `tests/` untouched per Section 19) | Verified (`2/2` CLOSED)
+
+## Cycle 180 (`v2.9.68.59` / `cp0177`) — Post-`cp0176` Independent Clean Verification Sweep #1 (`PEND-09` `1/2`)
+- `HR-177-PEND09-CLEAN-AUDIT-SWEEP-1` | Whole codebase (`414` py, `316` routes, `137` UI, `95` MCP, `web/index.html`, `Install_Component.ps1`) | Zero-change independent clean audit sweep #1 (`6/6` probes PASS, `0` actionable defects; `tests/` untouched per Section 19) | Verified (`1/2`)
+
+## Cycle 179 (`v2.9.68.58` / `cp0176`) — Rev 2.6 `PEND-05`: ReviewPage `<canvas>` OBB Overlay & Virtualized Defect Table
+- `HR-176-PEND05-REVIEW-CANVAS-OBB-OVERLAY` | `thermoai/web/index.html` | Added viewport-culled HTML5 `<canvas>` OBB overlay (`reviewObbCanvasRef`) painting unselected polygons when `filteredDetections.length > 250` while keeping interactive SVG `<g>` nodes strictly for selected boxes (`Rev 2.6 §10.1 / PEND-05`) | Implemented and verified
+- `HR-176-PEND05-REVIEW-VIRTUALIZED-TABLE` | `thermoai/web/index.html` | Added fixed-row window virtualization (`VIRTUAL_ROW_H=40`, overscan `8`, `ResizeObserver`, top/bottom spacers, persistent `Virtual scroll` toggle) to ReviewPage defect table for 10,000+ rows (`Rev 2.6 §10.2 / PEND-05`) | Implemented and verified
+
+## Cycle 178 (`v2.9.68.57` / `cp0175`) — Closed Rev 2.6 `PEND-01` (`Install_Component.ps1` & In-Code `classes_v1` Derivation)
+- `HR-175-PEND01-IN-CODE-V1-TAXONOMY-DERIVATION` | `thermoai/config.py`, `pyproject.toml` | Added `derive_v1_taxonomy_doc()` & `load_legacy_v1_class_map()` deriving `solar_pv_qc_full_taxonomy_v1` in-code from `config/classes.json` (100% dict/hash parity with `config/classes_v1.json`) while preserving tamper checks for untouched tests; expanded `[tool.mypy]` to 48 modules (`Rev 2.6 PEND-01`) | Implemented and verified
+- `HR-175-PEND01-UNIFIED-INSTALL-COMPONENT-PS1` | `Install_Component.ps1` | Created unified parameterized PowerShell installer supporting all 7 optional component profiles while preserving the 7 `.bat` scripts for all 6 untouched Windows batch-contract test suites (`Rev 2.6 PEND-01`) | Implemented and verified
+
+## Cycle 177 (`v2.9.68.56` / `cp0174`) — Closed Rev 2.6 `PEND-02` 100% (Zero Raw `os.replace()` Outside `thermoai/core/filesystem.py`)
+- `HR-174-PEND02-ATOMIC-WRITERS-WAVE2-COMPLETE` | 22 production modules across `thermoai/` | Migrated all remaining 42 inline `os.replace()` calls onto `thermoai/core/filesystem.py` (`atomic_replace_with_retry`, `atomic_write_json`, `atomic_write_text`, `atomic_write_bytes`), achieving `0` raw `os.replace()` calls outside `thermoai/core/filesystem.py` while preserving all exception contracts (`Rev 2.6 PEND-02`) | Implemented and verified
+
+## Cycle 176 (`v2.9.68.55` / `cp0173`) — Deep Audit of Recent `cp0163`–`cp0172` Implementations & 6-Bug Remediation
+- `HR-173-AUDIT-FIX-SSE-RBAC` | `thermoai/auth.py` | Restricted `GET /api/v1/events/stream` to `operator` role to prevent hosted viewer leakage of scheduler/Copilot state | Implemented and verified
+- `HR-173-AUDIT-FIX-WEBHOOK-GUARDS` | `thermoai/connectors/registry.py`, `thermoai/routes/modules.py` | Blocked built-in module ID overwrite by webhooks, validated finite timeout, included `webhook` metadata on reload, mapped disabled ping status to `ok=False, status="disabled"`, caught `TypeError` as HTTP `422` | Implemented and verified
+- `HR-173-AUDIT-FIX-HTTP-CLIENT-ATOMIC` | `thermoai/core/http_client.py` | Added symlink/reparse-point refusal, `O_CREAT|O_EXCL|O_NOFOLLOW` temp staging, and `atomic_replace_with_retry()` to `download_https_binary_atomic()` | Implemented and verified
+- `HR-173-AUDIT-FIX-SSE-AUTH-BACKOFF` | `thermoai/web/index.html` | Stopped infinite `401`/`403` reconnect storms in `subscribeUnifiedEvents()` via `authDeniedToken` tracking with token-rotation recovery | Implemented and verified
+- `HR-173-AUDIT-FIX-SCHEDULER-RESUME-TERMINAL` | `thermoai/training_scheduler.py` | Fixed `resume_interrupted()` to skip already-failed/cancelled/aborted runs, restore unstarted `"skipped"` runs when resuming a `"stopped"` queue, and guard `_run_loop()` against re-executing terminal items | Implemented and verified
+- `HR-173-AUDIT-FIX-SSE-JSON-SERIALIZE` | `thermoai/routes/job_events.py` | Added `default=str` to unified SSE `json.dumps()` and structured `logger.debug()` on recoverable snapshot errors | Implemented and verified
+
+## Cycle 175 (`v2.9.68.54` / `cp0172`) — Rev 2.6 `PEND-02` Wave 1: Canonical Atomic Writers Across 12 Modules
+- `HR-172-PEND02-ATOMIC-WRITERS-WAVE1` | `thermoai/core/filesystem.py` + 12 production modules | Added `atomic_replace_with_retry()` & `atomic_write_text()` and migrated 13 inline `os.replace()` sites (`55` -> `42` remaining non-core sites) with `O_NOFOLLOW`, `fsync`, Windows lock-retry backoff, and preserved exception contracts (`Rev 2.6 PEND-02`) | Implemented and verified
+
+## Cycle 174 (`v2.9.68.53` / `cp0171`) — Closed Rev 2.6 `PEND-06` (Unified Authenticated SSE Multiplexer Client & Signals)
+- `HR-171-PEND06-UNIFIED-AUTHENTICATED-SSE-MUX` | `thermoai/routes/job_events.py`, `thermoai/web/index.html` | Enriched `/api/v1/events/stream` with `recent_terminal_sig` & `active_training_sig`; added shared ref-counted authenticated `subscribeUnifiedEvents()` (`fetch` `ReadableStream` + Bearer header / `EventSource`) wired into `pollRunAlerts`, `pollLive`, and Scheduler `refreshStatus` (`Rev 2.6 PEND-06`) | Implemented and verified
+
+## Cycle 173 (`v2.9.68.52` / `cp0170`) — Closed Rev 2.6 `PEND-04` (Webhook Wizard & Signed Ping) & `PEND-07` (Historical Docs Dedup)
+- `HR-170-PEND04-WEBHOOK-WIZARD-AND-SIGNED-PING` | `thermoai/connectors/registry.py`, `thermoai/routes/modules.py`, `thermoai/web/index.html` | Completed restart-persistent webhook descriptors, encrypted `SecretStore` HMAC secrets, `unregister_webhook_connector()`, SSRF-validated HMAC-signed `ping_webhook_connector()`, `POST/DELETE /api/v1/modules/webhooks` + `POST /api/v1/modules/{module_id}/test-ping`, and Settings → Modules & Connectors wizard UI (`Rev 2.6 PEND-04`) | Implemented and verified
+- `HR-170-PEND07-HISTORY-DOCS-DEDUP` | `docs/history/release-logs/` | Removed 20 duplicate branch copies under `v2.1.10.68-line/` and added `ARCHIVE_NOTE.md` (`Rev 2.6 PEND-07`) | Implemented and verified
+
+## Cycle 172 (`v2.9.68.51` / `cp0169`) — `M-01` Strangler-Fig Extraction Batch #2 (`routes/copilot_supervisor.py` & `routes/workspace.py`)
+- `HR-169-EXTRACT-COPILOT-SUPERVISOR-ROUTER` | `thermoai/routes/copilot_supervisor.py`, `thermoai/api.py`, `pyproject.toml` | Extracted all 10 scheduler & Copilot endpoints out of `api.py:create_app()` with 100% hosted path-jail & contract parity (`M-01`, `Rev 2.5 §5`) and expanded `[tool.mypy]` to 48 modules | Implemented and verified
+- `HR-169-CONSOLIDATE-WORKSPACE-BROWSE-ROUTER` | `thermoai/routes/workspace.py`, `thermoai/api.py` | Consolidated `/api/v1/workspace/browse` into `routes/workspace.py` with backward-compatible `settings=None` and fixed its 3-tuple -> 4-tuple `_workspace_browse_cache` mypy type annotation (`M-01`, `Rev 2.5 §14`) | Implemented and verified
+
+## Cycle 171 (`v2.9.68.50` / `cp0168`) — Post-`cp0166` Independent Clean Verification Sweep #2 (`2/2` Consecutive Clean Passes, `0` defects)
+- `HR-127-CONSECUTIVE-CLEAN-AUDIT-PASS-2-POST-CP0166` | Whole Codebase (`413` `.py`, `0` silent swallows, `0` B310 sinks, `0` dup `_utc_now_iso`, `313` routes, `95` MCP links, `135` UI routes, `743` CSS selectors, `47` mypy targets, Bandit B310 removed, CI doc-sync gate) | Zero-defect verification sweep #2 (`2/2` consecutive clean passes; sandbox gate complete; `tests/` untouched per Section 19) | Implemented and verified
+
+## Cycle 170 (`v2.9.68.49` / `cp0167`) — Post-`cp0166` Independent Clean Verification Sweep #1 (`1/2`, `0` defects)
+- `HR-127-CONSECUTIVE-CLEAN-AUDIT-PASS-1-POST-CP0166` | Whole Codebase (`413` `.py`, `0` silent swallows, `0` B310 sinks, `0` dup `_utc_now_iso`, `313` routes, `95` MCP links, `135` UI routes, `743` CSS selectors, `47` mypy targets, Bandit B310 removed, CI doc-sync gate) | Zero-defect verification sweep #1 (`1/2` consecutive clean passes; `tests/` untouched per Section 19) | Implemented and verified
+
+## Cycle 169 (`v2.9.68.48` / `cp0166`) — Audited HTTP Client (Bandit B310 Removed) & `routes/test_runner.py` Extraction
+- `HR-166-AUDITED-HTTP-CLIENT-REMOVE-B310` | `thermoai/core/http_client.py`, `thermoai/routes/system_integrations.py`, `.github/workflows/security.yml`, `pyproject.toml` | Replaced sole `urlretrieve` sink with redirect-validated, SSRF-guarded, size-capped `download_https_binary_atomic()` and removed `B310` from Bandit exclusions (`Rev 2.5 §5`) | Implemented and verified
+- `HR-166-EXTRACT-TEST-RUNNER-ROUTER` | `thermoai/routes/test_runner.py`, `thermoai/api.py`, `pyproject.toml` | Extracted all 9 test-runner endpoints out of `api.py:create_app()` behind one shared hosted security gate with 100% contract parity (`M-01`, `Rev 2.5 §14`) and expanded `[tool.mypy]` to 47 modules | Implemented and verified
+
+## Cycle 168 (`v2.9.68.47` / `cp0165`) — Post-`cp0163` Independent Clean Verification Sweep #2 (`2/2` Consecutive Clean Passes, `0` defects)
+- `HR-127-CONSECUTIVE-CLEAN-AUDIT-PASS-2-POST-CP0163` | Whole Codebase (`411` `.py`, `0` silent swallows repo-wide, `0` duplicate `_utc_now_iso`, `313` routes, `95` MCP links, `135` UI routes, `743` CSS selectors, `45` mypy targets, AFK scheduler resume, unified SSE multiplexer, 3-way `DatasetStatCache`, unified 30s WAL auxiliary SQLite, CI doc-sync gate, canonical 25-class + 15 Annexure-1 manifest) | Zero-defect verification sweep #2 (`2/2` consecutive clean passes; sandbox gate complete; `tests/` untouched per Section 19) | Implemented and verified
+
+## Cycle 167 (`v2.9.68.46` / `cp0164`) — Post-`cp0163` Independent Clean Verification Sweep #1 (`1/2`, `0` defects)
+- `HR-127-CONSECUTIVE-CLEAN-AUDIT-PASS-1-POST-CP0163` | Whole Codebase (`411` `.py`, `0` silent swallows repo-wide, `0` duplicate `_utc_now_iso`, `313` routes, `95` MCP links, `135` UI routes, `743` CSS selectors, `45` mypy targets, AFK scheduler resume, unified SSE multiplexer, 3-way `DatasetStatCache`, unified 30s WAL auxiliary SQLite, CI doc-sync gate, canonical 25-class manifest) | Zero-defect verification sweep #1 (`1/2` consecutive clean passes; `tests/` untouched per Section 19) | Implemented and verified
+
+## Cycle 166 (`v2.9.68.45` / `cp0163`) — 4-PDF Reconciliation, AFK Scheduler Resume & Unified Multiplexed SSE
+- `HR-163-SCHEDULER-AFK-RESUME-INTERRUPTED` | `thermoai/training_scheduler.py`, `thermoai/api.py` | Added `resume_interrupted()` + `POST /api/v1/train/scheduler/resume-interrupted` + `_run_loop(start_index=...)` for unattended AFK restart recovery (`Rev 2.5 §3.1`) | Implemented and verified
+- `HR-163-UNIFIED-SSE-MULTIPLEXER` | `thermoai/routes/job_events.py`, `thermoai/api.py`, `pyproject.toml` | Added unified multiplexed SSE stream `GET /api/v1/events/stream` pushing active jobs/scheduler/Copilot strictly on state change (`Rev 2.5 §10.4`) and expanded `[tool.mypy]` to 45 modules | Implemented and verified
+- `HR-163-PDF-RECONCILIATION-AUDIT` | `PROJECT_AUDIT.md`, `PENDING_TASKS.md` | Reconciled all items across `Rev 2.5`, `defects-and-remediations.pdf`, `Maintainability Assessment`, and `Mathematical Audit`; all P0/P1/P2 functional & security items complete, optional structural refactors & WS14 GPU/pytest acceptance explicitly cataloged | Implemented and verified
+
+## Cycle 165 (`v2.9.68.44` / `cp0162`) — Post-`cp0161` Independent Clean Verification Sweep #1 (`1/2`, `0` defects)
+- `HR-127-CONSECUTIVE-CLEAN-AUDIT-PASS-1-POST-CP0161` | Whole Codebase (`411` `.py`, `0` silent swallows repo-wide, `0` duplicate `_utc_now_iso`, `311` routes, `95` MCP links, `135` UI routes, `743` CSS selectors, `44` mypy targets, 3-way `DatasetStatCache`, unified 30s WAL auxiliary SQLite helper, CI doc-sync gate, canonical 25-class manifest) | Zero-defect verification sweep #1 (`1/2` consecutive clean passes; `tests/` untouched per Section 19) | Implemented and verified
+
+## Cycle 164 (`v2.9.68.43` / `cp0161`) — 3-Way Shared `DatasetStatCache` Wiring & Core Utility Deduplication
+- `HR-161-THREE-WAY-DATASET-STAT-CACHE` | `thermoai/dataset_index.py`, `thermoai/training.py`, `thermoai/training_scheduler.py` | Wired shared persisted `DatasetStatCache` into `DatasetIndexService._scan_locked()` (label `class_counts`) and `prepare_virtual_dataset()` (image `sha256`), completing 3-way cache sharing (`Rev 2.5 §4`) | Implemented and verified
+- `HR-161-CORE-TIME-AND-HASH-DEDUP` | `copilot_sequence_supervisor.py`, `mcp_vlm_eval.py`, `test_runner.py`, `training_scheduler.py`, `manifest.py`, `export.py`, `training_preflight.py`, `training.py` | Deduplicated all 4 `_utc_now_iso` (+ `_utc_today`) and 4 SHA-256 file hashers onto `thermoai/core/` with 100% alias preservation (`Rev 2.5 §14`) | Implemented and verified
+
+## Cycle 163 (`v2.9.68.42` / `cp0160`) — Post-`cp0158` Independent Clean Verification Sweep #2 (`2/2` Consecutive Clean Passes, `0` defects)
+- `HR-127-CONSECUTIVE-CLEAN-AUDIT-PASS-2-POST-CP0158` | Whole Codebase (`411` `.py`, `0` silent swallows repo-wide, `311` routes, `95` MCP links, `135` UI routes, `743` CSS selectors, `44` mypy targets, unified 30s WAL auxiliary SQLite helper, CI doc-sync gate, canonical 25-class manifest) | Zero-defect verification sweep #2 (`2/2` consecutive clean passes; sandbox gate complete; `tests/` untouched per Section 19) | Implemented and verified
+
+## Cycle 162 (`v2.9.68.41` / `cp0159`) — Post-`cp0158` Independent Clean Verification Sweep #1 (`1/2`, `0` defects)
+- `HR-127-CONSECUTIVE-CLEAN-AUDIT-PASS-1-POST-CP0158` | Whole Codebase (`411` `.py`, `0` silent swallows repo-wide, `311` routes, `95` MCP links, `135` UI routes, `743` CSS selectors, `44` mypy targets, unified 30s WAL auxiliary SQLite helper, CI doc-sync gate, canonical 25-class manifest) | Zero-defect verification sweep #1 (`1/2` consecutive clean passes; `tests/` untouched per Section 19) | Implemented and verified
+
+## Cycle 161 (`v2.9.68.40` / `cp0158`) — Unified Auxiliary SQLite 30s WAL Helper (`thermoai/core/sqlite.py`)
+- `HR-158-UNIFIED-AUX-SQLITE-30S-WAL` | `thermoai/core/sqlite.py`, `ai_copilot.py`, `annotation.py`, `email_delivery.py`, `vlm_review.py`, `vlm_service.py`, `diagnostics.py`, `ingest.py`, `pyproject.toml` | Unified all 14 legacy 5s/10s auxiliary `sqlite3.connect()` calls onto `open_tuned_sqlite()` (`busy_timeout=30000`, `WAL`, `synchronous=NORMAL`, `temp_store=MEMORY`) and expanded `[tool.mypy]` to 44 modules | Implemented and verified
+
+## Cycle 160 (`v2.9.68.39` / `cp0157`) — Post-`cp0155` Independent Clean Verification Sweep #2 (`2/2` Consecutive Clean Passes, `0` defects)
+- `HR-127-CONSECUTIVE-CLEAN-AUDIT-PASS-2-POST-CP0155` | Whole Codebase (`410` `.py`, `0` silent swallows repo-wide, `311` routes, `95` MCP links, `135` UI routes, `743` CSS selectors, `43` mypy targets, CI doc-sync gate, canonical 25-class manifest) | Zero-defect verification sweep #2 (`2/2` consecutive clean passes; sandbox gate complete; `tests/` untouched per Section 19) | Implemented and verified
+
+## Cycle 159 (`v2.9.68.38` / `cp0156`) — Post-`cp0155` Independent Clean Verification Sweep #1 (`1/2`, `0` defects)
+- `HR-127-CONSECUTIVE-CLEAN-AUDIT-PASS-1-POST-CP0155` | Whole Codebase (`410` `.py`, `0` silent swallows repo-wide, `311` routes, `95` MCP links, `135` UI routes, `743` CSS selectors, `43` mypy targets, CI doc-sync gate, canonical 25-class manifest) | Zero-defect verification sweep #1 (`1/2` consecutive clean passes; `tests/` untouched per Section 19) | Implemented and verified
+
+## Cycle 158 (`v2.9.68.37` / `cp0155`) — Complete IEC/SenseHawk Taxonomy Manifest, Mypy 43-Module Expansion & CI Doc-Sync Gate
+- `HR-155-TAXONOMY-MANIFEST-COMPLETE` | `reference/yoloe_thermal_prompts/manifest.json`, `thermoai/inference_job_runner.py`, `thermoai/export.py` | Completed C-Si P1/P2/P3 + Thin-Film IEC + 15 Annexure 1 sub-categories aligned 100% to `config/classes.json` and wired `priority_3` into Auto-VLM & GeoJSON remediation | Implemented and verified
+- `HR-155-MYPY-43-AND-CI-DOCSYNC` | `pyproject.toml`, `.github/workflows/ci.yml`, `docs/CANONICAL_DOCS_INDEX.md` | Expanded `[tool.mypy]` 28->43 prod modules (Rev 2.5 §5 + M-08), added automated Release Doc-Sync CI gate, and synced `docs/CANONICAL_DOCS_INDEX.md` (M-07) | Implemented and verified
+
+## Cycle 157 (`v2.9.68.36` / `cp0154`) — Post-`cp0152` Independent Clean Verification Sweep #2 (`2/2` Consecutive Clean Passes, `0` defects)
+- `HR-127-CONSECUTIVE-CLEAN-AUDIT-PASS-2-POST-CP0152` | Whole Codebase (`410` `.py`, `0` silent swallows repo-wide, `311` routes, `95` MCP links, `135` UI routes, `743` CSS selectors, Docker/Caddy/JSON, zero-omission contracts) | Zero-defect verification sweep #2 (`2/2` consecutive clean passes; sandbox gate complete; `tests/` untouched per Section 19) | Implemented and verified
+
+## Cycle 156 (`v2.9.68.35` / `cp0153`) — Post-`cp0152` Independent Clean Verification Sweep #1 (`1/2`, `0` defects)
+- `HR-127-CONSECUTIVE-CLEAN-AUDIT-PASS-1-POST-CP0152` | Whole Codebase (`410` `.py`, `0` silent swallows repo-wide, `311` routes, `95` MCP links, `135` UI routes, `743` CSS selectors, Docker/Caddy/JSON, zero-omission contracts) | Zero-defect verification sweep #1 (`1/2` consecutive clean passes; `tests/` untouched per Section 19) | Implemented and verified
+
+## Cycle 155 (`v2.9.68.34` / `cp0152`) — Deep Audit Bug Fixes & Zero Silent Swallows Repo-Wide
+- `HR-152-WORKSPACE-BROWSE-INCLUDE-FILES` | `thermoai/api.py`, `thermoai/web/index.html` | Added `include_files: bool = False` to `GET /api/v1/workspace/browse` and wired `include_files=1` in `browseProjectPath` | Implemented and verified
+- `HR-152-PER-CLASS-CONF-FLOOR` | `thermoai/inference_job_runner.py`, `thermoai/inference.py` | Loaded `class_conf_thresholds.json` from resolved `weights_value`, lowered `eff_model_conf` into `adapter.predict()`, and enforced `_effective_conf_thresh_for_class()` across all pipeline gates | Implemented and verified
+- `HR-152-DISK-YOLOE-LOCAL-PROMPT-REF` | `thermoai/yoloe_pass2.py` | Centered disk-streaming YOLOE `refer_tile` on prompt region and translated prompt bboxes into local coordinates | Implemented and verified
+- `HR-152-ZERO-SILENT-SWALLOWS-REPO-WIDE` | `41` production Python modules | Replaced all `83` remaining silent `except ...: continue` handlers with structured debug logging (`0` bare/pass/continue silent swallows across all `151` prod `.py` files) | Implemented and verified
+
+## Cycle 154 (`v2.9.68.33` / `cp0151`) — Post-Fix Independent Clean Verification Sweep #1 (`1/2`, `0` defects)
+- `HR-127-CONSECUTIVE-CLEAN-AUDIT-PASS-1-POST-CP0150` | Whole Codebase (`410` `.py`, `311` routes, `95` MCP links, `135` UI routes, `743` CSS selectors, Docker/Caddy/JSON, zero-omission contracts) | Zero-defect verification sweep #1 (`1/2` consecutive clean passes; `tests/` untouched per Section 19) | Implemented and verified
+
+## Cycle 153 (`v2.9.68.32` / `cp0150`) — Shared Persisted Dataset Stat Cache, Authenticated SSE (`WEB-06`) & Review Viewport Culling
+- `HR-150-SHARED-DATASET-STAT-CACHE` | `thermoai/dataset_stat_cache.py`, `thermoai/training_scheduler.py` | Persisted `(path, mtime_ns, size, sha256, class_counts)` cache wired into scheduler validation class count lookups | Implemented and verified
+- `HR-150-AUTH-SSE-FETCH-STREAM` & `HR-150-REVIEW-VIEWPORT-CULLING` | `thermoai/web/index.html` | Authenticated Bearer-token `fetch()` SSE reader (`WEB-06`) and `+15%` spatial viewport culling for `>250` detection overlays in `ReviewPage` (`0` missing CSS) | Implemented and verified
+
+## Cycle 152 (`v2.9.68.31` / `cp0149`) — Critical Bugs #3 & #4 Closed + Granular `cp0130`–`cp0149` Issue Ledger
+- `HR-149-BUG3-RECALL-WIRING` | `thermoai/recall_recovery.py`, `copilot_sequence_supervisor.py`, `training.py`, `inference.py`, `inference_job_runner.py` | Wired `cls_pw=1.45`/warm `AdamW` into Copilot, `<=10%` hard-neg tile cap into `prepare_virtual_dataset()`, and sibling `class_conf_thresholds.json` into `InferencePipeline` | Implemented and verified
+- `HR-149-BUG3-OBB-GSD` | `thermoai/obb.py`, `thermoai/gsd.py` | Switched `polygon_to_xywha()` to `poly.convex_hull` and inspected `crs.axis_info` on geographic CRS GSD | Implemented and verified
+- `HR-149-BUG4-CLOUD-VLM-UI` | `thermoai/settings.py`, `thermoai/ai_provider.py`, `thermoai/web/index.html` | Added `VLM.FallbackToCopilotKey`, 1-click Cloud VLM presets (Gemini 2.5 Flash / GPT-4o clearing `BaseUrl`), replaced `window.confirm()` in Review with `confirmAction()`, and migrated `browseProjectPath` strictly to `/api/v1/workspace/browse` | Implemented and verified
+- `AUD-01`–`AUD-10`, `WEB-01`–`WEB-05`, `VLM-01`–`VLM-03`, `CALC-01`–`CALC-04`, `RAD-01`–`RAD-03`, `SEC-01`/`SEC-03`/`SEC-04` (`cp0130`–`cp0148`) | Core backend, workers, radiometry, geospatial, YOLOE Pass-2, Auto-VLM multimodal crops/Undo/GeoJSON, and Web UI | Granular per-issue remediation closed across `cp0130`–`cp0149` (sandbox quicktests PASS; WS14 pytest + 24 GB CUDA GPU verification pending) | Implemented — environment-dependent verification pending
+
+## Cycle 151 (`v2.9.68.30` / `cp0148`) — Critical Bug #1 (Multimodal Auto-VLM Crops/Undo/GeoJSON) & Bug #2 (Tiled Disk-Streaming YOLOE Pass-2)
+- `HR-148-BUG1-MULTIMODAL-VLM-CROPS-UNDO-GEOJSON` | `thermoai/inference_job_runner.py`, `thermoai/store.py` | Attached base64 JPEG `[ORTHO | RAW #1 | RAW #2]` thermal crops + `<think>` stripping to `build_default_auto_vlm_verifier()`, fixed SQLite `CHECK`-safe persistence & filtering of `"vlm_auto_reclassified"`, added `record_auto_vlm_review_events()` for 1-click Undo, and registered standalone `<site>_reviewed.geojson` directly as a `"geojson"` export | Implemented and verified
+- `HR-148-BUG2-YOLOE-TILED-DISK-STREAMING` | `thermoai/yoloe_pass2.py`, `thermoai/inference_job_runner.py` | Implemented overlapping `1024×1024` tiled YOLOE sweep (`_run_ultralytics_yoloe_tiled`) and disk-streaming tiled fallback (`_run_disk_tiled_yoloe`) with full-ortho coordinate remapping | Implemented and verified
+
+## Cycle 150 (`v2.9.68.29` / `cp0147`) — Auto VLM `smart` / `doubtful_only` / `all` Gate Modes & Detect UI Wiring
+- `HR-147-VLM-GATE-DOUBTFUL-ONLY-AND-SMART-UI` | `thermoai/schemas.py`, `thermoai/settings.py`, `thermoai/inference_job_runner.py`, `thermoai/standalone_runner.py`, `thermoai/web/index.html` | Added selectable `doubtful_only` mode alongside default `smart` and `all`, persisted in SettingsStore and wired into Detect UI (`0` missing CSS, `tests/` untouched) | Implemented and verified
+
+## Cycle 149 (`v2.9.68.28` / `cp0146`) — Independent Clean Verification Sweep #2 Post-`cp0144` (`2/2` Consecutive Clean Passes, `0` defects)
+- `HR-127-CONSECUTIVE-CLEAN-AUDIT-PASS-2-POST-CP0144` | Whole Codebase (`409` `.py`, `311` routes, `95` MCP links, `136` UI routes, `743` CSS selectors, Docker/Caddy/JSON, zero-omission contracts) | Zero-defect verification sweep #2 (`2/2` consecutive clean passes; `tests/` untouched per Section 19) | Implemented and verified
+
+## Cycle 148 (`v2.9.68.27` / `cp0145`) — Independent Clean Verification Sweep #1 Post-`cp0144` (`0` defects)
+- `HR-127-CONSECUTIVE-CLEAN-AUDIT-PASS-1-POST-CP0144` | Whole Codebase (`409` `.py`, `311` routes, `95` MCP links, `136` UI routes, `743` CSS selectors, Docker/Caddy/JSON, zero-omission contracts) | Zero-defect verification sweep #1 (`1/2` consecutive clean passes; `tests/` untouched per Section 19) | Implemented and verified
+
+## Cycle 147 (`v2.9.68.26` / `cp0144`) — UI Modules Switchboard, Review VLM Change Column & Silent `continue` Telemetry
+- `HR-144-UI-MODULES-SWITCHBOARD` & `HR-144-UI-REVIEW-VLM-CHANGE-COL` | `thermoai/web/index.html` | Wired `Settings -> Modules & Connectors` (`GET/PATCH /api/v1/modules` + `/health`) and Review `VLM Change` filter/column (`0` missing CSS, `136/136` UI routes matched) | Implemented and verified
+- `HR-144-SILENT-CONTINUE-TELEMETRY` | `thermoai/api.py`, `thermoai/inference.py`, `thermoai/missed_geojson_import.py`, `thermoai/plugins/raw_frame_registration.py`, `thermoai/routes/chunked_uploads.py` | Replaced all `21` silent `except ...: continue` blocks with structured debug logging | Implemented and verified
+
+## Cycle 146 (`v2.9.68.25` / `cp0143`) — Bounded RAM Eviction, Live YOLOE/VLM Wiring & IEC 62446 Remediation
+- `HR-143-ORTHO-RAM-CAP-AND-EVICT` | `thermoai/inference.py`, `thermoai/training_job_runner.py`, `thermoai/vlm_trainer.py` | Enforced `SOLARPV_ORTHO_RAM_CACHE_MAX_MB` and auto-evicted cached orthomosaic RAM before PyTorch/CUDA and VLM LoRA training | Implemented and verified
+- `HR-143-LIVE-YOLOE-VLM-WIRING` | `thermoai/inference_job_runner.py` | Plumbed cached `image_rgb` + `gsd_m_per_px` to `YOLOEPass2Connector` and wired fault-isolated `build_default_auto_vlm_verifier()` (`vlm_strict`) | Implemented and verified
+- `HR-143-IEC62446-GEOJSON-REMEDIATION` | `thermoai/export.py` | Emitted `iec_severity_level` (`Delta-T > 40 C -> 3`) and SenseHawk `remediation_recommendation` in GeoJSON properties | Implemented and verified
+
+## Cycle 145 (`v2.9.68.24` / `cp0142`) — Independent Clean Verification Sweep #2 (`2/2` Consecutive Clean Passes, `0` defects)
+- `HR-127-CONSECUTIVE-CLEAN-AUDIT-PASS-2` | Whole Codebase (`409` `.py`, `311` routes, `95` MCP links, `135` UI routes, `743` CSS selectors, Docker/Caddy/JSON, zero-omission contracts) | Zero-defect verification sweep #2 (`2/2` consecutive clean passes; sandbox gate complete) | Implemented and verified
+
+## Cycle 144 (`v2.9.68.23` / `cp0141`) — Independent Clean Verification Sweep #1 (`0` defects, Post-`cp0140`)
+- `HR-127-CONSECUTIVE-CLEAN-AUDIT-PASS-1` | Whole Codebase (`409` `.py`, `311` routes, `95` MCP links, `135` UI routes, `743` CSS selectors, Docker/Caddy/JSON) | Zero-defect verification sweep #1 (`1/2` consecutive clean passes) | Implemented and verified
+
+## Cycle 143 (`v2.9.68.22` / `cp0140`) — P0 `InferenceJobRunner` Method Binding & CSS Parity Hotfix
+- `HR-140-P0-INFERENCE-RUNNER-METHOD-BINDING` | `thermoai/inference_job_runner.py`, `tests/test_v2_9_68_22_cp0140_runner_method_and_css_fix.py` | Promoted VLM review constants/helper cleanly to module level and restored `InferenceJobRunner.run_detection_job` inside class (`0` undefined symbols across all 409 `.py` files) | Implemented and verified
+- `HR-140-CSS-MAX-W-92` & `HR-140-LEGACY-TEST-ALIGNMENT` | `thermoai/web/index.html`, 4 legacy test files | Added `.max-w-[92%]` utility and aligned 4 pre-Rev-2.5 assertions (`cache_size`, `busy_timeout_ms`, version, cross-tech opt-in) | Implemented and verified
+
+## Cycle 142 (`v2.9.68.21` / `cp0139`) — Independent Clean Verification Sweep #1 (`0` defects)
+- `HR-127-CONSECUTIVE-CLEAN-AUDIT-PASS-1` | Whole Codebase (`408` `.py`, `311` routes, `95` MCP links, `135` UI routes, `745` CSS selectors, Docker/Caddy/JSON) | Zero-defect verification sweep #1 (`1/2` consecutive clean passes) | Implemented and verified
+
+## Cycle 141 (`v2.9.68.20` / `cp0138`) — Implemented & Sandbox-Verified
+- `CALC-01` & `CP0138-TILE-ETAG-FAST-PNG` | `thermoai/routes/raster_preview.py` | Added `virtual_size`/`padded_width`/`padded_height`, `pixel_center_native_x`/`y` (`col+0.5, row+0.5`), fast PNG `compress_level=1`, and deterministic `ETag` headers | Implemented and verified
+- `SEC-03-COMPLETE-SWEEP` | `thermoai/raster_cache.py`, `thermoai/routes/raster_preview.py`, `thermoai/negative_samples.py`, `thermoai/ingest.py`, `thermoai/routes/chunked_uploads.py` | Replaced all remaining user-facing `rasterio.open()` calls with `_fast_gdal_env` + `_safe_rasterio_open` | Implemented and verified
+
+## Cycle 140 (`v2.9.68.19` / `cp0137`) — Implemented & Sandbox-Verified
+- `SEC-04` | `thermoai/secret_store.py` | Key-versioned (`v1:`/`v2:`) Fernet tokens, `MultiFernet` zero-downtime dual-key `rotate_key()`, canonical `atomic_write_bytes`, and legacy raw-key compatibility | Implemented and verified
+- `CP0137-RECALL-RECOVERY-POLICY` | `thermoai/recall_recovery.py`, `thermoai/training_live_metrics.py` | Asymmetric `cls_pw=1.45`, 10% hard-negative tile cap, warm fine-tune `AdamW` preset, and automatic `class_conf_thresholds.json` export | Implemented and verified
+- `CP0137-ZERO-OMISSION-CONTRACTS` | `tests/contracts/baseline_snapshot.json`, `tests/test_zero_omission_contracts.py` | Frozen baseline parity gate across `311` FastAPI routes, `99` MCP tools, SQLite schema, settings keys, and 41 classes | Implemented and verified
+
+## Cycle 139 (`v2.9.68.18` / `cp0136`) — Implemented & Sandbox-Verified
+- `WEB-03` | `thermoai/web/index.html`, `tests/test_v2_9_68_18_cp0136_frontend_core_and_rad01.py` | Verified 100% static UI-to-backend route parity (`135/135` across `334` routes) and locked automated CI check | Implemented and verified
+- `WEB-04` & `WEB-05` | `thermoai/web/index.html` | Updated Copilot banner RPD/RPM/`model_used` display and gated all 12 background `setInterval` timers on `isTabVisible()` | Implemented and verified
+- `CP0136-CORE-UTILS` | `thermoai/core/{__init__,filesystem,time_utils,hashing}.py`, `thermoai/copilot_sequence_supervisor.py`, `thermoai/connectors/registry.py` | Consolidated canonical atomic writers (`O_NOFOLLOW`, `fsync`, Windows retry backoff), UTC helpers, and SHA-256 helpers | Implemented and verified
+- `RAD-01` | `thermoai/radiometry.py` | Added `verify_radiometric_band_metadata()` (blocking 8-bit visual pseudo-Celsius) and `classify_iec_62446_severity()` (`Delta-T > 40 C -> Severity 3`) | Implemented and verified
+
+## Cycle 138 (`v2.9.68.17` / `cp0135`) — Implemented & Sandbox-Verified
+- `CP0135-CONNECTOR-REGISTRY` | `thermoai/connectors/{__init__,contracts,registry}.py`, `thermoai/routes/modules.py`, `thermoai/api.py`, `thermoai/auth.py` | 6 typed connector protocols, lazy `ConnectorRegistry`, circuit-breaker sandbox, SSRF-guarded HMAC webhooks, and `GET/PATCH /api/v1/modules` RBAC routes | Implemented and verified
+- `CP0135-STANDALONE-ADAPTER` | `thermoai/standalone_runner.py`, `tools/export_standalone_inference.py` | Non-disruptive ASGI-free `PersistencePort` + `InMemoryPersistenceAdapter` + standalone manifest checker preserving 100% of live/batch SQLite workflows | Implemented and verified
+- `CALC-04` | `thermoai/geo.py`, `thermoai/export.py`, `thermoai/gsd.py` | `polygon_area_m2_any_crs()`, geodesic `area_m2` for `EPSG:4326` GeoJSON exports, and safe GDAL drivers in `gsd.py` | Implemented and verified
+
+## Cycle 137 (`v2.9.68.16` / `cp0134`) — Implemented & Sandbox-Verified
+- `CP0134-YOLOE-PASS2-CONNECTOR` | `thermoai/yoloe_pass2.py`, `thermoai/inference_job_runner.py`, `thermoai/schemas.py` | Lazy-loaded full-orthomosaic untrained YOLOE-26 visual-prompt Pass-2 connector with `*-seg-pf.pt` rejection and graceful skip | Implemented and verified
+- `CP0134-FP-GATES-A-B-C` | `thermoai/yoloe_pass2.py` | Layout-agnostic FP Gates A (negative prompts), B (GSD + `theta_site` orientation), and C (3x rectilinear Sobel contrast & peer thermal step) | Implemented and verified
+- `CP0134-THERMAL-PROMPT-MANIFEST` | `reference/yoloe_thermal_prompts/manifest.json` | IEC 62446 Poly/Thin-Film remediation taxonomy, `delta_T > 40 C` Severity 3 threshold, Thin-Film Annexure 1 subcategories, and Gate-A negative classes | Implemented and verified
+- `CP0134-TRIAGE-MAP-PRESERVED` | `thermoai/inference.py` | Bypassed legacy heuristic brightness scanners under `enable_yoloe_pass2=True` and preserved `triage_map` in `hybrid_triangulation_summary` | Implemented and verified
+
+## Cycle 136 (`v2.9.68.15` / `cp0133`) — Implemented & Sandbox-Verified
+- `VLM-02` / `VLM-03` | `thermoai/schemas.py`, `thermoai/store.py`, `thermoai/inference_job_runner.py`, `thermoai/export.py` | Automated `phase="vlm_review"`, idempotent VLM audit columns, immutable `yolo_original_class_*`, default `rejected_fp` exclusion in GeoJSON, and VLM columns in GeoJSON/CSV | Implemented and verified
+- `CALC-02` | `thermoai/defect_stitching.py` | Doubled-angle vector averaging (`circular_mean_axis_rad`) for OBB axis consensus | Implemented and verified
+- `CALC-03` | `thermoai/dataset_builder.py` | 1.5 px margin / single-tile `>= 0.85` coverage polygon retention in `_components_for_tile()` | Implemented and verified
+- `RAD-02` | `thermoai/filesystem.py`, `thermoai/folder_supervision.py` | Unified `canonical_image_key()` and hit/miss counters on folder supervision lookups | Implemented and verified
+- `SEC-03` | `thermoai/inference.py`, `thermoai/dataset_builder.py` | Explicit `allowed_drivers=["GTiff", "PNG", "JPEG"]` and `GDAL_SKIP="VRT,DOD,HTTP"` | Implemented and verified
+
+## Cycle 135 (`v2.9.68.14` / `cp0132`) — Implemented & Sandbox-Verified
+- `CP0132-SQLITE-POOL` | `thermoai/store.py`, `thermoai/backup.py` | Thread-local SQLite connection pooling (`cache_size=-65536`, `mmap_size=268435456`), pool drain on restore, and batched `update_detections_temperatures()` | Implemented and verified
+- `CP0132-POLL-DEDUP` | `thermoai/training_scheduler.py` | Single `live_metrics` snapshot per loop tick gated on telemetry mtime or `can_poll_now()` | Implemented and verified
+- `WEB-02` | `thermoai/api.py`, `thermoai/web/index.html` | 5s server mtime cache on `/api/v1/workspace/browse` + 15s client `WORKSPACE_BROWSE_CACHE` and remote modal directory picker | Implemented and verified
+- `CP0132-DEEPNESS-ONNX` | `thermoai/schemas.py`, `thermoai/routes/onnx_export.py` | Static QGIS Deepness `YOLO_Ultralytics_obb` ONNX export with embedded `metadata_props` | Implemented and verified
+- `AUD-09` | `docker-compose.yml`, `docker-compose.https.yml`, `run_api.py` | `120s` `stop_grace_period`, trusted Caddy ingress subnet `172.29.83.0/24`, and Uvicorn `limit_concurrency` / `timeout_keep_alive` | Implemented and verified
+
+## Cycle 134 (`v2.9.68.13` / `cp0131`) — Implemented & Sandbox-Verified
+- `AUD-01` | `thermoai/copilot_sequence_supervisor.py`, `thermoai/training_scheduler.py` | Wired real `ai_provider.chat()` advisor (`build_ai_provider_advisor`), added rolling 60s RPM/TPM + daily RPD quotas, stopped burning quota on deterministic fallback | Implemented and verified
+- `HR-131-PLUMBING` & `RAD-03` | `thermoai/training_scheduler.py`, `thermoai/training_job_runner.py` | Plumbed `val_class_counts`, `cls_pw`, `consolidation_epochs`; separated `copilot_aborted` from `stuck_stopped`; translated `optimizer="auto"` -> `AdamW` on warm fine-tunes | Implemented and verified
+- `AUD-05` / `SEC-01` | `thermoai/ai_provider.py` | Added DNS-rebinding suffix blocklist and `socket.getaddrinfo()` private/link-local/metadata IP checks before outbound HTTP calls | Implemented and verified
+
+## Cycle 133 (`v2.9.68.12` / `cp0130`) — Implemented & Sandbox-Verified
+- `AUD-02` | `thermoai/copilot_sequence_supervisor.py`, `thermoai/training_scheduler.py` | Blocked null-metric champion overwrite and added per-class regression gate (`-2%` mAP@50, `-3%` P/R) | Implemented and verified
+- `AUD-03` | `thermoai/api.py` | Removed hosted-mode `McpAutoApproveMode` test-runner bypass across all 3 start routes | Implemented and verified
+- `AUD-04` | `thermoai/auth.py`, `thermoai/api.py` | Locked `/api/v1/workspace/browse` to `admin`, checked root symlink, returned hosted relative paths | Implemented and verified
+- `AUD-06` | `thermoai/training_scheduler.py` | Technology-scoped `find_latest_completed_best_pt(technology=...)` with explicit `allow_cross_tech_chain` opt-in | Implemented and verified
+- `AUD-07` | `thermoai/training_scheduler.py`, `thermoai/routes/job_lifecycle.py`, `thermoai/api.py` | Manual stop/pause/cancel/train automatically invoke `intervene_human()` | Implemented and verified
+- `AUD-08` / `WEB-01` | `thermoai/web/index.html` | Added 3 missing CSS utilities (`accent-[var(--accent)]`, `hover:border-cyan-500/50`, `hover:text-cyan-300`) | Implemented and verified
+- `VLM-01` | `thermoai/ai_provider.py` | Cloud VLM providers ignore sticky local Ollama loopback `BaseUrl` unless forced by `SOLARPV_VLM_BASE_URL` | Implemented and verified
+- `AUD-10` & Hygiene | `thermoai/mcp_server.py`, root tracking docs, `tests/test_v2_9_68_12_cp0130_audit_hardening.py` | Eliminated silent `except ...: pass` and synced all release records to `v2.9.68.12` / `cp0130` | Implemented and verified
+
 ## Cycle 132 (`v2.9.68.7` / `cp0079`) — Implemented & Sandbox-Verified
 - `HR-79-DEDUP-FEEDBACK-MERGE` | `thermoai/training.py` | Label-aware multi-box feedback consolidation + unioned supervision masks + replay_bank merge | Implemented and verified
 - `HR-79-BLANK-NODATA-SKIP` | `thermoai/training.py`, `thermoai/dataset_builder.py` | All-zero NoData tile pre-filter + sparse scanline collar mask + blank PNG suppression | Implemented and verified

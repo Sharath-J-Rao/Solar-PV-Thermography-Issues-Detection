@@ -91,8 +91,11 @@ def clean_out_of_bounds_pairs(
             if len(fields) != 9:
                 retained_lines.append(line)
                 continue
+            from .dataset_stat_cache import parse_strict_yolo_class_id
+            if parse_strict_yolo_class_id(fields[0], max_id=255) is None:
+                retained_lines.append(line)
+                continue
             try:
-                int(fields[0])
                 coordinates = [float(value) for value in fields[1:]]
             except ValueError:
                 retained_lines.append(line)
@@ -137,11 +140,19 @@ def clean_out_of_bounds_pairs(
                     backup_paths.append(_copy_backup(backup_root, stamp, "removed_sidecars", sidecar))
                     sidecar.unlink()
         else:
-            # Preserve all valid rows/comments and write atomically.
-            temp_path = label_path.with_name(label_path.name + ".cleanup.tmp")
+            # SIM-03: Preserve all valid rows/comments and write via O_EXCL|O_NOFOLLOW atomic_write_bytes (no predictable .tmp symlink).
+            from .core.filesystem import atomic_write_bytes
             body = "\n".join(retained_lines)
-            temp_path.write_text(body + ("\n" if original_text.endswith(("\n", "\r")) else ""), encoding="utf-8")
-            temp_path.replace(label_path)
+            payload_text = body + ("\n" if original_text.endswith(("\n", "\r")) else "")
+            atomic_write_bytes(label_path, payload_text.encode("utf-8"))
+
+    if files_modified > 0:
+        try:
+            from .dataset_stat_cache import invalidate_dataset_stat_cache
+            invalidate_dataset_stat_cache(backup_root)
+        except Exception:
+            import logging
+            logging.getLogger(__name__).warning("DatasetStatCache invalidation failed after label cleanup in %s", backup_root, exc_info=True)
 
     return {
         "rows_removed": rows_removed,

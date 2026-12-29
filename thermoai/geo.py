@@ -77,6 +77,7 @@ def coerce_affine(value):
 
 
 class GeoError(ValueError):
+    """Domain exception raised for geo error failures."""
     pass
 
 
@@ -136,6 +137,7 @@ def _cached_transformer(source_crs: str, target_crs: str) -> Transformer:
 
 
 def transform_points(points: Iterable[Iterable[float]], source_crs: str, target_crs: str) -> np.ndarray:
+    """Execute transform points."""
     pts = np.asarray(list(points), dtype=float)
     if pts.ndim != 2 or pts.shape[1] != 2 or not np.isfinite(pts).all():
         raise GeoError("points must be a finite Nx2 array")
@@ -208,7 +210,26 @@ def geodesic_wgs84_polygon_area_m2(
     return total
 
 
+def polygon_area_m2_any_crs(
+    points: Iterable[Iterable[float]],
+    source_crs: str,
+    *,
+    holes: Iterable[Iterable[Iterable[float]]] | None = None,
+) -> tuple[float, str]:
+    """CALC-04: Compute polygon area in m^2 for both projected CRS (planar) and geographic CRS (WGS84 geodesic)."""
+    try:
+        crs = _cached_crs(str(source_crs))
+    except Exception as exc:
+        raise GeoError(f"Invalid area CRS {source_crs!r}: {exc}") from exc
+    if crs.is_geographic:
+        wgs_ext = transform_points(points, str(source_crs), "EPSG:4326")
+        wgs_holes = [transform_points(h, str(source_crs), "EPSG:4326") for h in (holes or ()) if h is not None]
+        return geodesic_wgs84_polygon_area_m2(wgs_ext, holes=wgs_holes or None), "EPSG:4326 (geodesic)"
+    return polygon_area_m2(points, str(source_crs), holes=holes), crs.to_string()
+
+
 def polygon_to_wgs84(points: Iterable[Iterable[float]], source_crs: str) -> list[list[float]]:
+    """Execute polygon to wgs84."""
     transformed = transform_points(points, source_crs, "EPSG:4326")
     if len(transformed) < 3:
         raise GeoError("Polygon must have at least three vertices")
@@ -222,6 +243,7 @@ def build_feature(
     polygon_points: Iterable[Iterable[float]], source_crs: str, properties: dict[str, Any],
     *, calculate_area: bool = True,
 ) -> dict[str, Any]:
+    """Execute build feature."""
     points = np.asarray(list(polygon_points), dtype=float)
     area = polygon_area_m2(points, source_crs) if calculate_area else None
     ring = polygon_to_wgs84(points, source_crs)
@@ -236,6 +258,7 @@ def build_feature(
 
 
 def build_feature_collection(features: list[dict[str, Any]], metadata: dict[str, Any]) -> dict[str, Any]:
+    """Execute build feature collection."""
     if metadata.get("crs") != "EPSG:4326":
         raise GeoError("GeoJSON metadata.crs must be EPSG:4326")
     return {"type": "FeatureCollection", "metadata": dict(metadata), "features": list(features)}

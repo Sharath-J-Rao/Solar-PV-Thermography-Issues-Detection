@@ -63,6 +63,7 @@ def estimate_value_range(values: Iterable[float] | np.ndarray, profile: str | No
 
 
 def math_is_finite_positive(value: float) -> bool:
+    """Execute math is finite positive."""
     return bool(np.isfinite(value) and value > 1e-9)
 
 

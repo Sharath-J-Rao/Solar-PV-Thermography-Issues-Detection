@@ -7,6 +7,7 @@ import logging
 import threading
 import uuid
 from pathlib import Path
+from .core.filesystem import atomic_replace_with_retry
 from typing import Any
 
 
@@ -54,7 +55,7 @@ class UIStateStore:
             # Preserve a damaged file for diagnosis instead of silently destroying it.
             backup = self.path.with_name(f"{self.path.name}.corrupt-{uuid.uuid4().hex[:8]}")
             try:
-                os.replace(self.path, backup)
+                atomic_replace_with_retry(self.path, backup)
             except OSError:
                 logging.warning("Could not preserve corrupt UI-state file %s", self.path, exc_info=True)
             return {}
@@ -63,7 +64,7 @@ class UIStateStore:
             # Preserve valid JSON with an invalid root type (for example, a list) for recovery.
             backup = self.path.with_name(f"{self.path.name}.invalid-{uuid.uuid4().hex[:8]}")
             try:
-                os.replace(self.path, backup)
+                atomic_replace_with_retry(self.path, backup)
             except OSError:
                 logging.warning("Could not preserve structurally invalid UI-state file %s", self.path, exc_info=True)
             return {}
@@ -75,10 +76,12 @@ class UIStateStore:
         return clean
 
     def get(self) -> dict[str, str]:
+        """Execute get on ``UIStateStore``."""
         with self._lock:
             return self._read()
 
     def update(self, values: dict[str, Any]) -> dict[str, str]:
+        """Execute update on ``UIStateStore``."""
         if not isinstance(values, dict):
             raise UIStateError("UI state values must be an object")
 
@@ -110,7 +113,7 @@ class UIStateStore:
                     os.fsync(handle.fileno())
                 if is_link_or_reparse_point(self.path):
                     raise UIStateError("UI state destination changed to a symbolic link before save")
-                os.replace(temporary, self.path)
+                atomic_replace_with_retry(temporary, self.path)
             except OSError as exc:
                 raise UIStateError(f"Could not save UI state: {exc}") from exc
             finally:

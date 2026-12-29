@@ -38,12 +38,34 @@ def estimate_gsd_from_transform(transform: Any, crs_value: Any, width: int, heig
             method = "projected_affine_vectors_converted_to_metres"
         elif crs.is_geographic:
             geod = crs.get_geod() or Geod(ellps="WGS84")
+            # Inspect crs.axis_info so geographic rasters with (lat, lon) axis order are mapped to (lon, lat) for geod.inv.
+            axis_info = list(getattr(crs, "axis_info", None) or [])
+            lat_first = False
+            if len(axis_info) >= 2:
+                a0_name = str(getattr(axis_info[0], "name", "") or "").casefold()
+                a0_abbr = str(getattr(axis_info[0], "abbrev", "") or "").casefold()
+                a0_dir = str(getattr(axis_info[0], "direction", "") or "").casefold()
+                lat_first = ("lat" in a0_name) or (a0_abbr in {"lat", "phi"}) or (a0_dir in {"north", "south"})
             cx_px, cy_px = float(width) / 2.0, float(height) / 2.0
-            centre = (ta * cx_px + tb * cy_px + tc, td * cx_px + te * cy_px + tf)
-            next_col = (centre[0] + col_vector[0], centre[1] + col_vector[1])
-            next_row = (centre[0] + row_vector[0], centre[1] + row_vector[1])
-            gsd_x = abs(geod.inv(centre[0], centre[1], next_col[0], next_col[1])[2])
-            gsd_y = abs(geod.inv(centre[0], centre[1], next_row[0], next_row[1])[2])
+            c0 = (ta * cx_px + tb * cy_px + tc, td * cx_px + te * cy_px + tf)
+            nc0 = (c0[0] + col_vector[0], c0[1] + col_vector[1])
+            nr0 = (c0[0] + row_vector[0], c0[1] + row_vector[1])
+            # NEW-09: Detect genuinely (lat, lon) affine transforms across all longitudes (including |lon| <= 90 such as
+            # India, Europe, Africa, and eastern South America) via crs.axis_info + affine matrix orientation:
+            # - Standard Rasterio (lon, lat) north-up has ta > 0, te < 0, tb == 0, td == 0 (never swapped).
+            # - Lat-first (lat, lon) north-up has ta == 0, te == 0, tb < 0, td > 0 (or north-decreasing first axis ta < 0, te > 0),
+            #   or unambiguous |c0[1]| > 90.0 with valid latitude in c0[0].
+            valid_lat_lon_bounds = (-90.0 <= c0[0] <= 90.0) and (-180.0 <= c0[1] <= 180.0)
+            affine_lat_first_orient = (
+                (abs(ta) < 1e-12 and abs(te) < 1e-12 and tb != 0.0 and td != 0.0)
+                or (ta < 0.0 and te > 0.0)
+            )
+            use_swap = lat_first and valid_lat_lon_bounds and ((abs(c0[1]) > 90.0) or affine_lat_first_orient)
+            def _to_lonlat(pt: tuple[float, float]) -> tuple[float, float]:
+                return (pt[1], pt[0]) if use_swap else (pt[0], pt[1])
+            c_ll, nc_ll, nr_ll = _to_lonlat(c0), _to_lonlat(nc0), _to_lonlat(nr0)
+            gsd_x = abs(geod.inv(c_ll[0], c_ll[1], nc_ll[0], nc_ll[1])[2])
+            gsd_y = abs(geod.inv(c_ll[0], c_ll[1], nr_ll[0], nr_ll[1])[2])
             method = "geodesic_affine_vectors_at_raster_centre"
         else:
             result["method"] = "unsupported_crs_units"
@@ -65,7 +87,8 @@ def estimate_raster_gsd(path: str | Path) -> dict[str, Any]:
     try:
         import rasterio
 
-        with rasterio.open(Path(path).expanduser().resolve(strict=True)) as source:
+        from .inference import _fast_gdal_env, _safe_rasterio_open
+        with _fast_gdal_env(rasterio), _safe_rasterio_open(rasterio, Path(path).expanduser().resolve(strict=True)) as source:
             if source.crs is None:
                 return {"x_m_per_px": None, "y_m_per_px": None,
                         "mean_m_per_px": None, "method": "raster_has_no_crs"}

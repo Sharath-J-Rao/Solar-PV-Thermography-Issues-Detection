@@ -4,6 +4,7 @@ import numpy as np
 
 
 class SharpnessError(ValueError):
+    """Domain exception raised for sharpness error failures."""
     pass
 
 
@@ -28,6 +29,7 @@ def laplacian_variance(image: np.ndarray) -> float:
 
 
 def sharpness_grid(image: np.ndarray, window_size: int = 256) -> np.ndarray:
+    """Execute sharpness grid."""
     gray = _to_gray(image)
     if window_size < 3:
         raise SharpnessError("window_size must be >= 3")
@@ -46,6 +48,7 @@ def sharpness_grid(image: np.ndarray, window_size: int = 256) -> np.ndarray:
 
 
 def fallback_mask(sharpness: np.ndarray, minimum_variance: float) -> np.ndarray:
+    """Execute fallback mask."""
     if not np.isfinite(minimum_variance) or minimum_variance < 0:
         raise SharpnessError("minimum_variance must be finite and non-negative")
     grid = np.asarray(sharpness, dtype=float)

@@ -1,6 +1,15 @@
-# Canonical Documentation Index — HelioRise `v2.9.67.96` (`cp0062`)
+# Canonical Documentation Index — HelioRise `v2.11.1.1` (`cp0229`)
 
-- **Current release & build info:** `BUILD_INFO_v2.9.67.96.json`, `PROJECT_STATE.json`, `CHANGELOG.md`, `REGRESSION_REGISTER.md`, `TEST_RESULTS.md`
-- **Training & diagnostics:** `TRAINING_QUICKSTART.md`, `TRAINING_PERFORMANCE_DIAGNOSTICS.md`
-- **Deployment & hosting:** `README.md`, `HOSTED_DEPLOYMENT.md`, `STATUS.md`
-- **Historical archive (superseded):** `docs/history/release-logs/` (retained for audit traceability; do not treat as current runtime defaults).
+| Document | Role | Status |
+| :--- | :--- | :--- |
+| `STATUS.md` | Current release & checkpoint summary (`v2.11.1.1` / `cp0229`) | **Canonical** |
+| `PROJECT_STATE.json` | Machine-readable checkpoint, completed/open IDs, next action | **Canonical** |
+| `PROJECT_AUDIT.md` | Living engineering audit log, cross-PDF closure matrix & rollback instructions | **Canonical** |
+| `PENDING_TASKS.md` | Prioritized open tasks, blockers & target-host acceptance gates | **Canonical** |
+| `TEST_RESULTS.md` | Latest executed verification matrix & pending target-host checks | **Canonical** |
+| `REGRESSION_REGISTER.md` | Defect-to-guard regression mapping | **Canonical** |
+| `FILE_MANIFEST.json` | Cryptographic SHA-256 manifest of all regular archive files | **Canonical** |
+| `docs/MASTER_IMPLEMENTATION_REGISTER.md` | Consolidated multi-cycle implementation ledger (`cp0001`–`cp0229`) | **Canonical** |
+| `docs/AUDIT_HANDOVER.md` | Session handover & resume pointers | **Canonical** |
+| `docs/AUDIT_COVERAGE.tsv` | Per-file audit coverage register reconciled against `FILE_MANIFEST.json` | **Canonical** |
+| `docs/history/release-logs/` | Archived historical release notes (`v2.1.x`–`v2.9.x`, deduplicated) | Archived Reference |
