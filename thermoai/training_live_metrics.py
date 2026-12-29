@@ -48,32 +48,14 @@ def _named_values(names: Any, values: Any, prefix: str) -> dict[str, float]:
 
 
 def _atomic_write_json(target: Path, payload: dict[str, Any], *, prefix: str) -> None:
-    """Atomically write JSON payload to target without following links/reparse points."""
-    folder = target.parent
-    if is_link_or_reparse_point(folder):
+    """Atomically write compact JSON metrics via canonical core.filesystem.atomic_write_bytes."""
+    from .core.filesystem import atomic_write_bytes
+    if is_link_or_reparse_point(target.parent):
         raise OSError("Training run directory cannot be a link or reparse point.")
-    folder.mkdir(parents=True, exist_ok=True)
     if is_link_or_reparse_point(target):
         raise OSError(f"Metrics file cannot be a link or reparse point: {target.name}")
-    encoded = json.dumps(payload, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
-    descriptor, temporary_name = tempfile.mkstemp(prefix=prefix, suffix=".tmp", dir=folder)
-    temporary = Path(temporary_name)
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            descriptor = -1
-            stream.write(encoded)
-        if is_link_or_reparse_point(temporary):
-            raise OSError("Metrics temp file became a link or reparse point.")
-        # HR-87-OVERNIGHT-STABILITY: Retry transient Windows WinError 5/32 locks when UI polls live metrics.
-        from .core.filesystem import atomic_replace_with_retry
-        atomic_replace_with_retry(temporary, target, max_retries=6, retry_delay_seconds=0.05)
-    finally:
-        if descriptor >= 0:
-            os.close(descriptor)
-        try:
-            temporary.unlink(missing_ok=True)
-        except OSError:
-            logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 73")
+    encoded = json.dumps(payload, ensure_ascii=True, allow_nan=False, separators=(",", ":")).encode("utf-8")
+    atomic_write_bytes(target, encoded, mode=0o644, fsync=False, max_retries=6, retry_delay_seconds=0.05)
 
 
 def write_live_batch_metrics(

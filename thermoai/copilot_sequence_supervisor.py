@@ -931,14 +931,7 @@ class CopilotSequenceSupervisor:
 
     @staticmethod
     def _normalize_classwise_metrics(classwise: Any) -> dict[str, dict[str, float | int | None]]:
-        def _opt_float(val: Any) -> float | None:
-            if val is None or isinstance(val, bool):
-                return None
-            try:
-                fv = float(val)
-                return fv if math.isfinite(fv) else None
-            except (TypeError, ValueError):
-                return None
+        from .config import optional_finite_float as _opt_float
 
         out: dict[str, dict[str, float | int | None]] = {}
         if isinstance(classwise, dict):

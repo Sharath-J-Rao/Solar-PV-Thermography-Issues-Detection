@@ -720,3 +720,107 @@ def clear_application_cache(
             f"Reclaimed {reclaimed_mb:.2f} MB."
         ),
     }
+
+
+def cleanup_finished_detection_uploads(app_home: str | Path, store: Any, *,
+                                        hosted_data_root: str | Path | None = None,
+                                        now: datetime | None = None) -> dict[str, Any]:
+    """Expire only managed browser imagery thirty minutes after its last successful use."""
+    current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    cutoff = current.timestamp() - 1800
+    anchor = Path(hosted_data_root or app_home).expanduser().absolute()
+    root = anchor / "uploads" / "complete"
+    staging = anchor / "uploads" / "staging"
+    report: dict[str, Any] = {"removed": [], "preserved": [], "errors": []}
+    if not is_real_directory(root):
+        return report
+    reject_linked_path_components(anchor, root, label="Detection upload expiry root")
+    # Defer while browser upload sessions may be publishing files.
+    if staging.exists() and (not is_real_directory(staging) or any(staging.iterdir())):
+        return report
+    jobs = _all_project_records(store, "jobs")
+    # No deletion while any job can be using uploaded imagery, including retries.
+    if any(str(j.get("status") or "").casefold() in _ACTIVE_STATUSES for _, j in jobs):
+        return report
+    suffixes = {".tif", ".tiff", ".btf", ".jpg", ".jpeg", ".png", ".bmp", ".webp", ".fff", ".seq"}
+    latest: dict[Path, float] = {}
+    protected: set[Path] = set()
+    raw_archives: set[Path] = set()
+    for _, job in jobs:
+        req = job.get("request") or {}
+        if not isinstance(req, dict):
+            continue
+        is_complete = job.get("kind") == "inference" and job.get("status") == "completed"
+        try:
+            end = datetime.fromisoformat(str(job.get("ended_at") or "").replace("Z", "+00:00")).timestamp()
+        except (ValueError, TypeError, OverflowError):
+            end = float("inf")
+        for key in ("asset_path", "raw_folder_path"):
+            value = req.get(key)
+            if not value:
+                continue
+            item = _managed_direct_child(root, Path(str(value)), "")
+            if item is None:
+                continue
+            if key == "raw_folder_path" and item.suffix.casefold() == ".zip":
+                raw_archives.add(item)
+            if not is_complete:
+                protected.add(item)
+            else:
+                latest[item] = max(latest.get(item, 0), end)
+    # Protect registered training/model/export paths, not historical detection inputs.
+    other = [row for kind in ("datasets", "models", "exports", "run_datasets")
+             for _, row in _all_project_records(store, kind)]
+    reserved, all_reserved = _collect_referenced_top_entries(other, root.resolve(), Path(app_home))
+    if all_reserved:
+        return report
+    for path, ended in latest.items():
+        if ended > cutoff or path in protected or path.name in reserved:
+            report["preserved"].append(str(path))
+            continue
+        try:
+            if is_regular_nonsymlink_file(path):
+                if not re.match(r"^[0-9a-f]{32}_", path.name) or (path.suffix.casefold() not in suffixes and path not in raw_archives):
+                    continue
+                members = [path]
+            elif is_real_directory(path):
+                marker = path / ".solarpv-completed-upload"
+                if not is_regular_nonsymlink_file(marker):
+                    continue
+                with open_regular_file_verified(marker) as f:
+                    if f.read(80) != b"SolarPV completed browser-folder upload v1\n":
+                        continue
+                members = []
+                unsafe = False
+                for directory, dirs, files in os.walk(path, followlinks=False):
+                    for name in dirs + files:
+                        entry = Path(directory) / name
+                        if is_link_or_reparse_point(entry) or entry.stat().st_mtime > ended:
+                            unsafe = True
+                            break
+                        if entry.suffix.casefold() in suffixes and is_regular_nonsymlink_file(entry):
+                            members.append(entry)
+                    if unsafe:
+                        break
+                if unsafe:
+                    continue
+            else:
+                continue
+            if any(member.stat().st_mtime > ended for member in members):
+                continue
+            # Re-check job state before destructive action; retained outputs and original paths stay intact.
+            if any(str(j.get("status") or "").casefold() in _ACTIVE_STATUSES
+                   for _, j in _all_project_records(store, "jobs")):
+                return report
+            if staging.exists() and any(staging.iterdir()):
+                return report
+            for member in members:
+                reject_linked_path_components(root, member, label="Expired browser imagery")
+                if is_regular_nonsymlink_file(member):
+                    member.unlink()
+                    report["removed"].append(str(member))
+        except (OSError, ValueError, PathBoundaryError) as exc:
+            report["errors"].append(f"{path.name}: {exc}")
+    return report

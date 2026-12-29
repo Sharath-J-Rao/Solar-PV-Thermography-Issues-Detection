@@ -12,12 +12,14 @@ import numpy as np
 import hashlib
 import logging
 import math
+import re
 import os
 from concurrent.futures import ThreadPoolExecutor
 
 from .ingest import IngestError, inspect_asset
 from .manifest import new_manifest
 from .obb import (
+    polygon_geometric_centroid,
     OBBDetection,
     _spatial_candidates,
     _spatial_index,
@@ -55,52 +57,254 @@ def registration_worker_count(image_count: int, requested: int | None = None) ->
     return min(count, 4, max(1, int(requested)))
 
 
+def _wgs84_geodesic_distance_m(lon1: float, lat1: float, lon2: float, lat2: float) -> float | None:
+    """Compute metric distance between two WGS84 (lon, lat) coordinates without treating degrees as metres."""
+    if not all(math.isfinite(v) for v in (lon1, lat1, lon2, lat2)):
+        return None
+    if not (-180.0 <= lon1 <= 180.0 and -90.0 <= lat1 <= 90.0 and -180.0 <= lon2 <= 180.0 and -90.0 <= lat2 <= 90.0):
+        return None
+    try:
+        from pyproj import Geod
+        _, _, dist_m = Geod(ellps="WGS84").inv(lon1, lat1, lon2, lat2)
+        if math.isfinite(float(dist_m)) and float(dist_m) >= 0.0:
+            return float(dist_m)
+    except Exception:
+        pass
+    rad = math.pi / 180.0
+    p1, p2 = lat1 * rad, lat2 * rad
+    dp = (lat2 - lat1) * rad
+    dl = (lon2 - lon1) * rad
+    a_h = math.sin(dp * 0.5) ** 2 + math.cos(p1) * math.cos(p2) * (math.sin(dl * 0.5) ** 2)
+    return 2.0 * 6371008.8 * math.asin(min(1.0, math.sqrt(max(0.0, a_h))))
+
+
+def _anchor_ground_lon_lat_or_metric(
+    anchor_px: tuple[float, float],
+    ortho_transform: Any,
+    ortho_crs: str | None,
+) -> tuple[tuple[float, float] | None, tuple[float, float, float] | None, str | None]:
+    """Convert an orthomosaic pixel anchor into validated WGS84 (lon, lat) and/or metric (x_m, y_m, unit_m)."""
+    crs_clean = str(ortho_crs or "").strip()
+    if not crs_clean or ortho_transform is None:
+        return None, None, None
+    try:
+        tf_vals = [float(v) for v in tuple(ortho_transform)[:6]]
+    except (TypeError, ValueError, OverflowError):
+        return None, None, None
+    if len(tf_vals) < 6 or not all(math.isfinite(v) for v in tf_vals):
+        return None, None, None
+    a, b, c, d, e, f = tf_vals
+    if abs(a * e - b * d) <= 1e-18:
+        return None, None, None
+    gx = a * float(anchor_px[0]) + b * float(anchor_px[1]) + c
+    gy = d * float(anchor_px[0]) + e * float(anchor_px[1]) + f
+    if not (math.isfinite(gx) and math.isfinite(gy)):
+        return None, None, None
+
+    crs_up = crs_clean.upper()
+    if crs_up.startswith(("LOCAL", "ENGCRS", "PIXEL", "IMAGE", "RAW")):
+        return None, None, None
+    if crs_up in {"EPSG:4326", "WGS84", "CRS84", "OGC:CRS84"}:
+        if -180.0 <= gx <= 180.0 and -90.0 <= gy <= 90.0 and not (abs(gx) < 1e-9 and abs(gy) < 1e-9):
+            return (gx, gy), None, "EPSG:4326"
+        return None, None, None
+
+    lon_lat: tuple[float, float] | None = None
+    metric_xy: tuple[float, float, float] | None = None
+    try:
+        from pyproj import CRS
+        from .geo import _cached_transformer
+        parsed_crs = CRS.from_user_input(crs_clean)
+        if parsed_crs.is_geographic:
+            tr_wgs = _cached_transformer(crs_clean, "EPSG:4326")
+            lx, ly = tr_wgs.transform(gx, gy)
+            if math.isfinite(float(lx)) and math.isfinite(float(ly)) and -180.0 <= float(lx) <= 180.0 and -90.0 <= float(ly) <= 90.0:
+                lon_lat = (float(lx), float(ly))
+        elif parsed_crs.is_projected:
+            unit_factor = float(parsed_crs.axis_info[0].unit_conversion_factor or 0.0) if parsed_crs.axis_info else 0.0
+            if unit_factor > 0.0 and math.isfinite(unit_factor):
+                metric_xy = (gx, gy, unit_factor)
+            tr_wgs = _cached_transformer(crs_clean, "EPSG:4326")
+            lx, ly = tr_wgs.transform(gx, gy)
+            if math.isfinite(float(lx)) and math.isfinite(float(ly)) and -180.0 <= float(lx) <= 180.0 and -90.0 <= float(ly) <= 90.0:
+                lon_lat = (float(lx), float(ly))
+        return lon_lat, metric_xy, (f"EPSG:{parsed_crs.to_epsg()}" if parsed_crs.to_epsg() else crs_clean)
+    except Exception:
+        if re.fullmatch(r"EPSG:32[67](?:0[1-9]|[1-5][0-9]|60)", crs_up):
+            metric_xy = (gx, gy, 1.0)
+            return None, metric_xy, crs_up
+        return None, None, None
+
+
+def _frame_camera_distance_m(
+    frame: dict[str, Any],
+    *,
+    anchor_lon_lat: tuple[float, float] | None,
+    anchor_metric: tuple[float, float, float] | None,
+    norm_ortho_crs: str | None,
+) -> tuple[float | None, str | None, str | None]:
+    """Compute validated metric distance from the defect ground anchor to a frame's GPS/POS coordinate."""
+    gps_src = str(frame.get("gps_position_source") or "").strip() or None
+    cam_crs = str(frame.get("camera_crs") or "").strip() or None
+
+    c_lon = frame.get("camera_lon")
+    c_lat = frame.get("camera_lat")
+    if c_lon is not None and c_lat is not None and not isinstance(c_lon, bool) and not isinstance(c_lat, bool):
+        try:
+            lon_f, lat_f = float(c_lon), float(c_lat)
+            if anchor_lon_lat is not None and not (abs(lon_f) < 1e-9 and abs(lat_f) < 1e-9):
+                d_geo = _wgs84_geodesic_distance_m(anchor_lon_lat[0], anchor_lon_lat[1], lon_f, lat_f)
+                if d_geo is not None:
+                    return d_geo, (gps_src or "camera_lon_lat"), (cam_crs or "EPSG:4326")
+        except (TypeError, ValueError, OverflowError):
+            pass
+
+    cx_raw = frame.get("camera_x")
+    cy_raw = frame.get("camera_y")
+    if cx_raw is None or cy_raw is None or isinstance(cx_raw, bool) or isinstance(cy_raw, bool) or not cam_crs:
+        return None, gps_src, cam_crs
+    try:
+        cx_f, cy_f = float(cx_raw), float(cy_raw)
+    except (TypeError, ValueError, OverflowError):
+        return None, gps_src, cam_crs
+    if not (math.isfinite(cx_f) and math.isfinite(cy_f)):
+        return None, gps_src, cam_crs
+
+    cam_crs_up = cam_crs.upper()
+    if cam_crs_up in {"EPSG:4326", "WGS84", "CRS84", "OGC:CRS84"}:
+        if anchor_lon_lat is not None and not (abs(cx_f) < 1e-9 and abs(cy_f) < 1e-9):
+            d_geo = _wgs84_geodesic_distance_m(anchor_lon_lat[0], anchor_lon_lat[1], cx_f, cy_f)
+            if d_geo is not None:
+                return d_geo, (gps_src or "camera_wgs84"), "EPSG:4326"
+        return None, gps_src, cam_crs
+
+    if anchor_metric is not None and norm_ortho_crs and cam_crs_up == norm_ortho_crs.upper():
+        ax_m, ay_m, unit_m = anchor_metric
+        dist_planar = math.hypot(cx_f - ax_m, cy_f - ay_m) * unit_m
+        if math.isfinite(dist_planar):
+            return float(dist_planar), (gps_src or "camera_projected_pos"), norm_ortho_crs
+
+    if anchor_lon_lat is not None:
+        try:
+            from .geo import _cached_transformer
+            tr = _cached_transformer(cam_crs, "EPSG:4326")
+            lx, ly = tr.transform(cx_f, cy_f)
+            d_geo = _wgs84_geodesic_distance_m(anchor_lon_lat[0], anchor_lon_lat[1], float(lx), float(ly))
+            if d_geo is not None:
+                return d_geo, (gps_src or "camera_transformed_pos"), cam_crs
+        except Exception:
+            pass
+    return None, gps_src, cam_crs
+
+
+def _perspective_project_points_2d(points_xy: np.ndarray, matrix_3x3: np.ndarray) -> np.ndarray | None:
+    """Project Nx2 points through a 3x3 homography in IEEE-754 float64 without requiring cv2."""
+    pts = np.asarray(points_xy, dtype=np.float64).reshape(-1, 2)
+    denom = pts @ matrix_3x3[2, :2].T + matrix_3x3[2, 2]
+    if not np.isfinite(denom).all() or np.any(np.abs(denom) <= 1e-9):
+        return None
+    numer = pts @ matrix_3x3[:2, :2].T + matrix_3x3[:2, 2]
+    projected = numer / denom[:, None]
+    if not np.isfinite(projected).all():
+        return None
+    return projected
+
+
 def project_ortho_box_to_nearest_raw_frames(
     ortho_polygon: Any,
     registered_frames: list[dict[str, Any]],
     *,
     preferred_image_names: set[str] | None = None,
     top_k: int = 2,
+    ortho_anchor_point: tuple[float, float] | list[float] | None = None,
+    ortho_transform: Any = None,
+    ortho_crs: str | None = None,
 ) -> tuple[tuple[str, ...], tuple[dict[str, Any], ...]]:
-    """Project an orthomosaic OBB back into the top_k nearest raw thermal images via H^-1."""
-    try:
-        import cv2
-    except Exception:
+    """Project an orthomosaic OBB and defect anchor into the top_k nearest eligible raw thermal images via H^-1."""
+    if not registered_frames or int(top_k) < 1:
         return (), ()
-    pts_ortho = np.asarray(ortho_polygon, dtype=np.float64).reshape(-1, 2)
+    try:
+        pts_ortho = np.asarray(ortho_polygon, dtype=np.float64).reshape(-1, 2)
+    except (TypeError, ValueError):
+        return (), ()
     if len(pts_ortho) < 3 or not np.isfinite(pts_ortho).all():
         return (), ()
+
+    marker_source = "projected_ortho_centroid"
+    if (
+        isinstance(ortho_anchor_point, (list, tuple))
+        and len(ortho_anchor_point) >= 2
+        and not isinstance(ortho_anchor_point[0], bool)
+        and not isinstance(ortho_anchor_point[1], bool)
+    ):
+        try:
+            ax_in, ay_in = float(ortho_anchor_point[0]), float(ortho_anchor_point[1])
+            if math.isfinite(ax_in) and math.isfinite(ay_in):
+                anchor_ortho = (ax_in, ay_in)
+                marker_source = "verified_ortho_anchor"
+            else:
+                anchor_ortho = polygon_geometric_centroid(pts_ortho)
+        except (TypeError, ValueError, OverflowError):
+            anchor_ortho = polygon_geometric_centroid(pts_ortho)
+    else:
+        anchor_ortho = polygon_geometric_centroid(pts_ortho)
+
+    eff_tf = ortho_transform
+    eff_crs = ortho_crs
+    if eff_tf is None or not eff_crs:
+        for fr_meta in registered_frames:
+            if isinstance(fr_meta, dict):
+                if eff_tf is None and fr_meta.get("ortho_transform") is not None:
+                    eff_tf = fr_meta.get("ortho_transform")
+                if not eff_crs and fr_meta.get("ortho_crs"):
+                    eff_crs = str(fr_meta.get("ortho_crs"))
+                if eff_tf is not None and eff_crs:
+                    break
+    anchor_lon_lat, anchor_metric, norm_ortho_crs = _anchor_ground_lon_lat_or_metric(anchor_ortho, eff_tf, eff_crs)
+
     preferred = {str(n).casefold() for n in (preferred_image_names or set()) if n}
-    scored: list[tuple[int, int, float, dict[str, Any]]] = []
+    anchor_arr = np.asarray([anchor_ortho], dtype=np.float64)
+    candidates: list[dict[str, Any]] = []
+
     for frame in registered_frames:
+        if not isinstance(frame, dict):
+            continue
         H_raw_to_ortho = frame.get("homography")
-        w = int(frame.get("width") or 0)
-        h = int(frame.get("height") or 0)
+        try:
+            w = int(frame.get("width") or 0)
+            h = int(frame.get("height") or 0)
+        except (TypeError, ValueError, OverflowError):
+            continue
         img_path = str(frame.get("image") or frame.get("image_path") or frame.get("path") or "")
         if not H_raw_to_ortho or w <= 0 or h <= 0 or not img_path:
             continue
-        H = np.asarray(H_raw_to_ortho, dtype=np.float64)
-        if H.shape != (3, 3) or abs(float(np.linalg.det(H))) <= 1e-12:
+        # HR-61-P1-MULTIVIEW-HULL: Reject unanchored relative reconstructions before projection.
+        if frame.get("absolute_anchor_verified") is False or frame.get("relative_reconstruction_only") is True:
+            continue
+        try:
+            H = np.asarray(H_raw_to_ortho, dtype=np.float64)
+        except (TypeError, ValueError):
+            continue
+        if H.shape != (3, 3) or not np.isfinite(H).all() or abs(float(np.linalg.det(H))) <= 1e-12:
             continue
         try:
             H_inv = np.linalg.inv(H)
-            raw_pts = cv2.perspectiveTransform(
-                pts_ortho.reshape(1, -1, 2).astype(np.float32), H_inv
-            ).reshape(-1, 2)
-        except Exception:
-            logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/inference.py:88", exc_info=True)
+        except np.linalg.LinAlgError:
             continue
-        if not np.isfinite(raw_pts).all():
+
+        # Project defect anchor independently from the full detection polygon.
+        raw_anchor = _perspective_project_points_2d(anchor_arr, H_inv)
+        raw_pts = _perspective_project_points_2d(pts_ortho, H_inv)
+        if raw_anchor is None or raw_pts is None:
             continue
-        # HR-61-P1-MULTIVIEW-HULL: Reject unanchored relative reconstructions and validate projected boxes
-        # against the RANSAC inlier support_polygon so unsupported corner extrapolations are not selected.
-        if frame.get("absolute_anchor_verified") is False or frame.get("relative_reconstruction_only") is True:
+        rcx, rcy = float(raw_anchor[0, 0]), float(raw_anchor[0, 1])
+        inside_bounds = (0.0 <= rcx <= float(w)) and (0.0 <= rcy <= float(h))
+        if not inside_bounds:
             continue
-        rcx, rcy = float(raw_pts[:, 0].mean()), float(raw_pts[:, 1].mean())
-        inside_bounds = (0.0 <= rcx <= w) and (0.0 <= rcy <= h)
+
         inside_support = True
         supp_raw = frame.get("support_polygon")
-        if inside_bounds and isinstance(supp_raw, (list, tuple)) and len(supp_raw) >= 3:
+        if isinstance(supp_raw, (list, tuple)) and len(supp_raw) >= 3:
             try:
                 from shapely.geometry import Point as _ShpPoint, Polygon as _ShpPolygon
                 supp_pts = [(float(p[0]), float(p[1])) for p in supp_raw if isinstance(p, (list, tuple)) and len(p) >= 2]
@@ -120,18 +324,33 @@ def project_ortho_box_to_nearest_raw_frames(
                             inside_support = bool(supp_zone.covers(_ShpPoint(rcx, rcy)))
             except Exception:
                 inside_support = True
+
         inside = bool(inside_bounds and inside_support)
         img_name = Path(img_path).name
         is_pref = 0 if (inside and img_name.casefold() in preferred) else 1
-        in_rank = 0 if inside else (1 if inside_bounds else 2)
+        in_rank = 0 if inside else 1
         reproj_err = frame.get("median_reprojection_error_px")
-        reproj_penalty = (float(reproj_err) * 18.0) if (reproj_err is not None and bool(np.isfinite(float(reproj_err)))) else 0.0
-        dist = float(np.hypot(rcx - (w * 0.5), rcy - (h * 0.5))) + reproj_penalty
-        scored.append((
-            is_pref,
-            in_rank,
-            dist,
-            {
+        try:
+            reproj_val = float(reproj_err) if reproj_err is not None else 0.0
+            reproj_penalty = (reproj_val * 18.0) if math.isfinite(reproj_val) else 0.0
+        except (TypeError, ValueError, OverflowError):
+            reproj_penalty = 0.0
+        fallback_dist = float(np.hypot(rcx - (w * 0.5), rcy - (h * 0.5))) + reproj_penalty
+        gps_dist_m, gps_src, gps_crs_used = _frame_camera_distance_m(
+            frame,
+            anchor_lon_lat=anchor_lon_lat,
+            anchor_metric=anchor_metric,
+            norm_ortho_crs=norm_ortho_crs,
+        )
+
+        candidates.append({
+            "is_pref": is_pref,
+            "in_rank": in_rank,
+            "fallback_dist": fallback_dist,
+            "gps_dist_m": gps_dist_m,
+            "name_key": img_name.casefold(),
+            "path_key": img_path,
+            "record": {
                 "image_name": img_name,
                 "image_path": img_path,
                 "inside_frame": inside,
@@ -140,16 +359,56 @@ def project_ortho_box_to_nearest_raw_frames(
                 "marker_norm": [round(rcx / w, 5), round(rcy / h, 5)],
                 "polygon_px": [[round(float(x), 2), round(float(y), 2)] for x, y in raw_pts],
                 "image_size": [w, h],
+                "marker_source": marker_source,
+                "marker_coordinate_space": "raw_image_pixel_xy",
+                "image_distance_m": round(float(gps_dist_m), 3) if gps_dist_m is not None else None,
+                "gps_position_source": gps_src,
+                "gps_crs": gps_crs_used,
             },
-        ))
-    scored.sort(key=lambda item: (item[0], item[1], item[2]))
+        })
+
+    if not candidates:
+        return (), ()
+
+    has_supported_frame = any(c["in_rank"] == 0 for c in candidates)
+    primary_pool = [c for c in candidates if c["in_rank"] == 0] if has_supported_frame else candidates
+    use_gps_ranking = bool(primary_pool) and all(c["gps_dist_m"] is not None for c in primary_pool)
+    selection_method = (
+        "gps_nearest_with_registration_validation"
+        if use_gps_ranking
+        else "registration_fallback"
+    )
+
+    if use_gps_ranking:
+        candidates.sort(
+            key=lambda c: (
+                c["in_rank"],
+                0 if c["gps_dist_m"] is not None else 1,
+                round(float(c["gps_dist_m"]), 3) if c["gps_dist_m"] is not None else float("inf"),
+                c["is_pref"],
+                round(float(c["fallback_dist"]), 4),
+                c["name_key"],
+                c["path_key"],
+            )
+        )
+    else:
+        candidates.sort(
+            key=lambda c: (
+                c["is_pref"],
+                c["in_rank"],
+                round(float(c["fallback_dist"]), 4),
+                c["name_key"],
+                c["path_key"],
+            )
+        )
+
     # HR-79-OPT2-HULL-FALLBACK: Prefer inside-hull frames (in_rank==0) first; if none exist,
-    # fall back to in-bounds registered frames (in_rank==1) so edge-of-frame issues still get raw views.
-    has_supported_frame = any(item[1] == 0 for item in scored)
+    # fall back to in-bounds registered frames (in_rank==1) while keeping inside_support_hull=False honest.
     chosen_list: list[dict[str, Any]] = []
-    for _pref_r, rank_r, _dist_r, rec in scored[:top_k]:
-        if not has_supported_frame and rank_r == 1:
-            rec = {**rec, "inside_frame": True}
+    for cand in candidates[: int(top_k)]:
+        rec = {**cand["record"], "selection_method": selection_method}
+        if not has_supported_frame and cand["in_rank"] == 1:
+            rec["inside_frame"] = True
         chosen_list.append(rec)
     chosen = tuple(chosen_list)
     paths = tuple(str(m["image_path"]) for m in chosen)
@@ -4127,10 +4386,15 @@ class InferencePipeline:
                                 registration_message="Some image detections fell outside the orthomosaic footprint or the validated feature-support area and remain in image pixels.",
                                 mapped_detection_count=len(mapped_here),
                             ))
+                        from .plugins.raw_frame_registration import serialize_camera_pose_metadata
+                        _pose_meta = serialize_camera_pose_metadata(registrar.camera_pose_for(result.asset_path))
                         registration_rows.append({
                             "image": result.asset_path,
                             "width": result.width,
                             "height": result.height,
+                            "ortho_crs": ortho_res.crs_wkt or ortho_res.crs,
+                            "ortho_transform": list(ortho_res.transform[:6]) if ortho_res.transform else None,
+                            **_pose_meta,
                             "homography": (
                                 [list(r) for r in registration.homography]
                                 if (registration.status == "registered" and registration.homography is not None and registration.absolute_anchor_verified)
@@ -4464,6 +4728,8 @@ class InferencePipeline:
                 registered_frame_records,
                 preferred_image_names=pref_names,
                 top_k=4,
+                ortho_transform=ortho_res.transform if ortho_res.coordinate_space == "georeferenced" else None,
+                ortho_crs=(ortho_res.crs_wkt or ortho_res.crs) if ortho_res.coordinate_space == "georeferenced" else None,
             )
             det_updated = replace(det, nearest_raw_images=near_paths, raw_image_markers=near_markers)
             if is_mechanical_zero_class(det_updated.class_index):
@@ -4492,7 +4758,7 @@ class InferencePipeline:
                 def _measure_projected_entry(entry: tuple[str, list[tuple[int, dict[str, Any]]]]):
                     r_img_path, items_for_img = entry
                     pseudo_dets = [q_dict for _, q_dict in items_for_img]
-                    return items_for_img, measure_raw_frame_temperatures(r_img_path, pseudo_dets)
+                    return items_for_img, measure_raw_frame_temperatures(r_img_path, pseudo_dets, include_traceability=True)
 
                 if rad_workers <= 1:
                     measured_batches = [_measure_projected_entry(entry) for entry in query_entries]
@@ -4500,15 +4766,29 @@ class InferencePipeline:
                     with ThreadPoolExecutor(max_workers=rad_workers, thread_name_prefix="opt2-glare-rad") as rad_pool:
                         measured_batches = list(rad_pool.map(_measure_projected_entry, query_entries))
 
+                uncal_by_fused: dict[int, dict[str, object]] = {}
                 for items_for_img, t_list in measured_batches:
                     if len(t_list) == len(items_for_img):
                         for (f_idx, _), tm in zip(items_for_img, t_list):
                             if tm and tm.get("t_max_c") is not None:
                                 collected_by_fused.setdefault(f_idx, []).append(tm)
+                            elif tm and tm.get("radiometric_traceability") is not None and f_idx not in uncal_by_fused:
+                                uncal_by_fused[f_idx] = tm
                 for f_idx, tm_views in collected_by_fused.items():
                     reconciled = reconcile_multiframe_glare_temperatures(tm_views)
                     if reconciled:
-                        enriched_fused[f_idx] = replace(enriched_fused[f_idx], **reconciled)
+                        enriched_fused[f_idx] = replace(
+                            enriched_fused[f_idx],
+                            **{k: v for k, v in reconciled.items() if hasattr(enriched_fused[f_idx], k)},
+                        )
+                for f_idx, uncal_tm in uncal_by_fused.items():
+                    if f_idx not in collected_by_fused and enriched_fused[f_idx].t_max_c is None:
+                        enriched_fused[f_idx] = replace(
+                            enriched_fused[f_idx],
+                            measurement_state="unavailable",
+                            measurement_quality=str(uncal_tm.get("measurement_quality") or "unavailable"),
+                            radiometric_traceability=uncal_tm.get("radiometric_traceability"),  # type: ignore[arg-type]
+                        )
             except Exception:
                 logging.debug("Multi-view glare-filtered raw temperature projection skipped safely", exc_info=True)
 

@@ -326,9 +326,17 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                     logging.exception("Initial background managed artifact retention failed")
                 if retention_interval <= 0:
                     return
-                while not retention_stop.wait(retention_interval):
+                import time
+                next_general = time.monotonic() + retention_interval
+                while not retention_stop.wait(60):
                     try:
-                        run_retention_sweep()
+                        from .retention import cleanup_finished_detection_uploads
+                        expiry = cleanup_finished_detection_uploads(app_home, store, hosted_data_root=hosted_data_root)
+                        if expiry["removed"] or expiry["errors"]:
+                            logging.info("Post-detection upload expiry: %s", expiry)
+                        if time.monotonic() >= next_general:
+                            run_retention_sweep()
+                            next_general = time.monotonic() + retention_interval
                     except Exception:
                         logging.exception("Periodic managed artifact retention failed")
             retention_thread = threading.Thread(target=retention_loop, daemon=True, name="retention-sweep")
@@ -466,6 +474,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         "proc": None,
     }
     app.state.tunnel_procs = []
+    app.state.docker_tunnel_hosts = set()
     try:
         from starlette.middleware.gzip import GZipMiddleware
 
@@ -542,7 +551,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                     elif (
                         allow_ext_cf
                         and req_host_cf
-                        and peer_ip in {"127.0.0.1", "::1"}
+                        and peer_ip in {"127.0.0.1", "::1", "::ffff:127.0.0.1"}
                         and has_cf_edge_hdr
                         and (req_host_cf in gate_hosts or is_trycf_domain)
                         and (bool(gate_tok) or not gate_req_tok)
@@ -556,7 +565,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 if not via_local_tunnel:
                     return Response(content='{"detail":"This application accepts local requests only."}',
                                     status_code=400, media_type="application/json")
-        elif req_host_cf not in hosted_allowed_hosts and req_host_cf not in {"127.0.0.1", "localhost", "::1"}:
+        elif req_host_cf not in hosted_allowed_hosts and req_host_cf not in getattr(app.state, "docker_tunnel_hosts", set()) and req_host_cf not in {"127.0.0.1", "localhost", "::1"}:
             return Response(content='{"detail":"Host is not allowed by hosted deployment configuration."}',
                             status_code=400, media_type="application/json")
 
@@ -895,8 +904,12 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 parsed_origin, origin_scheme, origin_port = None, "", None
             origin_host = parsed_origin.hostname.casefold() if parsed_origin and parsed_origin.hostname else None
             request_scheme = str(request.url.scheme or "").casefold()
-            if via_local_tunnel:
-                peer_host = request.client.host if request.client else ""
+            peer_host = (request.client.host if request.client else "") or ""
+            is_trusted_local_proxy = (
+                peer_host in {"127.0.0.1", "::1", "::ffff:127.0.0.1", "testclient"}
+                or (deploy_mode == "hosted" and peer_host.startswith(("172.", "10.", "192.168.")))
+            )
+            if via_local_tunnel or (deploy_mode == "hosted" and is_trusted_local_proxy):
                 xfp = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().casefold()
                 if not xfp:
                     cf_vis = request.headers.get("cf-visitor", "").strip()
@@ -907,13 +920,16 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                                 xfp = vis_scheme
                         except (ValueError, TypeError, AttributeError):
                             logging.getLogger(__name__).debug("Malformed Cf-Visitor header ignored")
-                if peer_host in {"127.0.0.1", "::1", "testclient"} and xfp in {"http", "https"}:
+                if is_trusted_local_proxy and xfp in {"http", "https"}:
                     request_scheme = xfp
+                elif via_local_tunnel and request_scheme == "http" and req_host_cf and req_host_cf.endswith(".trycloudflare.com"):
+                    request_scheme = "https"
             expected_port = request_port or (443 if request_scheme == "https" else 80)
+            eff_hosted_hosts = hosted_allowed_hosts | set(getattr(app.state, "docker_tunnel_hosts", set()))
             allowed_origin_host = (
                 (req_host_cf in lt_hosts) if via_local_tunnel
                 else req_host_cf in ({"127.0.0.1", "localhost", "::1", "testserver"}
-                                     if deploy_mode == "desktop" else hosted_allowed_hosts)
+                                     if deploy_mode == "desktop" else eff_hosted_hosts)
             )
             # An origin is the (scheme, host, port) tuple. Checking only host/port
             # would permit a forged cross-scheme Origin when an explicit port makes
@@ -4586,12 +4602,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 raise ValueError("Published training checkpoint is unavailable.")
             if weights.resolve(strict=True) != Path(str(model.get("weights_path") or "")).resolve(strict=True):
                 raise ValueError("Training checkpoint does not match its registered model.")
-            import hashlib
-            digest = hashlib.sha256()
-            with open_regular_file_verified(weights) as stream:
-                for block in iter(lambda: stream.read(1024 * 1024), b""):
-                    digest.update(block)
-            if digest.hexdigest() != model.get("sha256"):
+            from .core.hashing import sha256_file
+            if sha256_file(weights) != model.get("sha256"):
                 raise ValueError("Published checkpoint integrity verification failed.")
             selected = request.model_copy(update={"weights_path": str(weights.resolve(strict=True))})
         except (OSError, RuntimeError, ValueError) as exc:

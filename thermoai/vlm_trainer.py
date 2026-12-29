@@ -6,6 +6,7 @@ from collections import deque
 from contextlib import nullcontext
 from datetime import datetime, timezone
 import importlib.util
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -18,7 +19,7 @@ import uuid
 import zipfile
 from typing import Any
 
-from .filesystem import is_link_or_reparse_point, reject_linked_path_components, resolve_within_root
+from .filesystem import is_regular_nonsymlink_file, is_link_or_reparse_point, reject_linked_path_components, resolve_within_root
 from .hybrid_pipeline import HybridRAGStore, export_vlm_sft_and_rag_package
 
 
@@ -226,16 +227,22 @@ def inspect_vlm_training_dataset_and_env(
             if j.get("project_id"):
                 pid = str(j["project_id"])
     else:
-        raw_jobs = (
-            store.list_jobs(pid, limit=50)
-            if hasattr(store, "list_jobs")
-            else store.list_project_records(pid, "jobs")[:50]
-        )
-        for j_meta in raw_jobs:
-            if isinstance(j_meta, dict) and j_meta.get("kind") == "inference" and j_meta.get("status") == "completed" and j_meta.get("run_id"):
-                full_j = store.get_job(j_meta["id"])
-                if full_j:
-                    jobs_to_scan.append(full_j)
+        if hasattr(store, "list_completed_inference_job_refs"):
+            raw_jobs = store.list_completed_inference_job_refs(pid) or []
+            for j_meta in raw_jobs:
+                if isinstance(j_meta, dict) and j_meta.get("kind") == "inference" and j_meta.get("run_id"):
+                    jobs_to_scan.append(j_meta)
+        else:
+            raw_jobs = (
+                store.list_project_records(pid, "jobs")
+                if hasattr(store, "list_project_records")
+                else (store.list_jobs(pid, limit=100000) if hasattr(store, "list_jobs") else [])
+            )
+            for j_meta in raw_jobs or []:
+                if isinstance(j_meta, dict) and j_meta.get("kind") == "inference" and j_meta.get("status") == "completed" and j_meta.get("run_id"):
+                    full_j = store.get_job(j_meta["id"]) if hasattr(store, "get_job") else j_meta
+                    if full_j:
+                        jobs_to_scan.append(full_j)
 
     confirmed_count = 0
     rejected_fp_count = 0
@@ -243,10 +250,28 @@ def inspect_vlm_training_dataset_and_env(
     multiview_3panel_count = 0
     per_class_confirmed: dict[int, int] = {}
 
+    def _iter_all_run_detections(rid: str):
+        if hasattr(store, "list_detections_page"):
+            cursor_tok: str | None = None
+            seen_tok: set[str] = set()
+            while True:
+                page = store.list_detections_page(
+                    rid, limit=500, cursor=cursor_tok, include_retired=False, include_excluded=True
+                )
+                items = list(page.get("items") or [])
+                for it in items:
+                    yield it
+                nxt = page.get("next_cursor")
+                if not page.get("has_more") or not nxt or str(nxt) in seen_tok:
+                    break
+                seen_tok.add(str(nxt))
+                cursor_tok = str(nxt)
+        else:
+            yield from (store.list_detections(rid, limit=100000, include_retired=False, include_excluded=True) or [])
+
     for j_rec in jobs_to_scan:
         run_id = str(j_rec["run_id"])
-        rows = store.list_detections(run_id, limit=10000, include_retired=False, include_excluded=True)
-        for row in rows:
+        for row in _iter_all_run_detections(run_id):
             ap = str(row.get("asset_path") or "").strip()
             geom = row.get("geometry") if isinstance(row.get("geometry"), dict) else {}
             poly = geom.get("polygon") or row.get("polygon") or []
@@ -259,9 +284,14 @@ def inspect_vlm_training_dataset_and_env(
                 rejected_fp_count += 1
                 if has_mv:
                     multiview_3panel_count += 1
-            elif st == "confirmed":
+            elif st in {"confirmed", "approved"}:
                 confirmed_count += 1
-                c_i = int(row.get("model_index", row.get("class_index", 0)) or 0)
+                raw_ci = row.get("raw_yolo_class_index")
+                c_i = (
+                    int(raw_ci)
+                    if (not row.get("edited") and not row.get("vlm_changed") and isinstance(raw_ci, int) and not isinstance(raw_ci, bool) and 0 <= int(raw_ci) <= 40)
+                    else int(row.get("model_index", row.get("class_index", 0)) or 0)
+                )
                 per_class_confirmed[c_i] = per_class_confirmed.get(c_i, 0) + 1
                 if has_mv:
                     multiview_3panel_count += 1
@@ -329,6 +359,98 @@ def inspect_vlm_training_dataset_and_env(
             "install_hint": "pip install llamafactory qwen-vl-utils",
         },
         "saved_vlm_workspaces": saved_runs,
+        "cumulative_corpus": _safe_collector_summary(app_home),
+        "unlimited_pagination": True,
+    }
+
+
+def _safe_collector_summary(app_home: Path) -> dict[str, Any]:
+    try:
+        from .vlm_corpus_collector import SiteVLMCorpusCollector
+        return SiteVLMCorpusCollector(app_home).summary()
+    except Exception:
+        return {"policy": "positive_only_initial", "negative_learning_active": False, "positive_sample_count": 0, "site_count": 0}
+
+
+def _build_consolidated_corpus_report(
+    *,
+    lineage_records: list[dict[str, Any]],
+    site_split: dict[str, Any],
+    positive_only: bool,
+    duplicates_removed: int = 0,
+    skip_counts: dict[str, Any] | None = None,
+    sources_used: list[str] | None = None,
+) -> dict[str, Any]:
+    """Generate the Section 7.2 machine-readable consolidated VLM dataset quality & class-by-technology report."""
+    per_class: dict[str, int] = {}
+    per_tech: dict[str, int] = {}
+    class_by_tech: dict[str, dict[str, int]] = {}
+    prov_counts: dict[str, int] = {
+        "ground_truth_positive": 0,
+        "confirmed_positive": 0,
+        "manually_added_positive": 0,
+        "pseudo_positive": 0,
+    }
+    origin_counts: dict[str, int] = {
+        "original_yolo_datasets": 0,
+        "reviewed_yolo_detections": 0,
+        "reviewed_yoloe_pass2": 0,
+        "manually_added_positives": 0,
+    }
+    unique_images: set[str] = set()
+    unknown_tech = 0
+
+    for rec in lineage_records:
+        if not isinstance(rec, dict):
+            continue
+        if positive_only and str(rec.get("verdict") or "") == "false_positive":
+            continue
+        cls_nm = str(rec.get("class_name") or "unknown_class")
+        tech_nm = str(rec.get("module_technology") or rec.get("technology") or "unknown")
+        per_class[cls_nm] = per_class.get(cls_nm, 0) + 1
+        per_tech[tech_nm] = per_tech.get(tech_nm, 0) + 1
+        bkt = class_by_tech.setdefault(cls_nm, {})
+        bkt[tech_nm] = bkt.get(tech_nm, 0) + 1
+        if tech_nm == "unknown":
+            unknown_tech += 1
+        src_img = str(rec.get("source_image_path") or rec.get("source_image") or rec.get("image") or "").strip()
+        if src_img:
+            unique_images.add(src_img)
+        tier = str(rec.get("provenance_tier") or "confirmed_positive")
+        prov_counts[tier] = prov_counts.get(tier, 0) + 1
+        origin = str(rec.get("corpus_origin") or rec.get("detection_source") or "")
+        if origin == "local_yolo_dataset":
+            origin_counts["original_yolo_datasets"] += 1
+        elif tier == "manually_added_positive" or "manual" in origin:
+            origin_counts["manually_added_positives"] += 1
+        elif "yoloe" in origin.casefold():
+            origin_counts["reviewed_yoloe_pass2"] += 1
+        else:
+            origin_counts["reviewed_yolo_detections"] += 1
+
+    return {
+        "schema_version": "1.0.0",
+        "generated_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "sample_type_policy": "positive_only_initial" if positive_only else "legacy_confirm_and_reject",
+        "negative_learning_active": False,
+        "sources_consolidated": list(sources_used or []),
+        "total_eligible_positive_samples": sum(per_class.values()),
+        "unique_source_images": len(unique_images),
+        "samples_per_original_class": dict(sorted(per_class.items(), key=lambda kv: (-kv[1], kv[0]))),
+        "samples_per_technology": dict(sorted(per_tech.items())),
+        "class_by_technology_distribution": {k: dict(sorted(v.items())) for k, v in sorted(class_by_tech.items())},
+        "provenance_counts": prov_counts,
+        "source_origin_counts": origin_counts,
+        "duplicates_removed": int(duplicates_removed),
+        "unknown_technology_samples": unknown_tech,
+        "excluded_or_skipped": dict(skip_counts or {}),
+        "site_split": {
+            "train_site_ids": list(site_split.get("train_site_ids") or []),
+            "val_site_ids": list(site_split.get("val_site_ids") or []),
+            "train_count": int(site_split.get("train_count", 0)),
+            "eval_count": int(site_split.get("eval_count", 0)),
+            "leakage_verified": bool(site_split.get("leakage_verified", True)),
+        },
     }
 
 
@@ -362,6 +484,7 @@ class VLMTrainingManager:
         }
         self._logs: deque[str] = deque(maxlen=200)
         self._state_file = self.app_home / "models" / "vlm_lora" / "vlm_trainer_state.json"
+        self._registry_file = self.app_home / "models" / "vlm_lora" / "vlm_model_registry.json"
         self._load_persisted_state()
 
     def _load_persisted_state(self) -> None:
@@ -419,6 +542,7 @@ class VLMTrainingManager:
             **state_copy,
             "logs": logs_copy,
             "readiness": readiness,
+            "deployment": self.get_deployment_registry(),
         }
 
 
@@ -619,6 +743,7 @@ class VLMTrainingManager:
         workspace_dir.mkdir(parents=True, exist_ok=True)
         normalized_cfg = {**config, "base_model": base_model, "template": template, "lora_target": lora_target}
         local_dataset = str(config.get("local_yolo_dataset_path") or "").strip()
+        merge_reviewed = bool(config.get("merge_reviewed_corpus", True))
         if local_dataset:
             source = Path(local_dataset).expanduser()
             if self.hosted_data_root is not None:
@@ -626,19 +751,19 @@ class VLMTrainingManager:
                 source = resolve_within_root(self.hosted_data_root, source, label="Local VLM YOLO dataset", must_exist=True)
             if is_link_or_reparse_point(source) or not source.exists():
                 raise VLMTrainerError("Local YOLO dataset path is unavailable or linked.")
-            if scope_jid:
-                raise VLMTrainerError("Choose either a local YOLO dataset or a reviewed inference job, not both.")
+            if scope_jid and not merge_reviewed:
+                raise VLMTrainerError("Cannot specify scope_job_id when merge_reviewed_corpus is disabled for a local YOLO dataset.")
             normalized_cfg["positive_only"] = True
 
-
+        eff_positive_only = bool(normalized_cfg.get("positive_only", config.get("positive_only", False)))
         zip_path = export_vlm_sft_and_rag_package(
             store=self.store,
             app_home=self.app_home,
             project_id=pid,
-            job_id="__local_yolo_source_only__" if local_dataset else scope_jid,
+            job_id=("__local_yolo_source_only__" if (local_dataset and not merge_reviewed) else scope_jid),
             include_needs_review=bool(config.get("include_needs_review", False)),
             vlm_train_params=normalized_cfg,
-            positive_only=bool(config.get("positive_only", False)),
+            positive_only=eff_positive_only,
         )
         _max_vlm_unpacked = 4 * 1024 * 1024 * 1024
         _unpacked_total = 0
@@ -666,39 +791,240 @@ class VLMTrainingManager:
                             break
                         dst_s.write(buf)
 
+        corpus_sources_used: list[str] = []
+        reviewed_count_merged = 0
+        yolo_count_merged = 0
+        duplicates_removed = 0
+        yolo_skip_counts: dict[str, Any] = {}
+
         if local_dataset:
             from .mcp_vlm_eval import prepare_vlm_dataset_from_yolo_obb
-            converted = prepare_vlm_dataset_from_yolo_obb(source, workspace_dir / "local_yolo_source",
-                max_samples_per_class=0, val_fraction=float(config.get("val_size", 0.1)), image_max_side=max(128, min(2048, int(float(config.get("image_max_pixels") or 1048576) ** 0.5))))
+            from .vlm_corpus_collector import build_site_level_vlm_splits
+
+            val_frac = float(config.get("val_size", 0.1) if config.get("val_size") is not None else 0.1)
+            converted = prepare_vlm_dataset_from_yolo_obb(
+                source,
+                workspace_dir / "local_yolo_source",
+                max_samples_per_class=0,
+                val_fraction=val_frac,
+                image_max_side=max(128, min(2048, int(float(config.get("image_max_pixels") or 1048576) ** 0.5))),
+            )
+            yolo_skip_counts = dict(converted.get("skip_counts") or {})
             local_root = Path(converted["output_dir"])
             train_name, eval_name = "qwen3_vl_sharegpt_sft.jsonl", "heldout_site_eval.jsonl"
-            for source_name, dest_name in (("vlm_yolo_train.jsonl", train_name), ("vlm_yolo_eval.jsonl", eval_name)):
-                with (local_root / source_name).open(encoding="utf-8") as src, (workspace_dir / dest_name).open("w", encoding="utf-8") as dest:
-                    for line in src:
-                        record = json.loads(line)
-                        user = next(m["content"] for m in record["messages"] if m["role"] == "user")
-                        assistant = next(m["content"] for m in record["messages"] if m["role"] == "assistant")
-                        paths = [Path(path).relative_to(workspace_dir).as_posix() for path in record["images"]]
-                        dest.write(json.dumps({"id":record["metadata"]["sample_id"],"images":paths,
-                            "conversations":[{"from":"human","value":user},{"from":"gpt","value":assistant}]},ensure_ascii=False)+"\n")
+
+            reviewed_by_id: dict[str, dict[str, Any]] = {}
+            if merge_reviewed:
+                for rev_fn in (train_name, eval_name):
+                    rev_p = workspace_dir / rev_fn
+                    if rev_p.is_file():
+                        for ln in rev_p.read_text(encoding="utf-8").splitlines():
+                            if ln.strip():
+                                obj = json.loads(ln)
+                                reviewed_by_id[str(obj.get("id"))] = obj
+
+            existing_lineage_p = workspace_dir / "site_sample_lineage.json"
+            existing_lineage = (
+                json.loads(existing_lineage_p.read_text(encoding="utf-8"))
+                if (merge_reviewed and existing_lineage_p.is_file())
+                else []
+            )
+
+            unified_entries: list[tuple[dict[str, Any], dict[str, Any]]] = []
+            inspection_records: list[dict[str, Any]] = []
+            seen_inspection_keys: set[str] = set()
+            seen_dedup_keys: set[str] = set()
+
+            for lin in existing_lineage:
+                if not isinstance(lin, dict):
+                    continue
+                sid_item = str(lin.get("sample_id") or "")
+                sg_obj = reviewed_by_id.get(sid_item)
+                if not sg_obj:
+                    continue
+                img_rel_path = (sg_obj.get("images") or [""])[0]
+                img_abs = workspace_dir / img_rel_path
+                crop_sig = (
+                    hashlib.sha256(img_abs.read_bytes()).hexdigest()[:20]
+                    if img_abs.is_file()
+                    else json.dumps(lin.get("crop_bounds") or [])
+                )
+                insp_k = f"{lin.get('site_id')}|{lin.get('scan_id')}|{lin.get('source_annotation_id') or sid_item}"
+                if insp_k not in seen_inspection_keys:
+                    seen_inspection_keys.add(insp_k)
+                    inspection_records.append({**lin, "corpus_origin": "reviewed_detection"})
+                d_key = f"{lin.get('site_id')}|{lin.get('class_name')}|{crop_sig}"
+                if d_key in seen_dedup_keys:
+                    duplicates_removed += 1
+                    continue
+                seen_dedup_keys.add(d_key)
+                lin_copy = {**lin, "corpus_origin": "reviewed_detection"}
+                unified_entries.append((sg_obj, lin_copy))
+                reviewed_count_merged += 1
+
+            if reviewed_count_merged > 0:
+                corpus_sources_used.append("reviewed_positive_detections")
+
+            with (local_root / "vlm_yolo_sft.jsonl").open(encoding="utf-8") as src_yolo:
+                for line in src_yolo:
+                    if not line.strip():
+                        continue
+                    record = json.loads(line)
+                    meta = dict(record.get("metadata") or {})
+                    user = next(m["content"] for m in record["messages"] if m["role"] == "user")
+                    assistant = next(m["content"] for m in record["messages"] if m["role"] == "assistant")
+                    rel_paths = [Path(path).relative_to(workspace_dir).as_posix() for path in record["images"]]
+                    crop_abs = workspace_dir / rel_paths[0] if rel_paths else None
+                    crop_sig = (
+                        hashlib.sha256(crop_abs.read_bytes()).hexdigest()[:20]
+                        if (crop_abs is not None and crop_abs.is_file())
+                        else json.dumps(meta.get("original_obb") or [])
+                    )
+                    sid_insp = str(meta.get("sample_id") or "")
+                    insp_yk = f"{meta.get('site_id')}|{meta.get('scan_id')}|{meta.get('source_annotation_id') or sid_insp}"
+                    if insp_yk not in seen_inspection_keys:
+                        seen_inspection_keys.add(insp_yk)
+                        inspection_records.append({**meta, "sample_id": sid_insp, "corpus_origin": "local_yolo_dataset"})
+                    d_key = f"{meta.get('site_id')}|{meta.get('class_name')}|{crop_sig}"
+                    if d_key in seen_dedup_keys:
+                        duplicates_removed += 1
+                        continue
+                    seen_dedup_keys.add(d_key)
+                    sid_y = str(meta.get("sample_id") or f"yolo-{yolo_count_merged + 1:06d}")
+                    sg_obj = {
+                        "id": sid_y,
+                        "images": rel_paths,
+                        "conversations": [
+                            {"from": "human", "value": user},
+                            {"from": "gpt", "value": assistant},
+                        ],
+                    }
+                    lin_obj = {
+                        **meta,
+                        "sample_id": sid_y,
+                        "image": rel_paths[0] if rel_paths else "",
+                        "verdict": "confirmed_defect",
+                        "corpus_origin": "local_yolo_dataset",
+                    }
+                    unified_entries.append((sg_obj, lin_obj))
+                    yolo_count_merged += 1
+
+            corpus_sources_used.append("local_yolo_dataset")
+
+            all_lineage = [lin for _, lin in unified_entries]
+            if val_frac > 0.0 and len(all_lineage) > 0:
+                split_res = build_site_level_vlm_splits(all_lineage, val_fraction=val_frac, seed=42)
+            else:
+                split_res = {
+                    "train_samples": all_lineage,
+                    "val_samples": [],
+                    "train_site_ids": sorted({str(x.get("site_id") or "") for x in all_lineage}),
+                    "val_site_ids": [],
+                    "leakage_verified": True,
+                    "warning": "Evaluation disabled by operator.",
+                }
+            heldout_ids = {str(x.get("sample_id")) for x in (split_res.get("val_samples") or [])}
+            train_rows: list[str] = []
+            eval_rows: list[str] = []
+            for sg_item, lin_item in unified_entries:
+                serialized = json.dumps(sg_item, ensure_ascii=False)
+                if str(lin_item.get("sample_id")) in heldout_ids:
+                    eval_rows.append(serialized)
+                else:
+                    train_rows.append(serialized)
+
+            (workspace_dir / train_name).write_text(("\n".join(train_rows) + "\n") if train_rows else "", encoding="utf-8")
             shutil.copyfile(workspace_dir / train_name, workspace_dir / "qwen2_5_vl_sharegpt_sft.jsonl")
-            shutil.copyfile(local_root / "site_split.json", workspace_dir / "site_split.json")
+            if eval_rows:
+                (workspace_dir / eval_name).write_text("\n".join(eval_rows) + "\n", encoding="utf-8")
+            elif (workspace_dir / eval_name).is_file():
+                (workspace_dir / eval_name).unlink(missing_ok=True)
+
+            unified_split_doc = {
+                "train_site_ids": list(split_res.get("train_site_ids") or []),
+                "val_site_ids": list(split_res.get("val_site_ids") or []),
+                "train_count": len(train_rows),
+                "eval_count": len(eval_rows),
+                "leakage_verified": bool(split_res.get("leakage_verified", True)),
+                "warning": split_res.get("warning"),
+                "positive_only": True,
+                "merged_sources": list(corpus_sources_used),
+                "reviewed_positive_count": reviewed_count_merged,
+                "local_yolo_positive_count": yolo_count_merged,
+                "duplicates_removed": duplicates_removed,
+            }
+            (workspace_dir / "site_split.json").write_text(json.dumps(unified_split_doc, indent=2) + "\n", encoding="utf-8")
+            (workspace_dir / "site_sample_lineage.json").write_text(json.dumps(all_lineage, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            (workspace_dir / "site_inspection_lineage.json").write_text(json.dumps(inspection_records, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
             dataset_info_path = workspace_dir / "dataset_info.json"
             dataset_info = json.loads(dataset_info_path.read_text(encoding="utf-8"))
-            if converted["site_split"]["eval_count"]:
-                dataset_info["solarpv_heldout_site_eval"] = {**dataset_info["solarpv_thermal_vlm_sft"],"file_name":eval_name}
-            dataset_info_path.write_text(json.dumps(dataset_info,indent=2),encoding="utf-8")
-            # The download must contain converted crops, not only the empty template package.
+            if eval_rows:
+                dataset_info["solarpv_heldout_site_eval"] = {**dataset_info["solarpv_thermal_vlm_sft"], "file_name": eval_name}
+            else:
+                dataset_info.pop("solarpv_heldout_site_eval", None)
+            dataset_info_path.write_text(json.dumps(dataset_info, indent=2) + "\n", encoding="utf-8")
+
+            report_doc = _build_consolidated_corpus_report(
+                lineage_records=all_lineage,
+                site_split=unified_split_doc,
+                positive_only=True,
+                duplicates_removed=duplicates_removed,
+                skip_counts=yolo_skip_counts,
+                sources_used=corpus_sources_used,
+            )
+            (workspace_dir / "consolidated_corpus_report.json").write_text(json.dumps(report_doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
             local_package = Path(zip_path).with_name(Path(zip_path).stem + "_local.zip")
-            with zipfile.ZipFile(local_package,"w",zipfile.ZIP_DEFLATED,compresslevel=3) as archive:
-                for name in (train_name,"qwen2_5_vl_sharegpt_sft.jsonl",eval_name,"dataset_info.json","site_split.json","train_vlm_lora.py"):
+            with zipfile.ZipFile(local_package, "w", zipfile.ZIP_DEFLATED, compresslevel=3) as archive:
+                for name in (
+                    train_name,
+                    "qwen2_5_vl_sharegpt_sft.jsonl",
+                    eval_name,
+                    "dataset_info.json",
+                    "site_split.json",
+                    "site_sample_lineage.json",
+                    "consolidated_corpus_report.json",
+                    "rag_knowledge_base.json",
+                    "train_vlm_lora.py",
+                    "train_unsloth_qwen3vl_lora.py",
+                    "Modelfile.ollama",
+                ):
                     member = workspace_dir / name
-                    if member.is_file(): archive.write(member,name)
-                for crop in (local_root / "crops").glob("*.jpg"):
+                    if member.is_file():
+                        archive.write(member, name)
+                if (workspace_dir / "images").is_dir():
+                    for r_crop in sorted((workspace_dir / "images").glob("*.jpg")):
+                        if r_crop.is_file() and not is_link_or_reparse_point(r_crop):
+                            archive.write(r_crop, r_crop.relative_to(workspace_dir).as_posix())
+                for crop in sorted((local_root / "crops").glob("*.jpg")):
                     if crop.is_file() and not is_link_or_reparse_point(crop):
-                        archive.write(crop,crop.relative_to(workspace_dir).as_posix())
-                archive.write(local_root / "vlm_yolo_sft.jsonl","local_yolo_source/source_lineage.jsonl")
+                        archive.write(crop, crop.relative_to(workspace_dir).as_posix())
+                archive.write(local_root / "vlm_yolo_sft.jsonl", "local_yolo_source/source_lineage.jsonl")
             zip_path = local_package
+        else:
+            corpus_sources_used.append("reviewed_detections")
+            lin_file = workspace_dir / "site_sample_lineage.json"
+            rag_file = workspace_dir / "rag_knowledge_base.json"
+            if lin_file.is_file():
+                rev_lin = json.loads(lin_file.read_text(encoding="utf-8"))
+            elif rag_file.is_file():
+                rev_lin = (json.loads(rag_file.read_text(encoding="utf-8")).get("exemplars") or [])
+            else:
+                rev_lin = []
+            sp_file = workspace_dir / "site_split.json"
+            sp_doc = json.loads(sp_file.read_text(encoding="utf-8")) if sp_file.is_file() else {
+                "train_site_ids": [], "val_site_ids": [], "train_count": len(rev_lin), "eval_count": 0, "leakage_verified": True,
+            }
+            report_doc = _build_consolidated_corpus_report(
+                lineage_records=rev_lin if isinstance(rev_lin, list) else [],
+                site_split=sp_doc,
+                positive_only=eff_positive_only,
+                duplicates_removed=0,
+                skip_counts={},
+                sources_used=corpus_sources_used,
+            )
+            (workspace_dir / "consolidated_corpus_report.json").write_text(json.dumps(report_doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
         sft_jsonl = workspace_dir / "qwen2_5_vl_sharegpt_sft.jsonl"
         sample_count = 0
@@ -805,6 +1131,9 @@ class VLMTrainingManager:
             "merged_output_dir": str(merged_dir),
             "sample_count": sample_count,
             "heldout_eval_count": int(site_split.get("eval_count", 0)),
+            "consolidated_report_path": str(workspace_dir / "consolidated_corpus_report.json"),
+            "sources_consolidated": corpus_sources_used,
+            "duplicates_removed": duplicates_removed,
             "template": template,
         }
 
@@ -1082,14 +1411,31 @@ class VLMTrainingManager:
                     if auto_merge and not is_direct_py and not merged_ready:
                         raise VLMTrainerError("LoRA merge returned successfully but standalone model weights/config are missing.")
                     from .core.filesystem import atomic_write_json
-                    atomic_write_json(ws_dir / "training_artifact_manifest.json", {
-                        "job_id":job_id,"backend":lora_res["engine"],"template":prepared["template"],
-                        "adapter_output_dir":str(adapter_dir),"adapter_weight_files":[p.name for p in weight_files],
-                        "merged_output_dir":str(merged_dir) if merged_ready else None,
-                        "heldout_eval_count":int(prepared.get("heldout_eval_count",0)),
-                        "deployment_status":"candidate_not_promoted",
-                        "evaluation_required":True,
-                    },mode=0o600)
+                    from .core.hashing import sha256_file
+                    adapter_hashes = {p.name: sha256_file(p) for p in sorted(weight_files)}
+                    merged_hashes = (
+                        {p.name: sha256_file(p) for p in sorted(merged_dir.glob("*.safetensors")) if p.is_file()}
+                        if merged_ready else {}
+                    )
+                    cand_manifest = {
+                        "job_id": job_id,
+                        "backend": lora_res["engine"],
+                        "template": prepared["template"],
+                        "deployment_kind": "fine_tuned_weights",
+                        "is_fine_tuned_weights": True,
+                        "workspace_dir": str(ws_dir),
+                        "adapter_output_dir": str(adapter_dir),
+                        "adapter_weight_files": [p.name for p in sorted(weight_files)],
+                        "adapter_sha256": adapter_hashes,
+                        "merged_output_dir": str(merged_dir) if merged_ready else None,
+                        "merged_sha256": merged_hashes,
+                        "heldout_eval_count": int(prepared.get("heldout_eval_count", 0)),
+                        "deployment_status": "candidate_not_promoted",
+                        "evaluation_required": True,
+                        "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    }
+                    atomic_write_json(ws_dir / "training_artifact_manifest.json", cand_manifest, mode=0o600)
+                    self._record_candidate_in_vlm_registry(cand_manifest)
                 with self._lock:
                     self._proc = None
                     self._state["return_code"] = rc
@@ -1284,8 +1630,26 @@ class VLMTrainingManager:
                     + (" and activated it in Settings → VLM!" if activated else ".")
                 ),
             })
+        from .core.filesystem import atomic_write_json
+        atomic_write_json(
+            ws_dir / "ollama_prompt_wrapper_manifest.json",
+            {
+                "deployment_kind": "prompt_only_domain_wrapper",
+                "is_fine_tuned_weights": False,
+                "ollama_base_model": base_tag,
+                "ollama_model_name": target_name,
+                "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            },
+            mode=0o600,
+        )
         self._persist_state()
-        return {**self.get_status(project_id=pid), "modelfile_path": str(modelfile_path), "activated_in_settings": activated}
+        return {
+            **self.get_status(project_id=pid),
+            "modelfile_path": str(modelfile_path),
+            "activated_in_settings": activated,
+            "deployment_kind": "prompt_only_domain_wrapper",
+            "is_fine_tuned_weights": False,
+        }
 
 
     def install_lora_dependencies(self) -> dict[str, Any]:
@@ -1412,6 +1776,673 @@ class VLMTrainingManager:
         self._persist_state()
         threading.Thread(target=_install_runner, name="solarpv-vlm-deps", daemon=True).start()
         return self.get_status()
+
+
+    def _load_vlm_registry_locked(self) -> dict[str, Any]:
+        if is_regular_nonsymlink_file(self._registry_file):
+            try:
+                doc = json.loads(self._registry_file.read_text(encoding="utf-8"))
+                if isinstance(doc, dict):
+                    return {
+                        "schema_version": "1.0.0",
+                        "registry_scope": "vlm_only_independent_of_yolo",
+                        "current_model": doc.get("current_model"),
+                        "previous_model": doc.get("previous_model"),
+                        "rolled_back_model": doc.get("rolled_back_model"),
+                        "candidates": list(doc.get("candidates") or []),
+                        "updated_utc": doc.get("updated_utc"),
+                    }
+            except (OSError, ValueError):
+                logging.getLogger(__name__).debug("Corrupt VLM model registry ignored", exc_info=True)
+        return {
+            "schema_version": "1.0.0",
+            "registry_scope": "vlm_only_independent_of_yolo",
+            "current_model": None,
+            "previous_model": None,
+            "rolled_back_model": None,
+            "candidates": [],
+            "updated_utc": None,
+        }
+
+    def _save_vlm_registry_locked(self, doc: dict[str, Any]) -> None:
+        from .core.filesystem import atomic_write_json
+        doc["updated_utc"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        atomic_write_json(self._registry_file, doc, indent=2, ensure_ascii=False, mode=0o600)
+
+    def _record_candidate_in_vlm_registry(self, cand_manifest: dict[str, Any]) -> None:
+        with self._lock:
+            reg = self._load_vlm_registry_locked()
+            cands = [c for c in reg["candidates"] if isinstance(c, dict) and c.get("workspace_dir") != cand_manifest.get("workspace_dir")]
+            cands.insert(0, dict(cand_manifest))
+            reg["candidates"] = cands[:25]
+            self._save_vlm_registry_locked(reg)
+
+    def get_deployment_registry(self) -> dict[str, Any]:
+        """Return independent VLM model deployment state, active lineage, and rollback availability."""
+        with self._lock:
+            reg = self._load_vlm_registry_locked()
+        active_vlm_cfg = {}
+        if self.settings_store is not None and hasattr(self.settings_store, "get"):
+            try:
+                v_sec = (self.settings_store.get() or {}).get("VLM") or {}
+                active_vlm_cfg = {
+                    "Provider": v_sec.get("Provider"),
+                    "Model": v_sec.get("Model"),
+                    "BaseUrl": v_sec.get("BaseUrl"),
+                    "BackendMode": v_sec.get("BackendMode"),
+                }
+            except Exception:
+                active_vlm_cfg = {}
+        return {
+            **reg,
+            "rollback_available": isinstance(reg.get("previous_model"), dict),
+            "active_vlm_settings": active_vlm_cfg,
+        }
+
+    def _resolve_target_vlm_workspace(self, workspace_ref: str | None = None) -> Path:
+        vlm_root = (self.app_home / "models" / "vlm_lora").resolve(strict=False)
+        ref = str(workspace_ref or "").strip()
+        ws_dir: Path | None = None
+        if ref:
+            cand = Path(ref).expanduser()
+            if not cand.is_absolute() and Path(ref).name == ref:
+                ws_dir = resolve_within_root(vlm_root, ref, label="VLM workspace", must_exist=True)
+            else:
+                if self.hosted_data_root is not None:
+                    reject_linked_path_components(self.hosted_data_root, cand, label="VLM workspace")
+                    ws_dir = resolve_within_root(self.hosted_data_root, cand, label="VLM workspace", must_exist=True)
+                else:
+                    if is_link_or_reparse_point(cand) or not cand.is_dir():
+                        raise VLMTrainerError(f"VLM workspace directory not found: {ref}")
+                    ws_dir = cand.resolve(strict=True)
+        else:
+            with self._lock:
+                cur_ws = str(self._state.get("workspace_dir") or "").strip()
+            if cur_ws and Path(cur_ws).is_dir() and not is_link_or_reparse_point(Path(cur_ws)):
+                ws_dir = Path(cur_ws).resolve(strict=True)
+            elif vlm_root.is_dir():
+                dirs = sorted(
+                    (d for d in vlm_root.iterdir() if d.is_dir() and not is_link_or_reparse_point(d) and not d.name.startswith("ollama_")),
+                    key=lambda p: p.stat().st_mtime,
+                    reverse=True,
+                )
+                if dirs:
+                    ws_dir = dirs[0]
+        if ws_dir is None or not ws_dir.is_dir() or is_link_or_reparse_point(ws_dir):
+            raise VLMTrainerError("No VLM fine-tuning workspace found. Stage or run VLM LoRA training first.")
+        return ws_dir
+
+    @staticmethod
+    def _parse_predicted_class_name(raw_content: str) -> str:
+        from .config import DEFAULT_CLASSES_PATH, load_class_map
+        cmap = load_class_map(DEFAULT_CLASSES_PATH)
+        by_idx = {int(k): str(v.get("name") or "") for k, v in cmap.model_by_index.items()}
+        canonical = {nm.casefold(): nm for nm in by_idx.values() if nm}
+        txt = str(raw_content or "").strip()
+        if not txt:
+            return "unknown"
+        m_json = re.search(r"\{.*\}", txt, flags=re.S)
+        if m_json:
+            try:
+                obj = json.loads(m_json.group(0))
+                if isinstance(obj, dict):
+                    verdict = str(obj.get("verdict") or obj.get("decision") or "").casefold()
+                    if "reject" in verdict or "false_positive" in verdict:
+                        return "background"
+                    for k in ("class_name", "suggested_class", "predicted_class", "source_class"):
+                        val = str(obj.get(k) or "").strip().casefold()
+                        if val in canonical:
+                            return canonical[val]
+                    if isinstance(obj.get("class_index"), int) and int(obj["class_index"]) in by_idx:
+                        return by_idx[int(obj["class_index"])]
+            except ValueError:
+                pass
+        low = txt.casefold()
+        for c_low, c_exact in sorted(canonical.items(), key=lambda kv: -len(kv[0])):
+            if c_low in low:
+                return c_exact
+        return "unknown"
+
+    def evaluate_known_site_temporal_memory(self, request_cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Evaluate repeated-scan sites temporally (earlier scan(s) -> site memory bank, later scan -> evaluation) separately from unseen-site metrics."""
+        from .core.filesystem import atomic_write_json
+
+        cfg = dict(request_cfg or {})
+        ws_dir = self._resolve_target_vlm_workspace(cfg.get("workspace_dir") or cfg.get("workspace_name"))
+        lineage_p = (ws_dir / "site_inspection_lineage.json") if is_regular_nonsymlink_file(ws_dir / "site_inspection_lineage.json") else (ws_dir / "site_sample_lineage.json")
+        if not is_regular_nonsymlink_file(lineage_p):
+            raise VLMTrainerError(f"Workspace '{ws_dir.name}' has no site_sample_lineage.json for temporal evaluation.")
+        lineage = [r for r in json.loads(lineage_p.read_text(encoding="utf-8")) if isinstance(r, dict) and r.get("site_id") and r.get("scan_id")]
+        by_site_scans: dict[str, dict[str, list[dict[str, Any]]]] = {}
+        for rec in lineage:
+            by_site_scans.setdefault(str(rec["site_id"]), {}).setdefault(str(rec["scan_id"]), []).append(rec)
+
+        multi_scan_sites = {sid: scans for sid, scans in by_site_scans.items() if len(scans) >= 2}
+        if not multi_scan_sites:
+            return {
+                "schema_version": "1.0.0",
+                "evaluation_scope": "known_site_temporal_memory_separate_from_unseen_sites",
+                "applicable": False,
+                "multi_scan_site_count": 0,
+                "reason": "No site in the workspace has >=2 distinct scans.",
+            }
+
+        pred_map = {
+            str(r.get("sample_id") or r.get("id")): str(r.get("class_name") or r.get("label") or "").strip().casefold()
+            for r in (cfg.get("predictions") or [])
+            if isinstance(r, dict) and (r.get("sample_id") or r.get("id"))
+        }
+        site_reports: dict[str, dict[str, Any]] = {}
+        later_total = 0
+        later_with_prior_class_ref = 0
+        later_correct = 0
+
+        for sid, scans_map in sorted(multi_scan_sites.items()):
+            ordered_scans = sorted(
+                scans_map.items(),
+                key=lambda kv: (str(kv[1][0].get("scan_date") or "0000-00-00"), kv[0]),
+            )
+            prior_records = [r for _, recs in ordered_scans[:-1] for r in recs]
+            later_scan_id, later_records = ordered_scans[-1]
+            prior_classes = {str(r.get("class_name") or "").strip().casefold() for r in prior_records if r.get("class_name")}
+            s_cov = 0
+            s_hit = 0
+            for lr in later_records:
+                later_total += 1
+                gt_c = str(lr.get("class_name") or "").strip().casefold()
+                if gt_c in prior_classes:
+                    s_cov += 1
+                    later_with_prior_class_ref += 1
+                if pred_map:
+                    if pred_map.get(str(lr.get("sample_id")), "") == gt_c:
+                        s_hit += 1
+                        later_correct += 1
+            site_reports[sid] = {
+                "prior_scan_ids": [k for k, _ in ordered_scans[:-1]],
+                "evaluated_later_scan_id": later_scan_id,
+                "prior_reference_count": len(prior_records),
+                "later_scan_sample_count": len(later_records),
+                "prior_same_class_reference_coverage": round(s_cov / max(1, len(later_records)), 5),
+                "later_scan_accuracy": round(s_hit / max(1, len(later_records)), 5) if pred_map else None,
+            }
+
+        report = {
+            "schema_version": "1.0.0",
+            "evaluated_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "evaluation_scope": "known_site_temporal_memory_separate_from_unseen_sites",
+            "applicable": True,
+            "multi_scan_site_count": len(multi_scan_sites),
+            "later_scan_evaluated_samples": later_total,
+            "prior_same_class_reference_coverage": round(later_with_prior_class_ref / max(1, later_total), 5),
+            "later_scan_classification_accuracy": round(later_correct / max(1, later_total), 5) if pred_map else None,
+            "sites": site_reports,
+        }
+        atomic_write_json(ws_dir / "known_site_temporal_eval.json", report, indent=2, ensure_ascii=False, mode=0o600)
+        return report
+
+    def evaluate_heldout_workspace(self, request_cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Evaluate a VLM candidate on held-out sites with honest positive-only technology & unseen-site metrics."""
+        import base64
+        from .core.filesystem import atomic_write_json
+        from .mcp_vlm_eval import evaluate_model_predictions
+
+        cfg = dict(request_cfg or {})
+        ws_dir = self._resolve_target_vlm_workspace(cfg.get("workspace_dir") or cfg.get("workspace_name"))
+        eval_jsonl = ws_dir / "heldout_site_eval.jsonl"
+        lineage_path = ws_dir / "site_sample_lineage.json"
+        split_path = ws_dir / "site_split.json"
+
+        lineage_by_id: dict[str, dict[str, Any]] = {}
+        if is_regular_nonsymlink_file(lineage_path):
+            try:
+                for item in json.loads(lineage_path.read_text(encoding="utf-8")):
+                    if isinstance(item, dict) and item.get("sample_id"):
+                        lineage_by_id[str(item["sample_id"])] = item
+            except (OSError, ValueError):
+                pass
+        split_doc = json.loads(split_path.read_text(encoding="utf-8")) if is_regular_nonsymlink_file(split_path) else {}
+
+        eval_records: list[dict[str, Any]] = []
+        if is_regular_nonsymlink_file(eval_jsonl):
+            for ln in eval_jsonl.read_text(encoding="utf-8").splitlines():
+                if ln.strip():
+                    eval_records.append(json.loads(ln))
+        if not eval_records:
+            raise VLMTrainerError(
+                f"Workspace '{ws_dir.name}' has no heldout_site_eval.jsonl records (requires >=2 independent sites with val_size > 0)."
+            )
+
+        ground_truth: list[dict[str, Any]] = []
+        sample_meta: dict[str, dict[str, Any]] = {}
+        for rec in eval_records:
+            sid = str(rec.get("id") or "")
+            convs = rec.get("conversations") or rec.get("messages") or []
+            user_p = ""
+            ans_p = ""
+            for m in convs:
+                r = str(m.get("from") or m.get("role") or "").casefold()
+                v = str(m.get("value") or m.get("content") or "")
+                if r in {"human", "user"} and not user_p:
+                    user_p = v
+                elif r in {"gpt", "assistant"} and not ans_p:
+                    ans_p = v
+            gt_cls = self._parse_predicted_class_name(ans_p)
+            lin = lineage_by_id.get(sid, {})
+            if gt_cls in {"unknown", "background"} and lin.get("class_name"):
+                gt_cls = str(lin["class_name"])
+            ground_truth.append({"sample_id": sid, "class_name": gt_cls})
+            imgs = rec.get("images") or []
+            img_rel = str(imgs[0]) if imgs else str(lin.get("image") or "")
+            sample_meta[sid] = {
+                "site_id": str(lin.get("site_id") or "unknown_site"),
+                "technology": str(lin.get("module_technology") or lin.get("technology") or "unknown"),
+                "gt_class": gt_cls.casefold(),
+                "prompt": user_p.replace("<image>", "").strip() or "Classify this solar PV thermal crop against the 41-class SolarPV taxonomy in JSON.",
+                "image_path": (ws_dir / img_rel) if img_rel else None,
+            }
+
+        supplied_preds = cfg.get("predictions")
+        latencies: list[float] = list(cfg.get("latency_ms_samples") or [])
+        model_evaluated = str(cfg.get("model_name") or "").strip() or None
+        predictions: list[dict[str, Any]] = []
+
+        if isinstance(supplied_preds, list) and supplied_preds:
+            for row in supplied_preds:
+                if isinstance(row, dict):
+                    sid_p = str(row.get("sample_id") or row.get("id") or "").strip()
+                    raw_lbl = str(row.get("class_name") or row.get("label") or "").strip()
+                    parsed_lbl = raw_lbl if raw_lbl and "{" not in raw_lbl else self._parse_predicted_class_name(str(row.get("response") or raw_lbl))
+                    if sid_p:
+                        predictions.append({"sample_id": sid_p, "class_name": parsed_lbl})
+        else:
+            from . import ai_provider
+            max_eval = max(1, min(len(ground_truth), int(cfg.get("max_eval_samples") or len(ground_truth))))
+            for gt_row in ground_truth[:max_eval]:
+                sid = gt_row["sample_id"]
+                meta = sample_meta[sid]
+                img_p = meta["image_path"]
+                if img_p is None or not is_regular_nonsymlink_file(img_p):
+                    raise VLMTrainerError(f"Held-out evaluation crop is missing on disk: {img_p}")
+                b64_uri = "data:image/jpeg;base64," + base64.b64encode(img_p.read_bytes()).decode("ascii")
+                msgs = [
+                    {"role": "system", "content": "Classify solar PV thermography anomalies using the canonical 41-class SolarPV taxonomy in JSON."},
+                    {"role": "user", "content": [{"type": "text", "text": meta["prompt"]}, {"type": "image_url", "image_url": {"url": b64_uri}}]},
+                ]
+                try:
+                    resp = ai_provider.chat(msgs, max_tokens=400, temperature=0.0, target="vlm_strict", model_override=model_evaluated)
+                except ai_provider.AIProviderError as exc:
+                    raise VLMTrainerError(f"Live VLM held-out evaluation failed: {exc}") from exc
+                if resp.get("latency_ms") is not None:
+                    latencies.append(float(resp["latency_ms"]))
+                if not model_evaluated and resp.get("model"):
+                    model_evaluated = str(resp["model"])
+                pred_cls = self._parse_predicted_class_name(str(resp.get("content") or ""))
+                predictions.append({"sample_id": sid, "class_name": pred_cls})
+            ground_truth = ground_truth[:len(predictions)]
+
+        base_metrics = evaluate_model_predictions(
+            predictions,
+            ground_truth,
+            latency_ms_samples=latencies or None,
+            peak_vram_mb=cfg.get("peak_vram_mb"),
+        )
+        pred_map = {str(r["sample_id"]): str(r["class_name"]).strip().casefold() for r in predictions if r.get("sample_id")}
+        total_eval = len(ground_truth)
+        exact_correct = 0
+        by_tech: dict[str, dict[str, Any]] = {}
+        by_site: dict[str, dict[str, Any]] = {}
+
+        for gt_row in ground_truth:
+            sid = gt_row["sample_id"]
+            g_c = str(gt_row["class_name"]).strip().casefold()
+            p_c = pred_map.get(sid, "unknown")
+            hit = int(p_c == g_c)
+            exact_correct += hit
+            t_key = sample_meta[sid]["technology"]
+            s_key = sample_meta[sid]["site_id"]
+            tb = by_tech.setdefault(t_key, {"evaluated": 0, "correct": 0, "accuracy": 0.0})
+            tb["evaluated"] += 1
+            tb["correct"] += hit
+            sb = by_site.setdefault(s_key, {"evaluated": 0, "correct": 0, "accuracy": 0.0})
+            sb["evaluated"] += 1
+            sb["correct"] += hit
+
+        for bucket in (*by_tech.values(), *by_site.values()):
+            bucket["accuracy"] = round(bucket["correct"] / max(1, bucket["evaluated"]), 5)
+
+        overall_acc = round(exact_correct / max(1, total_eval), 5)
+        min_acc = max(0.0, min(1.0, float(cfg.get("min_accuracy", 0.50) if cfg.get("min_accuracy") is not None else 0.50)))
+        gate_reasons: list[str] = []
+        if total_eval < 1:
+            gate_reasons.append("No held-out samples were evaluated.")
+        if overall_acc < min_acc:
+            gate_reasons.append(f"Held-out classification accuracy {overall_acc:.3f} is below required min_accuracy {min_acc:.3f}.")
+        gate_passed = len(gate_reasons) == 0
+
+        report = {
+            "schema_version": "1.0.0",
+            "evaluated_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "workspace_dir": str(ws_dir),
+            "model_evaluated": model_evaluated or "supplied_predictions",
+            "overall_classification_accuracy": overall_acc,
+            "exact_matches": exact_correct,
+            **base_metrics,
+            "by_technology": dict(sorted(by_tech.items())),
+            "unseen_site_metrics": {
+                "heldout_site_count": len(by_site),
+                "leakage_verified": bool(split_doc.get("leakage_verified", True)),
+                "sites": dict(sorted(by_site.items())),
+            },
+            "positive_only_evaluation_policy": {
+                "positive_only_corpus": True,
+                "calibrated_precision_supported": bool(base_metrics.get("clean_samples", 0) > 0),
+                "note": (
+                    "Initial VLM SFT is positive-only; held-out unseen-site metrics establish class identification accuracy "
+                    "and per-class recall on confirmed defects, without claiming false-positive specificity."
+                ),
+            },
+            "acceptance_gate": {
+                "min_accuracy": min_acc,
+                "passed": gate_passed,
+                "reasons": gate_reasons,
+            },
+        }
+        atomic_write_json(ws_dir / "evaluation_report.json", report, indent=2, ensure_ascii=False, mode=0o600)
+
+        manifest_p = ws_dir / "training_artifact_manifest.json"
+        if is_regular_nonsymlink_file(manifest_p):
+            try:
+                m_doc = json.loads(manifest_p.read_text(encoding="utf-8"))
+                m_doc["evaluation_required"] = False
+                m_doc["evaluation_passed"] = gate_passed
+                m_doc["overall_classification_accuracy"] = overall_acc
+                m_doc["deployment_status"] = "evaluated_ready_for_promotion" if gate_passed else "evaluation_failed_gate"
+                atomic_write_json(manifest_p, m_doc, indent=2, ensure_ascii=False, mode=0o600)
+                self._record_candidate_in_vlm_registry(m_doc)
+            except (OSError, ValueError):
+                pass
+        return report
+
+    def _run_vlm_image_smoke_test(
+        self,
+        *,
+        ws_dir: Path,
+        runtime_model: str,
+        provider: str,
+        base_url: str,
+    ) -> dict[str, Any]:
+        """Run a real image-based multimodal VLM smoke test before activating candidate weights in SettingsStore."""
+        import base64
+        import io
+        from PIL import Image
+        from . import ai_provider
+
+        sample_crop: Path | None = None
+        for pattern in ("images/*.jpg", "local_yolo_source/crops/*.jpg"):
+            found = sorted(p for p in ws_dir.glob(pattern) if is_regular_nonsymlink_file(p))
+            if found:
+                sample_crop = found[0]
+                break
+        if sample_crop is not None:
+            img_bytes = sample_crop.read_bytes()
+            img_source = sample_crop.relative_to(ws_dir).as_posix()
+        else:
+            buf = io.BytesIO()
+            Image.new("RGB", (96, 96), (145, 85, 60)).save(buf, format="JPEG", quality=90)
+            img_bytes = buf.getvalue()
+            img_source = "synthetic_smoke_crop.jpg"
+
+        data_uri = "data:image/jpeg;base64," + base64.b64encode(img_bytes).decode("ascii")
+        messages = [
+            {"role": "system", "content": "You are the HelioRise SolarPV VLM Auditor. Reply in compact JSON with keys verdict and class_name."},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Smoke-test multimodal inspection: confirm you can read this thermal crop and return JSON."},
+                    {"type": "image_url", "image_url": {"url": data_uri}},
+                ],
+            },
+        ]
+
+        # Temporarily test against the candidate model without permanently mutating SettingsStore on failure.
+        prior_vlm_sec = None
+        if self.settings_store is not None and hasattr(self.settings_store, "get"):
+            prior_vlm_sec = dict((self.settings_store.get() or {}).get("VLM") or {})
+        try:
+            if self.settings_store is not None and hasattr(self.settings_store, "update") and prior_vlm_sec is not None:
+                self.settings_store.update({
+                    "VLM": {
+                        **prior_vlm_sec,
+                        "Provider": provider,
+                        "Model": runtime_model,
+                        "BaseUrl": base_url,
+                    }
+                })
+            resp = ai_provider.chat(messages, max_tokens=256, temperature=0.0, target="vlm_strict", model_override=runtime_model)
+        except Exception as exc:
+            if self.settings_store is not None and hasattr(self.settings_store, "update") and prior_vlm_sec is not None:
+                try:
+                    self.settings_store.update({"VLM": prior_vlm_sec})
+                except Exception:
+                    pass
+            raise VLMTrainerError(f"VLM image inference smoke test failed for '{runtime_model}': {exc}") from exc
+
+        content = str(resp.get("content") or "").strip()
+        if not content:
+            if self.settings_store is not None and hasattr(self.settings_store, "update") and prior_vlm_sec is not None:
+                try:
+                    self.settings_store.update({"VLM": prior_vlm_sec})
+                except Exception:
+                    pass
+            raise VLMTrainerError(f"VLM image inference smoke test returned an empty response for '{runtime_model}'.")
+
+        return {
+            "passed": True,
+            "tested_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "image_source": img_source,
+            "provider": resp.get("provider") or provider,
+            "model": resp.get("model") or runtime_model,
+            "latency_ms": resp.get("latency_ms"),
+            "response_excerpt": content[:280],
+        }
+
+    def promote_trained_model(self, request_cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Validate fine-tuned VLM weights, enforce held-out evaluation gate, run real image smoke test, and promote with rollback."""
+        from .core.filesystem import atomic_write_json
+        from .core.hashing import sha256_file
+
+        if self.hosted_mode and os.environ.get("SOLARPV_ALLOW_HOSTED_VLM_TRAINING") != "1":
+            raise VLMTrainerError("VLM model promotion is disabled in multi-user hosted mode unless SOLARPV_ALLOW_HOSTED_VLM_TRAINING=1.")
+        try:
+            from .connectors.registry import get_connector_registry_for_app_home
+            _vlm_reg = get_connector_registry_for_app_home(self.app_home)
+            if not _vlm_reg.is_enabled("vlm_lora_studio") and "vlm_lora_studio" in getattr(_vlm_reg, "_enabled_overrides", {}):
+                raise VLMTrainerError("VLM LoRA Studio module is disabled in Settings -> Modules & Connectors.")
+        except VLMTrainerError:
+            raise
+        except Exception:
+            pass
+
+        cfg = dict(request_cfg or {})
+        ws_dir = self._resolve_target_vlm_workspace(cfg.get("workspace_dir") or cfg.get("workspace_name"))
+
+        if ws_dir.name.startswith("ollama_") or (ws_dir / "ollama_prompt_wrapper_manifest.json").is_file():
+            raise VLMTrainerError(
+                "Refusing to promote a prompt-only Ollama Modelfile wrapper as fine-tuned VLM weights. "
+                "Promote a workspace with actual LoRA/merged weights."
+            )
+
+        adapter_dir = ws_dir / "adapter_output"
+        merged_dir = ws_dir / "merged_model"
+        adapter_weights = (
+            [p for p in sorted(adapter_dir.glob("*")) if is_regular_nonsymlink_file(p) and (p.name.startswith("adapter_model.") or p.name.endswith((".safetensors", ".bin")))]
+            if adapter_dir.is_dir() and not is_link_or_reparse_point(adapter_dir)
+            else []
+        )
+        merged_weights = (
+            [p for p in sorted(merged_dir.glob("*.safetensors")) if is_regular_nonsymlink_file(p)]
+            if merged_dir.is_dir() and not is_link_or_reparse_point(merged_dir) and is_regular_nonsymlink_file(merged_dir / "config.json")
+            else []
+        )
+        if not merged_weights and not (adapter_weights and is_regular_nonsymlink_file(adapter_dir / "adapter_config.json")):
+            raise VLMTrainerError(
+                f"Workspace '{ws_dir.name}' has no verified fine-tuned weights (expected merged_model/*.safetensors + config.json or adapter_output/adapter_config.json + adapter_model.*)."
+            )
+
+        studio_cfg = (
+            json.loads((ws_dir / "vlm_studio_config.json").read_text(encoding="utf-8"))
+            if is_regular_nonsymlink_file(ws_dir / "vlm_studio_config.json")
+            else {}
+        )
+        manifest_p = ws_dir / "training_artifact_manifest.json"
+        manifest_doc = json.loads(manifest_p.read_text(encoding="utf-8")) if is_regular_nonsymlink_file(manifest_p) else {}
+        heldout_n = int(manifest_doc.get("heldout_eval_count", studio_cfg.get("heldout_eval_count", 0)) or 0)
+        eval_rep_p = ws_dir / "evaluation_report.json"
+        eval_rep = json.loads(eval_rep_p.read_text(encoding="utf-8")) if is_regular_nonsymlink_file(eval_rep_p) else None
+
+        if heldout_n > 0 or bool(manifest_doc.get("evaluation_required", False)):
+            if not isinstance(eval_rep, dict):
+                raise VLMTrainerError(
+                    "Held-out site evaluation is required before promoting this VLM candidate. Run held-out evaluation first."
+                )
+            if not bool((eval_rep.get("acceptance_gate") or {}).get("passed", False)):
+                reasons = "; ".join((eval_rep.get("acceptance_gate") or {}).get("reasons") or ["acceptance gate did not pass"])
+                raise VLMTrainerError(f"Refusing to promote VLM candidate that failed held-out acceptance gate: {reasons}")
+
+        deploy_runtime = str(cfg.get("deploy_runtime") or "local_openai").strip().casefold()
+        provider = str(cfg.get("provider") or "local").strip().casefold()
+        cur_vlm_sec = (
+            dict((self.settings_store.get() or {}).get("VLM") or {})
+            if (self.settings_store is not None and hasattr(self.settings_store, "get"))
+            else {}
+        )
+        default_base_url = "http://127.0.0.1:11434/v1" if deploy_runtime == "ollama_merged" else (str(cur_vlm_sec.get("BaseUrl") or "http://127.0.0.1:8000/v1").strip() or "http://127.0.0.1:8000/v1")
+        base_url = str(cfg.get("base_url") or default_base_url).strip() or default_base_url
+        active_artifact_dir = merged_dir if merged_weights else adapter_dir
+
+        if deploy_runtime == "ollama_merged":
+            if not merged_weights:
+                raise VLMTrainerError(
+                    "Ollama fine-tuned deployment requires merged standalone weights (merged_model/config.json + *.safetensors). "
+                    "Use a local OpenAI-compatible VLM runtime (e.g. vLLM) for unmerged LoRA adapters or run LoRA merge first."
+                )
+            target_tag = str(cfg.get("runtime_model_name") or f"solarpv-ft-{ws_dir.name[:24]}").strip()
+            if not _SAFE_OLLAMA_NAME.fullmatch(target_tag):
+                raise VLMTrainerError(f"Invalid Ollama target model tag: {target_tag!r}")
+            ollama_bin = shutil.which("ollama")
+            if not ollama_bin:
+                raise VLMTrainerError("Ollama CLI (`ollama`) is not installed on PATH; cannot import merged fine-tuned weights into Ollama.")
+            tq = chr(34) * 3
+            ft_modelfile = ws_dir / "Modelfile.finetuned"
+            ft_modelfile.write_text(
+                f"FROM {merged_dir.as_posix()}\n"
+                "PARAMETER temperature 0.10\n"
+                f"SYSTEM {tq}You are the fine-tuned HelioRise SolarPV Vision-Language Model Auditor trained on canonical 41-class defect taxonomy and module technology context.{tq}\n",
+                encoding="utf-8",
+            )
+            res_ol = subprocess.run(
+                [str(ollama_bin), "create", target_tag, "-f", str(ft_modelfile)],
+                cwd=str(ws_dir), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300,
+            )
+            if res_ol.returncode != 0:
+                err_tail = ((res_ol.stderr or "") + "\n" + (res_ol.stdout or "")).strip()[-320:]
+                raise VLMTrainerError(
+                    f"Ollama could not import merged fine-tuned weights (exit {res_ol.returncode}): {err_tail}. "
+                    "Refusing to fall back to an unchanged base model; serve merged_model via a compatible local VLM server instead."
+                )
+            runtime_model = target_tag
+        else:
+            runtime_model = str(cfg.get("runtime_model_name") or str(active_artifact_dir)).strip()
+
+        # Execute real image-based smoke test (restores prior VLM settings automatically on failure!)
+        smoke_receipt = self._run_vlm_image_smoke_test(
+            ws_dir=ws_dir,
+            runtime_model=runtime_model,
+            provider=provider,
+            base_url=base_url,
+        )
+
+        weight_hashes = {
+            p.name: sha256_file(p)
+            for p in (merged_weights if merged_weights else adapter_weights)
+        }
+        promoted_record = {
+            "vlm_model_id": f"vlm-ft-{hashlib.sha256((str(ws_dir) + '|' + json.dumps(weight_hashes, sort_keys=True)).encode('utf-8')).hexdigest()[:12]}",
+            "deployment_kind": "fine_tuned_weights",
+            "is_fine_tuned_weights": True,
+            "deploy_runtime": deploy_runtime,
+            "provider": provider,
+            "runtime_model_name": runtime_model,
+            "base_url": base_url,
+            "workspace_dir": str(ws_dir),
+            "artifact_dir": str(active_artifact_dir),
+            "artifact_kind": "merged_safetensors" if merged_weights else "lora_adapter",
+            "weight_sha256": weight_hashes,
+            "base_model": studio_cfg.get("base_model") or manifest_doc.get("base_model"),
+            "template": studio_cfg.get("template") or manifest_doc.get("template"),
+            "evaluation_summary": {
+                "overall_classification_accuracy": eval_rep.get("overall_classification_accuracy"),
+                "evaluated_samples": eval_rep.get("evaluated_samples"),
+                "heldout_site_count": (eval_rep.get("unseen_site_metrics") or {}).get("heldout_site_count"),
+            } if isinstance(eval_rep, dict) else None,
+            "smoke_test": smoke_receipt,
+            "promoted_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
+
+        with self._lock:
+            reg = self._load_vlm_registry_locked()
+            prev_snapshot = {
+                "previous_model_record": reg.get("current_model"),
+                "vlm_settings": {
+                    "Provider": cur_vlm_sec.get("Provider", "local"),
+                    "Model": cur_vlm_sec.get("Model", ""),
+                    "BaseUrl": cur_vlm_sec.get("BaseUrl", ""),
+                    "BackendMode": cur_vlm_sec.get("BackendMode", "auto"),
+                },
+                "saved_before_promotion_utc": promoted_record["promoted_utc"],
+            }
+            reg["previous_model"] = prev_snapshot
+            reg["current_model"] = promoted_record
+            self._save_vlm_registry_locked(reg)
+
+        if is_regular_nonsymlink_file(manifest_p) or manifest_doc:
+            manifest_doc.update({
+                "deployment_status": "promoted_active",
+                "promoted_vlm_model_id": promoted_record["vlm_model_id"],
+                "promoted_utc": promoted_record["promoted_utc"],
+                "smoke_test": smoke_receipt,
+            })
+            atomic_write_json(manifest_p, manifest_doc, indent=2, ensure_ascii=False, mode=0o600)
+
+        return {
+            "promoted": True,
+            "current_model": promoted_record,
+            "rollback_available": True,
+            "deployment": self.get_deployment_registry(),
+        }
+
+    def rollback_previous_model(self) -> dict[str, Any]:
+        """Restore the previous validated VLM configuration and model record without touching YOLO weights."""
+        if self.hosted_mode and os.environ.get("SOLARPV_ALLOW_HOSTED_VLM_TRAINING") != "1":
+            raise VLMTrainerError("VLM model rollback is disabled in multi-user hosted mode unless SOLARPV_ALLOW_HOSTED_VLM_TRAINING=1.")
+        with self._lock:
+            reg = self._load_vlm_registry_locked()
+            prev = reg.get("previous_model")
+            if not isinstance(prev, dict):
+                raise VLMTrainerError("No previous VLM model snapshot is available for rollback.")
+            prev_settings = dict(prev.get("vlm_settings") or {})
+            if self.settings_store is not None and hasattr(self.settings_store, "get") and hasattr(self.settings_store, "update"):
+                cur_vlm = dict((self.settings_store.get() or {}).get("VLM") or {})
+                self.settings_store.update({"VLM": {**cur_vlm, **prev_settings}})
+            reg["rolled_back_model"] = reg.get("current_model")
+            reg["current_model"] = prev.get("previous_model_record")
+            reg["previous_model"] = None
+            self._save_vlm_registry_locked(reg)
+        return {
+            "rolled_back": True,
+            "restored_vlm_settings": prev_settings,
+            "deployment": self.get_deployment_registry(),
+        }
 
     def cancel(self) -> dict[str, Any]:
         """Safely terminate an active VLM LoRA subprocess tree and release GPU VRAM."""

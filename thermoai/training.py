@@ -41,79 +41,9 @@ class TrainingDataError(ValueError):
 
 
 def _parse_minimal_dataset_yaml(raw_text: str) -> dict[str, Any]:
-    """Pure-Python dataset YAML parser fallback for standard YOLO/HelioRise data.yaml mappings."""
-    out: dict[str, Any] = {}
-    cur_key: str | None = None
-    cur_map: dict[Any, Any] | None = None
-    cur_list: list[Any] | None = None
-
-    def _parse_scalar(tok: str) -> Any:
-        s = tok.strip()
-        if not s:
-            return ""
-        if (s.startswith('"') and s.endswith('"')) or (s.startswith("'") and s.endswith("'")):
-            return s[1:-1]
-        low = s.casefold()
-        if low in {"true", "yes"}:
-            return True
-        if low in {"false", "no"}:
-            return False
-        if low in {"null", "none", "~"}:
-            return None
-        if s.startswith("[") and s.endswith("]"):
-            inner = s[1:-1].strip()
-            if not inner:
-                return []
-            try:
-                return json.loads(s.replace("'", '"'))
-            except ValueError:
-                return [_parse_scalar(part) for part in inner.split(",") if part.strip()]
-        try:
-            if "." not in s and "e" not in low:
-                return int(s)
-            return float(s)
-        except ValueError:
-            return s
-
-    for raw_ln in raw_text.splitlines():
-        if not raw_ln.strip() or raw_ln.lstrip().startswith("#"):
-            continue
-        # Strip trailing comment outside quotes
-        ln = raw_ln
-        if " #" in ln and not any(q in ln for q in ('"', "'")):
-            ln = ln.split(" #", 1)[0]
-        indent = len(ln) - len(ln.lstrip(" "))
-        s = ln.strip()
-        if indent == 0:
-            if cur_key is not None:
-                out[cur_key] = cur_map if cur_map is not None else (cur_list if cur_list is not None else "")
-                cur_key = None
-                cur_map = None
-                cur_list = None
-            if ":" not in s:
-                continue
-            k_part, v_part = s.split(":", 1)
-            k_clean = k_part.strip().strip('"').strip("'")
-            v_clean = v_part.strip()
-            if not v_clean:
-                cur_key = k_clean
-            else:
-                out[k_clean] = _parse_scalar(v_clean)
-        elif cur_key is not None:
-            if s.startswith("- "):
-                if cur_list is None:
-                    cur_list = []
-                cur_list.append(_parse_scalar(s[2:]))
-            elif ":" in s:
-                if cur_map is None:
-                    cur_map = {}
-                mk, mv = s.split(":", 1)
-                mk_s = mk.strip().strip('"').strip("'")
-                mk_parsed: Any = int(mk_s) if mk_s.isdigit() else mk_s
-                cur_map[mk_parsed] = _parse_scalar(mv)
-    if cur_key is not None:
-        out[cur_key] = cur_map if cur_map is not None else (cur_list if cur_list is not None else "")
-    return out
+    """Pure-Python dataset YAML parser fallback delegating to canonical config.parse_dataset_yaml_text."""
+    from .config import parse_dataset_yaml_text
+    return parse_dataset_yaml_text(raw_text, prefer_pyyaml=False)
 
 
 def _dump_minimal_dataset_yaml(payload: dict[str, Any]) -> str:

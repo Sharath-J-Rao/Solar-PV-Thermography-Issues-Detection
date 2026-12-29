@@ -2014,8 +2014,10 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
                     if m:
                         public_url = m.group(0)
                         tunnel_state["url"] = public_url
-                        host = urllib.parse.urlsplit(public_url).hostname or ""
+                        host = (urllib.parse.urlsplit(public_url).hostname or "").casefold()
                         if host:
+                            if hasattr(request.app.state, "docker_tunnel_hosts"):
+                                request.app.state.docker_tunnel_hosts.add(host)
                             cur = _parse_env_file(repo_root / ".env").get("SOLARPV_ALLOWED_HOSTS", "localhost,127.0.0.1")
                             hosts = [h.strip() for h in cur.split(",") if h.strip()]
                             if host not in hosts:

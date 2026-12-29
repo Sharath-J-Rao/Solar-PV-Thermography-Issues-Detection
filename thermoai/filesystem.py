@@ -226,3 +226,43 @@ def validate_private_directory(path: str | Path) -> Path:
     if not os.access(directory, os.R_OK | os.W_OK | os.X_OK):
         raise PathBoundaryError("Private storage is not accessible to the service.")
     return directory
+
+
+def resolve_jailed_worker_database_paths(
+    app_home_input: Path,
+    database_input: Path,
+    *,
+    create_app_home: bool = True,
+    owner_label: str = "application",
+) -> tuple[Path, Path]:
+    """Validate and resolve a real non-symlinked app_home directory and contained SQLite database path."""
+    title_lbl = owner_label.capitalize()
+    if is_link_or_reparse_point(app_home_input):
+        raise RuntimeError("The application data directory cannot be a symbolic link or Windows reparse point.")
+    if create_app_home:
+        app_home_input.mkdir(parents=True, exist_ok=True)
+    elif not app_home_input.exists():
+        raise RuntimeError("The application data directory no longer exists.")
+    if not is_real_directory(app_home_input):
+        raise RuntimeError("The application data path must be a real directory.")
+    app_home = app_home_input.resolve(strict=True)
+    try:
+        relative_database = database_input.relative_to(app_home_input)
+    except ValueError as exc:
+        raise RuntimeError(f"The {owner_label} database must remain inside the selected application data directory.") from exc
+    if is_link_or_reparse_point(database_input):
+        raise RuntimeError(f"The {owner_label} database cannot be a symbolic link or Windows reparse point.")
+    if database_input.exists() and not is_regular_nonsymlink_file(database_input):
+        raise RuntimeError(f"The {owner_label} database must be a regular file.")
+    resolved_db_in = app_home / relative_database
+    try:
+        reject_linked_path_components(app_home, resolved_db_in.parent, label=f"{title_lbl} database directory")
+        resolved_db_in.parent.mkdir(parents=True, exist_ok=True)
+        reject_linked_path_components(app_home, resolved_db_in, label=f"{title_lbl} database")
+        if is_link_or_reparse_point(resolved_db_in):
+            raise RuntimeError(f"The {owner_label} database cannot be a symbolic link or Windows reparse point.")
+        if resolved_db_in.exists() and not is_regular_nonsymlink_file(resolved_db_in):
+            raise RuntimeError(f"The {owner_label} database must be a regular file.")
+    except PathBoundaryError as exc:
+        raise RuntimeError(str(exc)) from exc
+    return app_home, resolved_db_in.resolve(strict=False)

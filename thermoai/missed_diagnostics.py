@@ -667,7 +667,7 @@ def check_issue_in_raw_images(
     _near_paths: tuple[str, ...] = ()
     near_markers: tuple[dict[str, Any], ...] = ()
     if registered_frames:
-        _near_paths, near_markers = project_ortho_box_to_nearest_raw_frames(polygon, registered_frames, top_k=4)
+        _near_paths, near_markers = project_ortho_box_to_nearest_raw_frames(polygon, registered_frames, top_k=4, ortho_transform=ortho_asset.get("transform"), ortho_crs=str(ortho_asset.get("crs_wkt") or ortho_asset.get("crs") or "") or None)
         near_markers = tuple(m for m in near_markers if m.get("inside_frame") and m.get("image_path"))
 
     newly_registered_count = 0
@@ -678,9 +678,9 @@ def check_issue_in_raw_images(
         if raw_files:
             # HR-61-OPT2-REG-IMPORT: Use OrthomosaicRegistrar with required target_crs and context-manager cleanup
             # to prevent GeoTIFF file-handle leaks on Windows NTFS during on-demand raw-frame checks.
-            from .plugins.raw_frame_registration import OrthomosaicRegistrar, embedded_photo_pose
-            pts_np = np.asarray(polygon, dtype=np.float64)
-            cx_px, cy_px = float(np.mean(pts_np[:, 0])), float(np.mean(pts_np[:, 1]))
+            from .obb import polygon_geometric_centroid
+            from .plugins.raw_frame_registration import OrthomosaicRegistrar, embedded_photo_pose, serialize_camera_pose_metadata
+            cx_px, cy_px = polygon_geometric_centroid(polygon)
             a, b, c, d_t, e, f = (float(v) for v in ortho_asset["transform"][:6])
             target_mx = a * cx_px + b * cy_px + c
             target_my = d_t * cx_px + e * cy_px + f
@@ -716,10 +716,14 @@ def check_issue_in_raw_images(
                                     iw, ih = im_r.size
                             except Exception:
                                 logging.getLogger(__name__).debug("Non-fatal fallback reading raw size", exc_info=True)
+                            _dyn_pose = registrar.camera_pose_for(rf) or embedded_photo_pose(rf, ortho_crs)
                             dynamic_regs.append({
                                 "image": str(rf),
                                 "image_path": str(rf),
                                 "image_name": rf.name,
+                                "ortho_crs": ortho_crs,
+                                "ortho_transform": list(ortho_asset["transform"][:6]),
+                                **serialize_camera_pose_metadata(_dyn_pose),
                                 "status": "registered",
                                 "method": reg.method,
                                 "homography": [list(r_row) for r_row in reg.homography],
@@ -734,7 +738,7 @@ def check_issue_in_raw_images(
                             newly_registered_count += 1
             if dynamic_regs:
                 registered_frames = registered_frames + dynamic_regs
-                _near_paths, near_markers = project_ortho_box_to_nearest_raw_frames(polygon, registered_frames, top_k=4)
+                _near_paths, near_markers = project_ortho_box_to_nearest_raw_frames(polygon, registered_frames, top_k=4, ortho_transform=ortho_asset.get("transform"), ortho_crs=str(ortho_asset.get("crs_wkt") or ortho_asset.get("crs") or "") or None)
                 near_markers = tuple(m for m in near_markers if m.get("inside_frame") and m.get("image_path"))
 
     if not near_markers:

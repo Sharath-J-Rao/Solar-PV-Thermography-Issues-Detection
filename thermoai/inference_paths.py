@@ -7,6 +7,7 @@ import os
 import shutil
 import zipfile
 from pathlib import Path
+from typing import Any
 
 from .filesystem import is_link_or_reparse_point, is_regular_nonsymlink_file, reject_linked_path_components
 
@@ -52,7 +53,11 @@ def extract_zip_raw_images_folder(zip_path_input: str | Path) -> Path:
     if extract_dir.is_dir() and stamp_file.is_file():
         try:
             old_stamp = json.loads(stamp_file.read_text(encoding="utf-8"))
-            if old_stamp.get("size") == stamp_payload["size"] and old_stamp.get("mtime_ns") == stamp_payload["mtime_ns"]:
+            if (
+                old_stamp.get("size") == stamp_payload["size"]
+                and old_stamp.get("mtime_ns") == stamp_payload["mtime_ns"]
+                and isinstance(old_stamp.get("members"), dict)
+            ):
                 return extract_dir.resolve(strict=True)
         except Exception:
             logging.getLogger(__name__).debug("Non-fatal fallback at line 57", exc_info=True)
@@ -64,6 +69,7 @@ def extract_zip_raw_images_folder(zip_path_input: str | Path) -> Path:
     extracted_images = 0
     extracted_members = 0
     extracted_total = 0
+    member_manifest: dict[str, dict[str, Any]] = {}
     try:
         with zipfile.ZipFile(archive, "r") as zin:
             for member in zin.infolist():
@@ -97,6 +103,13 @@ def extract_zip_raw_images_folder(zip_path_input: str | Path) -> Path:
                             if extracted_total > MAX_RAW_ARCHIVE_TOTAL_BYTES:
                                 raise ValueError("Raw-image ZIP expands beyond the 32 GiB safety limit.")
                             dst_f.write(chunk)
+                rel_posix = rel.as_posix()
+                member_manifest[rel_posix] = {
+                    "archive_member": str(member.filename or rel_posix).replace("\\", "/"),
+                    "extracted_relpath": rel_posix,
+                    "crc32": f"{int(getattr(member, 'CRC', 0)) & 0xFFFFFFFF:08x}",
+                    "size_bytes": int(member.file_size),
+                }
                 if rel.suffix.lower() in SUPPORTED_RAW_IMAGE_SUFFIXES:
                     extracted_images += 1
     except zipfile.BadZipFile as exc:
@@ -104,7 +117,7 @@ def extract_zip_raw_images_folder(zip_path_input: str | Path) -> Path:
     if extracted_images == 0:
         raise ValueError(f"The ZIP archive '{archive.name}' contains no supported thermal images (TIFF, JPG, PNG, BMP, WEBP, FFF).")
     try:
-        stamp_file.write_text(json.dumps(stamp_payload), encoding="utf-8")
+        stamp_file.write_text(json.dumps({**stamp_payload, "members": member_manifest}), encoding="utf-8")
         if archive.parent.name == "complete" and archive.parent.parent.name == "uploads":
             marker = extract_root / ".solarpv-completed-upload"
             if not marker.exists() and not is_link_or_reparse_point(marker):
@@ -247,3 +260,42 @@ def discover_raw_image_paths(folder_value: str | Path | None) -> list[Path]:
     if not files:
         raise ValueError(f"No supported thermal images were found in: {folder}")
     return files
+
+
+_ARCHIVE_STAMP_CACHE: dict[tuple[str, int], dict[str, Any]] = {}
+
+
+def resolve_extracted_archive_member_lineage(image_path: str | Path) -> dict[str, Any]:
+    """Resolve original Images ZIP archive name, member path, and CRC32 for an extracted thermal frame."""
+    try:
+        target = Path(image_path).expanduser().resolve(strict=False)
+    except (OSError, RuntimeError, ValueError):
+        return {}
+    for parent in target.parents:
+        stamp_p = parent / ".solarpv_zip_stamp.json"
+        if not stamp_p.is_file() or is_link_or_reparse_point(stamp_p):
+            continue
+        try:
+            mtime_ns = int(stamp_p.stat().st_mtime_ns)
+            cache_k = (str(stamp_p), mtime_ns)
+            stamp_doc = _ARCHIVE_STAMP_CACHE.get(cache_k)
+            if stamp_doc is None:
+                loaded = json.loads(stamp_p.read_text(encoding="utf-8"))
+                if not isinstance(loaded, dict):
+                    return {}
+                if len(_ARCHIVE_STAMP_CACHE) >= 64:
+                    _ARCHIVE_STAMP_CACHE.clear()
+                _ARCHIVE_STAMP_CACHE[cache_k] = loaded
+                stamp_doc = loaded
+            rel_key = target.relative_to(parent.resolve(strict=False)).as_posix()
+            members = stamp_doc.get("members") if isinstance(stamp_doc.get("members"), dict) else {}
+            m_info = members.get(rel_key) or {}
+            return {
+                "source_archive_name": str(stamp_doc.get("zip_name") or ""),
+                "source_archive_member": str(m_info.get("archive_member") or rel_key),
+                "source_member_crc32": m_info.get("crc32"),
+                "source_member_size_bytes": m_info.get("size_bytes"),
+            }
+        except (OSError, ValueError):
+            return {}
+    return {}

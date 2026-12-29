@@ -1036,7 +1036,7 @@ def build_router(upload_root: str | Path) -> APIRouter:
                             valid_zip_member_exts = (
                                 SUPPORTED_RAW_IMAGE_SUFFIXES
                                 | SUPPORTED_CALIBRATION_SIDECAR_SUFFIXES
-                                | {".geojson", ".json", ".tfw", ".wld", ".prj", ".aux", ".ovr"}
+                                | {".geojson", ".json", ".yaml", ".yml", ".tfw", ".wld", ".prj", ".aux", ".ovr"}
                             )
                             usable_entries = 0
                             declared_uncompressed = 0

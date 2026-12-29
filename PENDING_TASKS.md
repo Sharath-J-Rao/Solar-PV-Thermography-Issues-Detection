@@ -1,3 +1,47 @@
+## [2.13.0.8] - cp0268 - Audit, final-map accuracy and operator guidance (2026-12-29)
+
+- Fixed release-blocking duplicate mergeReviewedCorpus in bundled JS and missing state in the adjacent VLM component; all embedded scripts now parse.
+- Corrected optional previous-scan chronology/status/job identity, class validation, same-class spatial matching, all-assets matching before retention, repeated-call ID safety. Unregistered raw frames cannot prove physical identity. Review Import includes explicit prior-scan compare/recheck and annotate-only actions.
+- GeoJSON QC uses spatial STRtree indices instead of quadratic feature-pair scans; generic token/cookie redaction and blocking QC flags corrected.
+- Batch accuracy aggregates pre-review polygon TP/FP/FN and class precision/recall/F1 across unique completed scored runs; observed confidence reliability bins report support and are diagnostic, not calibrated probabilities.
+- Review > Exports > Final GeoJSON accuracy check compares actual exported polygons with independently hand-marked GeoJSON in EPSG:6933 using the existing one-to-one same-class IoU 0.50 matcher. Both inputs support declared CRS, require valid canonical issue classes and prediction confidence, and exclude layout/rejected features. Both Batch and final reports downloadable; instructions explain complete annotations, unseen sites, no leakage and distinction from pre-review scoring.
+- Restored 30-minute successful detection upload expiry from requested earlier implementation, including owned raw ZIP inputs. Background minute checks preserve local originals, outputs, active/retryable jobs, in-progress uploads, shared/registered files and newer images; raw ZIP extraction caches not explicitly covered.
+- Added separate no-Torch CI fast-test job, all-module syntax/Node check script and active-source version bump utility; full training/runtime CI remains separate and unchanged.
+
+Verification: source Python 3.10 AST across all manifest Python files, production syntax and three bundled JS scripts passed. 23 targeted worker/retention/UI tests and 9 export tests passed; later field/upload/JS run 27 passed, one missing-defusedxml environment failure; rerun of field scorer excluding missing package 7 passed. Synthetic multi-asset temporal, idempotence, 999-feature indexed QC/redaction, actual final GeoJSON TP/FP/FN, aggregate/reliability and 30-minute raw archive/ortho cleanup passed. Windows raster dependency DLL and pyreadline cleanup warnings observed. No frozen tests altered; no full live CUDA/QGIS/host acceptance.
+
+Outstanding: true independently validated per-class probability calibrator and confidence application, opt-in class-weight adaptation with leakage-safe training data, quantitative VLM-versus-human outcome audit, full operator preset workflow, explicit native GIS export (WGS84 is supported, reproject in GIS), frontend source splitting/API-based suite migration, full line-by-line verification, Cloudflare/Caddy live acceptance, and automatic inference-start temporal option wiring (manual Review action available). User deferred QGIS/website/future phases; preserve that scope. Prior-scan unmatched issues require evidence/human review; no automatic assertion of resolved status without current evidence.
+
+# Checkpoint 267 - HelioRise v2.13.0.7 (2026-12-29)
+
+Completed Phase 2 GeoJSON Quality Engine (`thermoai/geojson_quality.py`), source-ZIP radiometric traceability (`resolve_extracted_archive_member_lineage` + `inspect_radiometric_source_provenance`), known-site temporal VLM memory evaluation, and optional multi-scan previous-vector reconciliation across all 3 inference modes and all 3 policy modes (`thermoai/multiscan_reconciliation.py`).
+Next unit (`v2.13.0.8` / `cp0268`): Phase 2 paired SenseHawk / QGIS server handoff & missing-module layout-gap verification (attach `qgis_plugin_v2.8.6.zip` here when ready to patch and package the QGIS Desktop client archive itself), followed by two consecutive independent post-edit clean verification sweeps (`PEND-09`).
+
+# Checkpoint 266 - HelioRise v2.13.0.6 (2026-12-29)
+
+Enabled full remote Host Workstation drive/folder browsing (`C:\`, `D:\`, configured `PATHS`, `Uploaded Files`, `App Home`) for Training, VLM Training, Make Dataset, and Detection alongside clear asset-specific upload labels, live progress %, and persistent upload confirmation badges (`Orthomosaic`, `Raw Thermal Images ZIP`, `Thermal Reflectance Map`, `Model Weights`, `Training Dataset Folder`).
+Next unit (`v2.13.0.7` / `cp0267`): Phase 2 GeoJSON Quality Engine + source-ZIP radiometric traceability & optional multi-scan previous-vector reconciliation.
+
+# Checkpoint 265 - HelioRise v2.13.0.5 (2026-12-29)
+
+Completed Phase 2 Unit 1 (Option 2 Manual-Tagging Parity: GPS-nearest eligible raw-frame ranking with metric/WGS84 geodesic distance, independent inverse-homography geometric-centroid `marker_px` projection, out-of-bounds marker rejection, deterministic `registration_fallback`, and backward-compatible `raw_image_markers` provenance metadata).
+Next unit (`v2.13.0.6` / `cp0266`): Phase 2 GeoJSON Quality Engine (dedicated geometry/ring/self-intersection/bounds/CRS/duplicate/taxonomy validation & provenance audit report stage across standard, Batch Process, and QGIS exports) + source-ZIP radiometric traceability; attach `qgis_plugin_v2.8.6.zip` when ready for QGIS Desktop client edits.
+
+# Checkpoint 264 - HelioRise v2.13.0.4 (2026-12-29)
+
+Fixed remote system uploads over Local Desktop / Hosted Docker Cloudflare Tunnels (HTTPS proxy `Origin` scheme resolution, IPv4-mapped loopback support, streaming 8 MiB client SHA-256 for multi-GB uploads, and direct `Upload` / `Upload Folder` buttons across Detect & Make Dataset inputs).
+Next unit (`v2.13.0.5` / `cp0265`): optional multi-scan previous-vector reconciliation & Phase 2 Option 2 GPS-nearest raw-image markers/radiometry + GeoJSON Quality Engine.
+
+# Checkpoint 263 - HelioRise v2.13.0.3 (2026-12-29)
+
+Completed codebase deduplication (`0` structural AST duplicates >=6 lines across 160 production modules) and Phase 1 VLM held-out site evaluation gate, independent VLM model registry promotion, multimodal image smoke test, and previous-model rollback (strictly distinct from prompt-only Ollama `Modelfile` builds and isolated from YOLO weights).
+Next unit (`v2.13.0.4` / `cp0264`): Phase 1 known-site temporal memory evaluation & optional multi-scan previous-vector reconciliation (conservatively retaining unverified issues), followed by Phase 2 Option 2 GPS-nearest raw-image markers, source-ZIP radiometry, GeoJSON Quality Engine, and QGIS `v2.8.6` handback (attach `qgis_plugin_v2.8.6.zip` when ready for QGIS plugin edits).
+
+# Checkpoint 262 - HelioRise v2.13.0.2 (2026-12-29)
+
+Completed Phase 1 unified cumulative multi-site VLM corpus consolidation (local YOLO datasets + cursor-paged positive-only reviewed detections, pre-consolidation raw class preservation, unified site-grouped split, Section 7.2 `consolidated_corpus_report.json`), hosted local-storage tenant check fix, unlimited VLM readiness pagination (`AUD-02`), and `docs/CANONICAL_DOCS_INDEX.md` CI doc-sync alignment.
+Next unit (`v2.13.0.3` / `cp0263`): held-out VLM evaluation acceptance gate, registered fine-tuned VLM model registry promotion, image smoke-test validation, and previous-model rollback (distinct from prompt-only Ollama `Modelfile` builds), followed by optional multi-scan vector reconciliation and Phase 2 (Option 2 raw-image markers/radiometry & QGIS `v2.8.6` GeoJSON handback).
+
 # Checkpoint 261 - HelioRise v2.13.0.1 (2026-12-29)
 
 Audit fixes applied (see CHANGELOG.md). Open: hosted-storage viewer 403 test, VLM upload 415 test, DataLoader teardown timing tests, network-dependent AI-provider tests.

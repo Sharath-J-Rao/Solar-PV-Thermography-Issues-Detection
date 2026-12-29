@@ -275,8 +275,10 @@ def prepare_vlm_dataset_from_yolo_obb(
         canonical_names.setdefault(norm_name(info.get("display_name", "")), idx)
     manifest_cache: dict[Path, dict[int, str] | None] = {}
 
-    def source_names(folder: Path) -> tuple[dict[int, str] | None, Path]:
-        import yaml
+    manifest_tech_cache: dict[Path, str] = {}
+
+    def source_names(folder: Path) -> tuple[dict[int, str] | None, Path, str]:
+        from .auto_vlm_review import normalize_vlm_technology_context
         for parent in (folder, *folder.parents):
             if not parent.is_relative_to(src_root):
                 break
@@ -287,8 +289,8 @@ def prepare_vlm_dataset_from_yolo_obb(
                 if manifest not in manifest_cache:
                     if not is_regular_nonsymlink_file(manifest):
                         raise ValueError(f"Unsafe dataset manifest: {manifest}")
-                    with manifest.open(encoding="utf-8-sig") as f:
-                        doc = yaml.safe_load(f) or {}
+                    from .config import parse_dataset_yaml_text
+                    doc = parse_dataset_yaml_text(manifest.read_text(encoding="utf-8-sig"))
                     names = doc.get("names")
                     if isinstance(names, list):
                         manifest_cache[manifest] = {i: str(n) for i, n in enumerate(names)}
@@ -296,11 +298,21 @@ def prepare_vlm_dataset_from_yolo_obb(
                         manifest_cache[manifest] = {int(i): str(n) for i, n in names.items()}
                     else:
                         raise ValueError(f"Missing class names in dataset manifest: {manifest}")
-                return manifest_cache[manifest], parent
-        return None, src_root
+                    m_tech = normalize_vlm_technology_context(doc.get("module_type") or doc.get("module_technology"))
+                    exp_manifest = parent / "export_manifest.json"
+                    if m_tech == "unknown" and is_regular_nonsymlink_file(exp_manifest):
+                        try:
+                            exp_doc = json.loads(exp_manifest.read_text(encoding="utf-8"))
+                            if isinstance(exp_doc, dict):
+                                m_tech = normalize_vlm_technology_context(exp_doc.get("module_type") or exp_doc.get("module_technology"))
+                        except (OSError, ValueError):
+                            pass
+                    manifest_tech_cache[manifest] = m_tech
+                return manifest_cache[manifest], parent, manifest_tech_cache.get(manifest, "unknown")
+        return None, src_root, "unknown"
 
     # A date or scan-only folder is scan evidence, not a distinct site name.
-    def source_identity(img: Path, dataset_root: Path) -> dict[str, Any]:
+    def source_identity(img: Path, dataset_root: Path, manifest_tech: str = "unknown") -> dict[str, Any]:
         rel = img.relative_to(src_root)
         elements = list(rel.parts[:-1])
         indexes = [i for i, part in enumerate(elements) if part.casefold() == "images"]
@@ -313,10 +325,16 @@ def prepare_vlm_dataset_from_yolo_obb(
         scan_parts = [part for part in hierarchy if part.casefold() not in structural]
         # Use the scan folder, rather than the individual frame, to group each inspection.
         scan_root = src_root.joinpath(*scan_parts) if scan_parts else dataset_root
-        ident = resolve_local_site_and_scan_identity(asset_path=scan_root, site_name=site_name,
-                    project_id=str(src_root), scan_date=date)
-        # Infer technology from the real image path, including technology subfolders.
-        ident["technology"] = resolve_local_site_and_scan_identity(asset_path=img)["technology"]
+        ident = resolve_local_site_and_scan_identity(
+            asset_path=scan_root,
+            site_name=site_name,
+            project_id=str(src_root),
+            module_type=manifest_tech if manifest_tech != "unknown" else None,
+            scan_date=date,
+        )
+        # Prefer authoritative dataset manifest technology; otherwise infer from real image path tokens.
+        if ident["technology"] == "unknown":
+            ident["technology"] = resolve_local_site_and_scan_identity(asset_path=img)["technology"]
         return ident
 
     cap = max(0, int(max_samples_per_class))
@@ -344,8 +362,8 @@ def prepare_vlm_dataset_from_yolo_obb(
                     continue
                 reject_linked_path_components(src_root, lbl_p, label="YOLO label")
                 rel = img_p.relative_to(src_root)
-                names, dataset_root = source_names(folder)
-                ident = source_identity(img_p, dataset_root)
+                names, dataset_root, manifest_tech = source_names(folder)
+                ident = source_identity(img_p, dataset_root, manifest_tech)
                 seen_labels = set()
                 # Each image is decoded once, and only one image is retained in RAM.
                 try:
@@ -399,15 +417,45 @@ def prepare_vlm_dataset_from_yolo_obb(
                             if is_link_or_reparse_point(crop_path):
                                 raise ValueError("Linked crop target forbidden.")
                             crop.save(crop_path, format="JPEG", quality=90)
-                            assistant = json.dumps({"decision":"confirm","class_index":cid,"class_name":c_name,
-                                "display_name":info.get("display_name",c_name)}, ensure_ascii=False)
-                            rec = {"messages":[{"role":"system","content":"Classify solar PV thermography anomalies by canonical taxonomy."},
-                                {"role":"user","content":"<image>\nClassify the thermal solar PV anomaly centered in this crop and respond in JSON."},
+                            cw_px = max(1, bounds[2] - bounds[0])
+                            ch_px = max(1, bounds[3] - bounds[1])
+                            q_x0 = max(0, min(1000, int(round(((bx0 * iw - bounds[0]) / cw_px) * 1000.0))))
+                            q_y0 = max(0, min(1000, int(round(((by0 * ih - bounds[1]) / ch_px) * 1000.0))))
+                            q_x1 = max(q_x0, min(1000, int(round(((bx1 * iw - bounds[0]) / cw_px) * 1000.0))))
+                            q_y1 = max(q_y0, min(1000, int(round(((by1 * ih - bounds[1]) / ch_px) * 1000.0))))
+                            bbox_2d = [q_x0, q_y0, q_x1, q_y1]
+                            tech_id = str(ident["technology"] or "unknown")
+                            tech_disp = {
+                                "thin_film": "Thin-film",
+                                "crystalline_silicon": "Polycrystalline / crystalline-silicon",
+                                "mixed": "Mixed",
+                            }.get(tech_id, "Unknown / unresolved")
+                            disp_name = info.get("display_name", c_name)
+                            assistant = json.dumps({
+                                "verdict": "confirm_defect",
+                                "decision": "confirm",
+                                "class_index": cid,
+                                "class_name": c_name,
+                                "source_class": c_name,
+                                "display_name": disp_name,
+                                "module_technology": tech_id,
+                                "bbox_2d": bbox_2d,
+                            }, ensure_ascii=False)
+                            user_prompt = (
+                                f"<image>\nInspect this padded solar PV thermal crop (module_technology={tech_id}). "
+                                "Classify the centered anomaly against the canonical 41-class SolarPV taxonomy and respond in JSON."
+                            )
+                            rec = {"messages":[{"role":"system","content":"Classify solar PV thermography anomalies by canonical taxonomy and module technology context."},
+                                {"role":"user","content":user_prompt},
                                 {"role":"assistant","content":assistant}], "images":[str(crop_path.resolve())],
-                                "metadata":{"sample_id":sample_id,"class_index":cid,"class_name":c_name,
+                                "metadata":{"sample_id":sample_id,"sample_type":"positive","provenance_tier":"ground_truth_positive",
+                                    "class_index":cid,"class_name":c_name,"display_name":disp_name,
                                     "raw_yolo_class_index":raw_cid,"raw_yolo_class_name":raw_name,"source_annotation_id":f"{lbl_p.relative_to(src_root)}:{line_no}",
-                                    "source_image":img_p.name,"original_obb":list(vals),"site_id":ident["site_id"],
-                                    "scan_id":ident["scan_id"],"technology":ident["technology"]}}
+                                    "source_image":img_p.name,"source_image_path":str(img_p),"image_dimensions":[iw,ih],
+                                    "crop_bounds":list(bounds),"bbox_2d":bbox_2d,"original_obb":list(vals),
+                                    "site_id":ident["site_id"],"site_slug":ident["site_slug"],
+                                    "scan_id":ident["scan_id"],"scan_date":ident["scan_date"],
+                                    "technology":tech_id,"module_technology":tech_id,"module_technology_display":tech_disp}}
                             output.write(json.dumps(rec,ensure_ascii=False)+"\n")
                             sample_seq += 1
                             class_counts[c_name] = class_counts.get(c_name,0)+1
@@ -415,8 +463,18 @@ def prepare_vlm_dataset_from_yolo_obb(
                 except (OSError, Image.DecompressionBombError):
                     skip_counts["unreadable_crop"] += 1
     temp_path.replace(jsonl_path)
-    sites = sorted(site_counts, key=lambda sid: hashlib.sha256(f"{seed}:{sid}".encode()).hexdigest())
-    heldout = set(sites[:min(len(sites)-1, max(1,round(len(sites)*max(0.0,min(0.4,val_fraction)))))]) if len(sites)>1 and val_fraction>0 else set()
+    from .vlm_corpus_collector import build_site_level_vlm_splits
+    if len(site_counts) > 1 and val_fraction > 0:
+        _split_meta = build_site_level_vlm_splits(
+            [{"site_id": sid} for sid in site_counts],
+            val_fraction=max(0.05, min(0.40, float(val_fraction))),
+            seed=int(seed),
+        )
+        heldout = set(_split_meta["val_site_ids"])
+        sites = sorted(site_counts)
+    else:
+        sites = sorted(site_counts)
+        heldout = set()
     train_path, eval_path = out_root/"vlm_yolo_train.jsonl", out_root/"vlm_yolo_eval.jsonl"
     if any(is_link_or_reparse_point(x) for x in (train_path,eval_path,out_root/"dataset_info.json",out_root/"site_split.json")):
         raise ValueError("Linked dataset manifest forbidden.")

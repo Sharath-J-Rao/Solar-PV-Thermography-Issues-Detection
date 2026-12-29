@@ -1984,7 +1984,7 @@ class SQLiteStore:
                 raise StoreError(f"Unknown project: {project_id}")
             try:
                 rows = conn.execute(
-                    "SELECT id, project_id, run_id, kind, status, phase, request_json, progress_json, "
+                    "SELECT id, project_id, run_id, kind, status, phase, request_json, progress_json, ended_at, "
                     "CASE "
                     "  WHEN result_json IS NULL OR result_json = '' THEN NULL "
                     "  WHEN LENGTH(result_json) <= 32768 THEN result_json "
@@ -2018,7 +2018,8 @@ class SQLiteStore:
                 "run_id": row["run_id"],
                 "kind": str(row["kind"] or ""),
                 "status": str(row["status"] or ""),
-                "phase": str(row["phase"] or ""),
+                 "phase": str(row["phase"] or ""),
+                "ended_at": row["ended_at"],
                 "request": req if isinstance(req, dict) else {},
                 "progress": prog if isinstance(prog, dict) else {},
                 "result": res,
@@ -3723,6 +3724,7 @@ class SQLiteStore:
                         "t_mean_c": detection.get("t_mean_c") if detection.get("t_mean_c") is not None else ((detection.get("extra_measurement") or {}).get("t_mean_c") if isinstance(detection.get("extra_measurement"), dict) else None),
                         "nearest_raw_images": list(detection.get("nearest_raw_images") or []),
                         "raw_image_markers": list(detection.get("raw_image_markers") or []),
+                        **{k: detection[k] for k in ("radiometric_traceability", "reconciliation_state", "prior_scan_id", "prior_job_id", "prior_detection_id", "delta_t_change_c", "site_id", "scan_id") if k in detection and detection[k] is not None},
                         "t_hot_statistic_c": detection.get("t_hot_statistic_c") if detection.get("t_hot_statistic_c") is not None else ((detection.get("extra_measurement") or {}).get("t_hot_statistic_c") if isinstance(detection.get("extra_measurement"), dict) else None),
                         "t_ref_c": detection.get("t_ref_c") if detection.get("t_ref_c") is not None else ((detection.get("extra_measurement") or {}).get("t_ref_c") if isinstance(detection.get("extra_measurement"), dict) else None),
                         "delta_t_c": detection.get("delta_t_c") if detection.get("delta_t_c") is not None else ((detection.get("extra_measurement") or {}).get("delta_t_c") if isinstance(detection.get("extra_measurement"), dict) else None),
@@ -4827,6 +4829,7 @@ class SQLiteStore:
                 "measurement_quality": measurement.get("measurement_quality"),
                 "missed_diagnosis": measurement.get("missed_diagnosis"),
                 "raw_image_check": measurement.get("raw_image_check"),
+                **{k: measurement[k] for k in ("radiometric_traceability", "reconciliation_state", "prior_scan_id", "prior_job_id", "prior_detection_id", "delta_t_change_c", "site_id", "scan_id") if k in measurement and measurement[k] is not None},
                 "nearest_raw_images": list(measurement.get("nearest_raw_images") or []),
                 "raw_image_markers": list(measurement.get("raw_image_markers") or []),
             }

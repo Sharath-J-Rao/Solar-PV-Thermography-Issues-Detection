@@ -25,34 +25,12 @@ from .worker_host import HeadlessWorkerHost
 
 
 def _resolve_worker_paths(database_path: str | Path) -> tuple[Path, Path]:
+    from .filesystem import resolve_jailed_worker_database_paths
     database_input = Path(database_path).expanduser().absolute()
     app_home_input = Path(os.environ.get("SOLARPV_HOME") or database_input.parent).expanduser().absolute()
-
-    if is_link_or_reparse_point(app_home_input):
-        raise RuntimeError("The application data directory cannot be a symbolic link or Windows reparse point.")
-    app_home_input.mkdir(parents=True, exist_ok=True)
-    if not is_real_directory(app_home_input):
-        raise RuntimeError("The application data path must be a real directory.")
-    app_home = app_home_input.resolve(strict=True)
-
-    if is_link_or_reparse_point(database_input):
-        raise RuntimeError("The application database cannot be a symbolic link or Windows reparse point.")
-    if database_input.exists() and not is_regular_nonsymlink_file(database_input):
-        raise RuntimeError("The application database must be a regular file.")
-    try:
-        relative_database = database_input.relative_to(app_home_input)
-    except ValueError as exc:
-        raise RuntimeError("The application database must remain inside the selected application data directory.") from exc
-    database_input = app_home / relative_database
-    try:
-        reject_linked_path_components(app_home, database_input.parent, label="Application database directory")
-        database_input.parent.mkdir(parents=True, exist_ok=True)
-        reject_linked_path_components(app_home, database_input, label="Application database")
-        if database_input.exists() and not is_regular_nonsymlink_file(database_input):
-            raise RuntimeError("The application database must be a regular file.")
-    except PathBoundaryError as exc:
-        raise RuntimeError(str(exc)) from exc
-    return app_home, database_input.resolve(strict=False)
+    return resolve_jailed_worker_database_paths(
+        app_home_input, database_input, create_app_home=True, owner_label="application"
+    )
 
 
 def create_inference_runtime(database_path: str | Path) -> Any:

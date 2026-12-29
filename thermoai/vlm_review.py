@@ -688,14 +688,7 @@ def analyze_detection_patterns(
             raise VLMReviewError("Selected detection metadata contains an invalid class or confidence.") from exc
         if not math.isfinite(current_confidence):
             current_confidence = 0.0
-        def _opt_float(val: Any) -> float | None:
-            if val is None or isinstance(val, bool):
-                return None
-            try:
-                fv = float(val)
-                return fv if math.isfinite(fv) else None
-            except (TypeError, ValueError):
-                return None
+        from .config import optional_finite_float as _opt_float
 
         crop_metadata[detection_id] = {
             "current_class_index": current_index,

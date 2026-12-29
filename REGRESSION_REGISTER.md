@@ -1,3 +1,41 @@
+## [2.13.0.8] - cp0268 - Audit, final-map accuracy and operator guidance (2026-12-29)
+
+- Fixed release-blocking duplicate mergeReviewedCorpus in bundled JS and missing state in the adjacent VLM component; all embedded scripts now parse.
+- Corrected optional previous-scan chronology/status/job identity, class validation, same-class spatial matching, all-assets matching before retention, repeated-call ID safety. Unregistered raw frames cannot prove physical identity. Review Import includes explicit prior-scan compare/recheck and annotate-only actions.
+- GeoJSON QC uses spatial STRtree indices instead of quadratic feature-pair scans; generic token/cookie redaction and blocking QC flags corrected.
+- Batch accuracy aggregates pre-review polygon TP/FP/FN and class precision/recall/F1 across unique completed scored runs; observed confidence reliability bins report support and are diagnostic, not calibrated probabilities.
+- Review > Exports > Final GeoJSON accuracy check compares actual exported polygons with independently hand-marked GeoJSON in EPSG:6933 using the existing one-to-one same-class IoU 0.50 matcher. Both inputs support declared CRS, require valid canonical issue classes and prediction confidence, and exclude layout/rejected features. Both Batch and final reports downloadable; instructions explain complete annotations, unseen sites, no leakage and distinction from pre-review scoring.
+- Restored 30-minute successful detection upload expiry from requested earlier implementation, including owned raw ZIP inputs. Background minute checks preserve local originals, outputs, active/retryable jobs, in-progress uploads, shared/registered files and newer images; raw ZIP extraction caches not explicitly covered.
+- Added separate no-Torch CI fast-test job, all-module syntax/Node check script and active-source version bump utility; full training/runtime CI remains separate and unchanged.
+
+Verification: source Python 3.10 AST across all manifest Python files, production syntax and three bundled JS scripts passed. 23 targeted worker/retention/UI tests and 9 export tests passed; later field/upload/JS run 27 passed, one missing-defusedxml environment failure; rerun of field scorer excluding missing package 7 passed. Synthetic multi-asset temporal, idempotence, 999-feature indexed QC/redaction, actual final GeoJSON TP/FP/FN, aggregate/reliability and 30-minute raw archive/ortho cleanup passed. Windows raster dependency DLL and pyreadline cleanup warnings observed. No frozen tests altered; no full live CUDA/QGIS/host acceptance.
+
+Outstanding: true independently validated per-class probability calibrator and confidence application, opt-in class-weight adaptation with leakage-safe training data, quantitative VLM-versus-human outcome audit, full operator preset workflow, explicit native GIS export (WGS84 is supported, reproject in GIS), frontend source splitting/API-based suite migration, full line-by-line verification, Cloudflare/Caddy live acceptance, and automatic inference-start temporal option wiring (manual Review action available). User deferred QGIS/website/future phases; preserve that scope. Prior-scan unmatched issues require evidence/human review; no automatic assertion of resolved status without current evidence.
+
+# Checkpoint 267 - HelioRise v2.13.0.7 (2026-12-29)
+
+Closed GeoJSON Quality Engine gap (`AUD-19`: class-aware duplicate suppression, cross-class overlap QC flagging without merging distinct classes, signed-URL/secret redaction, honest `ready_for_human_qc` vs `verified` status), source-ZIP member radiometric lineage, and conservative multi-scan previous-vector retention across all 3 inference modes. `tests/` untouched (274/274 SHA-256 verified).
+
+# Checkpoint 266 - HelioRise v2.13.0.6 (2026-12-29)
+
+Closed `ReferenceError: get is not defined` on remote `[📁]` browse clicks, closed `DataParentFolder`-only remote browse lock that blocked accessing other Host PC drives/training folders over Local Tunnel, closed hosted-mode `operator` 403 on `/api/v1/workspace/browse` (while keeping `viewer` denied and `SOLARPV_DATA_ROOT` jailed), and added asset-specific upload progress & confirmation notifications. `tests/` untouched (274/274 SHA-256 verified).
+
+# Checkpoint 265 - HelioRise v2.13.0.5 (2026-12-29)
+
+Closed Option 2 gap where registration rows lacked normalized camera GPS/POS fields, `marker_px` used vertex mean instead of independent `H^-1` projection of the polygon geometric centroid, `preferred_image_names` could override a clearly nearer GPS-valid frame, and out-of-bounds projected anchors could appear in `nearest_raw_images`. `tests/` untouched (274/274 SHA-256 verified).
+
+# Checkpoint 264 - HelioRise v2.13.0.4 (2026-12-29)
+
+Closed remote tunnel/proxy `POST`/`PUT` upload `403 Cross-origin requests are not permitted` (`Cf-Visitor`/`X-Forwarded-Proto` + `::ffff:127.0.0.1` + live `docker_tunnel_hosts`), browser `file.arrayBuffer()` OOM on large remote uploads, and Browse-only fields lacking client-side `Upload`/`Upload Folder` buttons. `tests/` untouched (274/274 SHA-256 verified).
+
+# Checkpoint 263 - HelioRise v2.13.0.3 (2026-12-29)
+
+Eliminated duplicate dataset YAML parser, duplicate site-split logic, duplicate `_opt_float` AST bodies, duplicate `training_live_metrics` temp-file writer, duplicate worker DB path-jail boilerplate, and inline `api.py` file SHA-256 loop; prevented prompt-only Ollama wrapper from registering/promoting as fine-tuned VLM weights and prevented failed smoke tests or VLM rollbacks from mutating active VLM/YOLO settings. `tests/` untouched (274/274 SHA-256 verified).
+
+# Checkpoint 262 - HelioRise v2.13.0.2 (2026-12-29)
+
+Closed hosted local-storage non-default JWT 403 false denial while preserving remote/cross-tenant/foreign-project fail-closed isolation; closed split YOLO-vs-reviewed VLM corpus limitation, `vlm_trainer.py` 50-job/10k-detection readiness cap (`AUD-02`), PyYAML-optional manifest `module_type` propagation, and `docs/CANONICAL_DOCS_INDEX.md` CI version drift. `tests/` untouched (274/274 SHA-256 verified).
+
 # Checkpoint 261 - HelioRise v2.13.0.1 (2026-12-29)
 
 Audit fixes: muted-text CSS token, Pillow per-Python pin, redefined imports; MCP allowlist and accelerator-stub tests updated. Suite (no torch): see TEST_RESULTS.md.

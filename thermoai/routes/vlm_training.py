@@ -72,19 +72,47 @@ def build_vlm_training_router(manager: VLMTrainingManager) -> APIRouter:
 
     @router.post("/api/v1/train/vlm/evaluate")
     def evaluate_vlm_or_yolo_model(payload: dict[str, Any]) -> dict[str, Any]:
-        """Compute precision, recall, F1, confusion matrix, hallucination rate, VRAM & latency on independent test data."""
+        """Evaluate held-out VLM workspace unseen sites or explicit prediction/ground_truth lists."""
         from ..mcp_vlm_eval import evaluate_model_predictions
         doc = payload if isinstance(payload, dict) else {}
+        if doc.get("mode") == "known_site_temporal":
+            try:
+                return manager.evaluate_known_site_temporal_memory(doc)
+            except VLMTrainerError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if bool(doc.get("evaluate_workspace")) or (doc.get("ground_truth") is None and (doc.get("workspace_name") or doc.get("workspace_dir") or doc.get("mode") == "heldout_workspace")):
+            try:
+                return manager.evaluate_heldout_workspace(doc)
+            except VLMTrainerError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
         preds = doc.get("predictions")
         gts = doc.get("ground_truth")
         if not isinstance(preds, list) or not isinstance(gts, list):
-            raise HTTPException(status_code=422, detail="Provide 'predictions' and 'ground_truth' lists.")
+            raise HTTPException(status_code=422, detail="Provide 'predictions' and 'ground_truth' lists, or set 'evaluate_workspace': true.")
         return evaluate_model_predictions(
             preds,
             gts,
             latency_ms_samples=doc.get("latency_ms_samples") if isinstance(doc.get("latency_ms_samples"), list) else None,
             peak_vram_mb=doc.get("peak_vram_mb"),
         )
+
+    @router.get("/api/v1/train/vlm/registry")
+    def get_vlm_model_registry() -> dict[str, Any]:
+        return manager.get_deployment_registry()
+
+    @router.post("/api/v1/train/vlm/promote")
+    def promote_fine_tuned_vlm_model(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        try:
+            return manager.promote_trained_model(payload if isinstance(payload, dict) else {})
+        except VLMTrainerError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.post("/api/v1/train/vlm/rollback")
+    def rollback_previous_vlm_model() -> dict[str, Any]:
+        try:
+            return manager.rollback_previous_model()
+        except VLMTrainerError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @router.post("/api/v1/train/vlm/start")
     def start_vlm_lora_training(request: VLMTrainConfigRequest) -> dict[str, Any]:
@@ -179,7 +207,7 @@ def build_vlm_training_router(manager: VLMTrainingManager) -> APIRouter:
 
     @router.get("/api/v1/train/vlm/download-file", response_model=None)
     def download_vlm_workspace_artifact(
-        file_kind: str = Query(..., pattern="^(sft_jsonl|openai_jsonl|train_yaml|merge_yaml|unsloth_py|llamafactory_py|modelfile|rag_kb|dataset_info|workspace_zip)$"),
+        file_kind: str = Query(..., pattern="^(sft_jsonl|heldout_eval_jsonl|openai_jsonl|train_yaml|merge_yaml|unsloth_py|llamafactory_py|modelfile|rag_kb|dataset_info|corpus_report|eval_report|site_split|workspace_zip)$"),
         workspace_name: str | None = Query(default=None, max_length=160),
     ):
         import tempfile
@@ -223,6 +251,7 @@ def build_vlm_training_router(manager: VLMTrainingManager) -> APIRouter:
 
         file_map = {
             "sft_jsonl": ("qwen3_vl_sharegpt_sft.jsonl", "qwen2_5_vl_sharegpt_sft.jsonl"),
+            "heldout_eval_jsonl": ("heldout_site_eval.jsonl",),
             "openai_jsonl": ("openai_vision_finetune.jsonl",),
             "train_yaml": ("train_qwen3vl_lora.yaml", "train_qwen25vl_lora.yaml"),
             "merge_yaml": ("merge_qwen3vl_lora.yaml", "merge_qwen25vl_lora.yaml"),
@@ -231,6 +260,9 @@ def build_vlm_training_router(manager: VLMTrainingManager) -> APIRouter:
             "modelfile": ("Modelfile.ollama",),
             "rag_kb": ("rag_knowledge_base.json",),
             "dataset_info": ("dataset_info.json",),
+            "corpus_report": ("consolidated_corpus_report.json",),
+            "eval_report": ("evaluation_report.json",),
+            "site_split": ("site_split.json",),
         }
         for cand_name in file_map[file_kind]:
             fp = ws_dir / cand_name

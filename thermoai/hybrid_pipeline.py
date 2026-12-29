@@ -810,7 +810,19 @@ def export_vlm_sft_and_rag_package(
                 img_rel = f"images/sample_{sample_idx:05d}.jpg"
                 zf.writestr(img_rel, jpeg_bytes)
 
-                c_idx = int(row.get("model_index", row.get("class_index", 0)))
+                yolo_cons_idx = int(row.get("model_index", row.get("class_index", 0)))
+                raw_orig_idx = row.get("raw_yolo_class_index")
+                if (
+                    positive_only
+                    and not bool(row.get("edited"))
+                    and not bool(row.get("vlm_changed"))
+                    and isinstance(raw_orig_idx, int)
+                    and not isinstance(raw_orig_idx, bool)
+                    and int(raw_orig_idx) in by_idx
+                ):
+                    c_idx = int(raw_orig_idx)
+                else:
+                    c_idx = yolo_cons_idx
                 raw_c_info = by_idx.get(c_idx, {"name": f"class_{c_idx}", "display_name": f"Class {c_idx}", "class_id": c_idx})
                 c_info = {**raw_c_info, "display_name": inference_display_name(raw_c_info)}
                 dt_c = row.get("delta_t_c")
@@ -860,12 +872,27 @@ def export_vlm_sft_and_rag_package(
                     ]
                 }, ensure_ascii=False))
 
+                det_src = str(row.get("detection_source") or "yolo26_pass1")
+                prov_tier = (
+                    "rejected"
+                    if is_false_pos
+                    else ("manually_added_positive" if bool(row.get("manual")) else "confirmed_positive")
+                )
                 rag_exemplars.append({
                     "sample_id": f"solarpv-{sample_idx:05d}",
+                    "sample_type": "positive" if not is_false_pos else "operational_rejected_legacy",
+                    "provenance_tier": prov_tier,
+                    "detection_source": det_src,
                     "site_id": ident["site_id"],
+                    "site_slug": ident["site_slug"],
                     "scan_id": ident["scan_id"],
+                    "scan_date": ident["scan_date"],
                     "technology": ident["technology"],
+                    "module_technology": ident["technology"],
                     "source_annotation_id": row.get("id"),
+                    "source_image": ap,
+                    "class_index": c_idx,
+                    "yolo_consolidated_class_index": yolo_cons_idx,
                     "raw_yolo_class_index": row.get("raw_yolo_class_index"),
                     "raw_yolo_class_name": row.get("raw_yolo_class_name"),
                     "image": img_rel,
@@ -878,6 +905,7 @@ def export_vlm_sft_and_rag_package(
                     "triangulated_frames": mv_frames,
                     "notes": str(row.get("notes") or ""),
                     "crop_bounds": [bounds.left, bounds.top, bounds.right, bounds.bottom],
+                    "original_obb": [[round(float(pt[0]), 2), round(float(pt[1]), 2)] for pt in poly[:8] if isinstance(pt, (list, tuple)) and len(pt) >= 2],
                 })
 
         dataset_info = {

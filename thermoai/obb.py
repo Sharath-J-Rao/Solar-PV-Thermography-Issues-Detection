@@ -293,6 +293,7 @@ class OBBDetection:
     raw_image_markers: tuple[dict[str, Any], ...] = ()
     # Original model class before any technology-dependent consolidation.
     raw_yolo_class_index: int | None = None
+    radiometric_traceability: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         """Reject class IDs outside the canonical model taxonomy at the boundary.
@@ -704,3 +705,32 @@ def distinct_source_frame_count(detection: OBBDetection) -> int:
     if detection.source_frame_id:
         frames.add(str(detection.source_frame_id).strip())
     return len(frames)
+
+
+def polygon_geometric_centroid(points: Any) -> tuple[float, float]:
+    """Return the signed-area geometric centroid (x, y) of a 2D polygon ring (origin-shifted for UTM precision)."""
+    arr = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    if len(arr) == 0 or not np.isfinite(arr).all():
+        raise OBBError("Polygon points must be finite 2D coordinates")
+    if len(arr) >= 2 and np.allclose(arr[0], arr[-1], atol=1e-9, rtol=0.0):
+        arr = arr[:-1]
+    if len(arr) == 0:
+        raise OBBError("Polygon ring contains no distinct vertices")
+    if len(arr) < 3:
+        return float(arr[:, 0].mean()), float(arr[:, 1].mean())
+    origin_x, origin_y = float(arr[0, 0]), float(arr[0, 1])
+    shifted = arr - np.array([origin_x, origin_y], dtype=np.float64)
+    x0 = shifted[:, 0]
+    y0 = shifted[:, 1]
+    x1 = np.roll(x0, -1)
+    y1 = np.roll(y0, -1)
+    cross = (x0 * y1) - (x1 * y0)
+    twice_area = float(cross.sum())
+    if abs(twice_area) <= 1e-9:
+        return float(arr[:, 0].mean()), float(arr[:, 1].mean())
+    factor = 1.0 / (3.0 * twice_area)
+    cx = origin_x + float(((x0 + x1) * cross).sum()) * factor
+    cy = origin_y + float(((y0 + y1) * cross).sum()) * factor
+    if not (math.isfinite(cx) and math.isfinite(cy)):
+        return float(arr[:, 0].mean()), float(arr[:, 1].mean())
+    return cx, cy

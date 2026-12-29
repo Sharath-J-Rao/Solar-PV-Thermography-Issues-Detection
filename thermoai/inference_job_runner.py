@@ -121,6 +121,7 @@ def _asset_result_payload(asset_number: int, result: Any, class_entries: list[di
             "measurement_quality": getattr(detection, "measurement_quality", None),
             "nearest_raw_images": list(getattr(detection, "nearest_raw_images", ()) or ()),
             "raw_image_markers": list(getattr(detection, "raw_image_markers", ()) or ()),
+            **({"radiometric_traceability": detection.radiometric_traceability} if getattr(detection, "radiometric_traceability", None) else {}),
             **raw_lineage,
             "class_index": index,
             "class_name": entry["name"],
@@ -383,6 +384,70 @@ def _sync_post_yoloe_detection_counters(
     completed_result["yoloe_recovered_count"] = int(yoloe_rec_total)
     completed_result["pass1_detection_count"] = max(0, int(new_total) - int(yoloe_rec_total))
     return int(new_total)
+
+
+def _build_site_reference_callback(
+    store: Any,
+    *,
+    project_id: str,
+    job_id: str,
+    module_type: str | None,
+    conn_reg: Any,
+):
+    """Build fault-isolated historical site-memory retrieval callback when site_vlm_collector is enabled."""
+    if conn_reg is not None and not conn_reg.is_enabled("site_vlm_collector"):
+        return None
+    from .vlm_corpus_collector import retrieve_trusted_site_references
+    return lambda asset, det: retrieve_trusted_site_references(
+        store, asset, det, project_id=project_id, job_id=job_id, module_type=module_type
+    )
+
+
+def _run_optional_multiscan_reconciliation_stage(
+    store: Any,
+    *,
+    job_id: str,
+    request: Any,
+    completed_result: dict[str, Any],
+) -> None:
+    """Execute optional previous-scan issue-vector reconciliation across all 3 modes without raising."""
+    if not bool(getattr(request, "reconcile_previous_scan", False)):
+        return
+    try:
+        from .multiscan_reconciliation import reconcile_job_with_previous_scan
+        rec_sum = reconcile_job_with_previous_scan(
+            store,
+            job_id,
+            mode_policy=str(getattr(request, "previous_scan_reconciliation_mode", "conservative_retain") or "conservative_retain"),
+            previous_job_id=getattr(request, "previous_scan_job_id", None),
+            previous_geojson_path=getattr(request, "previous_scan_geojson_path", None),
+            persist=True,
+        )
+        completed_result["previous_scan_reconciliation"] = rec_sum
+        fresh_job = store.get_job(job_id)
+        if isinstance(fresh_job, dict) and isinstance(fresh_job.get("result"), dict):
+            completed_result["assets"] = fresh_job["result"].get("assets", completed_result.get("assets"))
+            completed_result["detection_count"] = fresh_job["result"].get("detection_count", completed_result.get("detection_count"))
+    except Exception as exc:
+        logging.getLogger(__name__).warning("Optional previous-scan reconciliation skipped for %s: %s", job_id, exc)
+        completed_result["previous_scan_reconciliation"] = {"applied": False, "error": str(exc)}
+
+
+def _record_auto_vlm_audit_events_stage(
+    store: Any,
+    job_id: str,
+    assets: list[dict[str, Any]],
+    completed_result: dict[str, Any],
+) -> None:
+    """VLM-02: Persist 1-click-undoable review_events audit rows for Gate-D Auto-VLM decisions."""
+    if not hasattr(store, "record_auto_vlm_review_events"):
+        return
+    try:
+        vlm_events_n = store.record_auto_vlm_review_events(job_id, assets)
+        if isinstance(completed_result.get("vlm_review_summary"), dict):
+            completed_result["vlm_review_summary"]["review_events_recorded"] = int(vlm_events_n)
+    except Exception:
+        logging.getLogger(__name__).debug("Auto-VLM review_events audit write skipped", exc_info=True)
 
 
 def _collect_batch_vlm_corpus_stage(
@@ -1180,10 +1245,12 @@ class InferenceJobRunner:
                         else str(vlm_cfg_sec.get("AutoGateMode") or getattr(request, "auto_vlm_gate_mode", "smart") or "smart")
                     )
                     # Resolve historical examples from authoritative human-reviewed SQLite records.
-                    from .vlm_corpus_collector import retrieve_trusted_site_references
-                    site_reference_fn = lambda asset, det: retrieve_trusted_site_references(
-                        store, asset, det, project_id=project_id, job_id=job_id,
+                    site_reference_fn = _build_site_reference_callback(
+                        store,
+                        project_id=project_id,
+                        job_id=job_id,
                         module_type=getattr(request, "module_type", None),
+                        conn_reg=_conn_reg,
                     )
                     vlm_rev_summary = run_automated_vlm_review_on_assets(
                         assets,
@@ -1192,7 +1259,7 @@ class InferenceJobRunner:
                         min_apply_conf=float(getattr(request, "auto_vlm_min_apply_conf", 0.80) or 0.80),
                         module_type=getattr(request, "module_type", None),
                         cancel_check=lambda _cp=cancel_path: _cp.exists(),
-                        site_reference_fn=site_reference_fn if _conn_reg is None or _conn_reg.is_enabled("site_vlm_collector") else None,
+                        site_reference_fn=site_reference_fn,
                     )
                     completed_result["vlm_review_summary"] = vlm_rev_summary
                     if cancellation_requested():
@@ -1423,13 +1490,11 @@ class InferenceJobRunner:
                     conn_reg=_conn_reg,
                 )
                 # VLM-02: Write 1-click-undoable review_events audit rows for Gate-D Auto-VLM reclassifications & FP rejections.
-                if hasattr(store, "record_auto_vlm_review_events"):
-                    try:
-                        vlm_events_n = store.record_auto_vlm_review_events(job_id, assets)
-                        if isinstance(completed_result.get("vlm_review_summary"), dict):
-                            completed_result["vlm_review_summary"]["review_events_recorded"] = int(vlm_events_n)
-                    except Exception:
-                        logging.getLogger(__name__).debug("Auto-VLM review_events audit write skipped", exc_info=True)
+                _record_auto_vlm_audit_events_stage(store, job_id, assets, completed_result)
+                _run_optional_multiscan_reconciliation_stage(
+                    store, job_id=job_id, request=request, completed_result=completed_result
+                )
+                assets = list(completed_result.get("assets") or assets)
                 # VLM-03: Write standalone <site>_reviewed.geojson directly & register as a "geojson" export record.
                 georef_assets_for_gj = [a for a in assets if isinstance(a, dict) and a.get("coordinate_space") == "georeferenced"]
                 if georef_assets_for_gj:

@@ -241,12 +241,12 @@ def required_role_for_request(method: str, path: str) -> str:
             "/api/v1/system/docker-host/logs",
             "/api/v1/system/folder-path",
             "/api/v1/system/maintenance/storage",
-            "/api/v1/hosted/files",
-            "/api/v1/workspace/browse",
         } or norm_path.startswith("/api/v1/system/mcp/") or norm_path.startswith("/api/v1/system/setup/"):
             return "admin"
         if (
             norm_path in {
+                "/api/v1/hosted/files",
+                "/api/v1/workspace/browse",
                 "/api/v1/settings",
                 "/api/v1/modules",
                 "/api/v1/system/integrations",
@@ -306,6 +306,7 @@ def required_role_for_request(method: str, path: str) -> str:
         or norm_path == "/api/v1/detect/open-manual-workspace"
         or norm_path.endswith("/project-single-issue")
         or norm_path.endswith("/check-issue-in-raw-images")
+        or norm_path.endswith("/reconcile-previous-scan")
         or norm_path.endswith("/export-geojson")
         or norm_path.endswith("/export-kml")
         or norm_path.endswith("/refresh-image-zip")
@@ -420,22 +421,58 @@ def tenant_allows_storage_uri(
     *,
     store: Any = None,
 ) -> tuple[bool, str | None]:
-    """Enforce hosted tenant scoping on object-storage URIs for non-default tenants."""
+    """Enforce hosted tenant scoping on object-storage URIs while allowing jailed tenant-neutral local files."""
     if principal is None:
         return True, None
     p_tenant = str(getattr(principal, "tenant_id", "default") or "default").strip() or "default"
     if p_tenant == "default":
         return True, None
-    raw_key = str(getattr(location, "key", None) or getattr(location, "raw", "") or "").strip().replace("\\", "/")
+    raw_key = str(
+        getattr(location, "key", None)
+        or getattr(location, "raw_uri", "")
+        or getattr(location, "raw", "")
+        or ""
+    ).strip().replace("\\", "/")
     norm_key = raw_key.lstrip("/")
-    if norm_key.startswith(f"tenants/{p_tenant}/") or f"/tenants/{p_tenant}/" in f"/{norm_key}":
-        return True, None
-    m_proj = re.search(r"(?:^|/)projects/([A-Za-z0-9._-]{1,128})(?:/|$)", norm_key)
-    if m_proj and store is not None and hasattr(store, "get_project"):
-        proj = store.get_project(m_proj.group(1))
-        if proj is not None and tenant_allows_project(principal, proj):
+    m_tenant = re.search(r"(?:^|/)tenants/([A-Za-z0-9._-]{1,128})(?:/|$)", norm_key)
+    if m_tenant:
+        if m_tenant.group(1) == p_tenant:
             return True, None
-    return False, f"Storage object URI is outside tenant {p_tenant!r} boundary."
+        return False, f"Storage object URI is outside tenant {p_tenant!r} boundary."
+    m_proj = re.search(r"(?:^|/)projects/([A-Za-z0-9._-]{1,128})(?:/|$)", norm_key)
+    if m_proj:
+        if store is not None and hasattr(store, "get_project"):
+            proj = store.get_project(m_proj.group(1))
+            if proj is not None and tenant_allows_project(principal, proj):
+                return True, None
+        return False, f"Storage object URI is outside tenant {p_tenant!r} boundary."
+    is_remote = bool(getattr(location, "is_remote", False)) or str(getattr(location, "scheme", "")).casefold() in {"s3", "gs"}
+    if is_remote:
+        return False, f"Storage object URI is outside tenant {p_tenant!r} boundary."
+    if store is not None and hasattr(store, "connect") and hasattr(store, "get_project"):
+        try:
+            from contextlib import closing
+            with closing(store.connect()) as conn:
+                rows = conn.execute(
+                    "SELECT DISTINCT project_id FROM assets WHERE LOWER(REPLACE(path,'\\','/')) LIKE ?",
+                    (f"%/{norm_key.casefold()}" if "/" not in norm_key else f"%{norm_key.casefold()}",),
+                ).fetchall()
+            linked_pids = [str(r[0]) for r in rows if r and r[0]]
+            if linked_pids:
+                owned_any = False
+                foreign_any = False
+                for pid in linked_pids:
+                    proj = store.get_project(pid)
+                    if proj is not None:
+                        if tenant_allows_project(principal, proj):
+                            owned_any = True
+                        else:
+                            foreign_any = True
+                if foreign_any and not owned_any:
+                    return False, f"Storage object URI is outside tenant {p_tenant!r} boundary."
+        except Exception:
+            pass
+    return True, None
 
 
 def tenant_allows_upload_manifest(

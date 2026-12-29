@@ -1816,6 +1816,12 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
             except Exception:
                 logging.getLogger(__name__).debug("Batch classwise rollup skipped safely", exc_info=True)
 
+        from ..detection_metrics import aggregate_site_detection_metrics
+        try:
+            accuracy_report = aggregate_site_detection_metrics(hydrated_sites)
+        except (ValueError, TypeError, KeyError):
+            logging.getLogger(__name__).exception("Invalid historical spatial metrics; report unavailable")
+            accuracy_report = {"scored_sites": 0, "error": "Historical metrics invalid"}
         return {
             "batch_id": manifest["batch_id"],
             "status": agg_status,
@@ -1837,6 +1843,7 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
             "last_completed_job_id": last_completed_job_id,
             "summary_message": summary_line,
             "classwise_summary": classwise_summary,
+            "accuracy_report": accuracy_report,
             "sites": hydrated_sites,
             "result": {"sites": hydrated_sites, "classwise_summary": classwise_summary},
         }
@@ -2356,5 +2363,53 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
             **_hydrate_batch_status(manifest, nudge_pump=False),
             "cancelled_job_ids": cancelled_jids,
         }
+
+    @router.post("/api/v1/detect/score-exported-geojson")
+    def score_exported_geojson_files(payload: dict[str, Any]) -> dict[str, Any]:
+        """Compare actual exported polygons with separately hand-marked reference vectors."""
+        from ..detection_metrics import score_exported_geojson
+        paths = []
+        for key in ("reference_path", "prediction_path"):
+            value = str(payload.get(key) or "").strip()
+            if not value:
+                raise HTTPException(status_code=422, detail=f"{key} is required.")
+            if hosted_data_root is not None:
+                try:
+                    value = _constrain_hosted_input_path(value, hosted_data_root=hosted_data_root, upload_root=upload_root,
+                                                         app_home=app_home, label=key)
+                except (ValueError, OSError, PathBoundaryError) as exc:
+                    raise HTTPException(status_code=403, detail=str(exc)) from exc
+            paths.append(value)
+        try:
+            return score_exported_geojson(*paths, reference_crs=payload.get("reference_crs"), prediction_crs=payload.get("prediction_crs"))
+        except (ValueError, OSError, TypeError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.post("/api/v1/detect/{job_id}/reconcile-previous-scan")
+    def reconcile_detect_job_with_previous_scan(job_id: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Reconcile a completed multi-scan inference job against an earlier scan of the same site."""
+        from ..filesystem import PathBoundaryError, reject_linked_path_components, resolve_within_root
+        from ..multiscan_reconciliation import reconcile_job_with_previous_scan
+
+        body = payload if isinstance(payload, dict) else {}
+        prev_gj = str(body.get("previous_scan_geojson_path") or "").strip() or None
+        if prev_gj and hosted_data_root is not None:
+            try:
+                cand = Path(prev_gj).expanduser()
+                reject_linked_path_components(hosted_data_root, cand, label="previous_scan_geojson_path")
+                prev_gj = str(resolve_within_root(hosted_data_root, cand, label="previous_scan_geojson_path", must_exist=True))
+            except (PathBoundaryError, OSError, ValueError) as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+        try:
+            return reconcile_job_with_previous_scan(
+                store,
+                job_id,
+                mode_policy=str(body.get("mode") or body.get("previous_scan_reconciliation_mode") or "conservative_retain"),
+                previous_job_id=(str(body.get("previous_scan_job_id") or "").strip() or None),
+                previous_geojson_path=prev_gj,
+                persist=bool(body.get("persist", True)),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     return router

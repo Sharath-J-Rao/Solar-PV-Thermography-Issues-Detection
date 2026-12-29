@@ -1,3 +1,46 @@
+## [2.13.0.8] - cp0268 - Audit, final-map accuracy and operator guidance (2026-12-29)
+
+- Fixed release-blocking duplicate mergeReviewedCorpus in bundled JS and missing state in the adjacent VLM component; all embedded scripts now parse.
+- Corrected optional previous-scan chronology/status/job identity, class validation, same-class spatial matching, all-assets matching before retention, repeated-call ID safety. Unregistered raw frames cannot prove physical identity. Review Import includes explicit prior-scan compare/recheck and annotate-only actions.
+- GeoJSON QC uses spatial STRtree indices instead of quadratic feature-pair scans; generic token/cookie redaction and blocking QC flags corrected.
+- Batch accuracy aggregates pre-review polygon TP/FP/FN and class precision/recall/F1 across unique completed scored runs; observed confidence reliability bins report support and are diagnostic, not calibrated probabilities.
+- Review > Exports > Final GeoJSON accuracy check compares actual exported polygons with independently hand-marked GeoJSON in EPSG:6933 using the existing one-to-one same-class IoU 0.50 matcher. Both inputs support declared CRS, require valid canonical issue classes and prediction confidence, and exclude layout/rejected features. Both Batch and final reports downloadable; instructions explain complete annotations, unseen sites, no leakage and distinction from pre-review scoring.
+- Restored 30-minute successful detection upload expiry from requested earlier implementation, including owned raw ZIP inputs. Background minute checks preserve local originals, outputs, active/retryable jobs, in-progress uploads, shared/registered files and newer images; raw ZIP extraction caches not explicitly covered.
+- Added separate no-Torch CI fast-test job, all-module syntax/Node check script and active-source version bump utility; full training/runtime CI remains separate and unchanged.
+
+Verification: source Python 3.10 AST across all manifest Python files, production syntax and three bundled JS scripts passed. 23 targeted worker/retention/UI tests and 9 export tests passed; later field/upload/JS run 27 passed, one missing-defusedxml environment failure; rerun of field scorer excluding missing package 7 passed. Synthetic multi-asset temporal, idempotence, 999-feature indexed QC/redaction, actual final GeoJSON TP/FP/FN, aggregate/reliability and 30-minute raw archive/ortho cleanup passed. Windows raster dependency DLL and pyreadline cleanup warnings observed. No frozen tests altered; no full live CUDA/QGIS/host acceptance.
+
+Outstanding: true independently validated per-class probability calibrator and confidence application, opt-in class-weight adaptation with leakage-safe training data, quantitative VLM-versus-human outcome audit, full operator preset workflow, explicit native GIS export (WGS84 is supported, reproject in GIS), frontend source splitting/API-based suite migration, full line-by-line verification, Cloudflare/Caddy live acceptance, and automatic inference-start temporal option wiring (manual Review action available). User deferred QGIS/website/future phases; preserve that scope. Prior-scan unmatched issues require evidence/human review; no automatic assertion of resolved status without current evidence.
+
+# Checkpoint 267 - HelioRise v2.13.0.7 (2026-12-29)
+
+- **`CP0267-GEOJSON-QUALITY-ENGINE` (`AUD-19`):** Implemented `thermoai/geojson_quality.py` and wired into `build_inference_geojson` & `ExportService.export_geojson`.
+- **`CP0267-SOURCE-ZIP-RADIOMETRIC-TRACEABILITY`:** Implemented Images-ZIP member CRC32/relpath lineage + sensor/decoder provenance & honest uncalibrated reporting.
+- **`CP0267-OPTIONAL-MULTISCAN-RECONCILIATION-AND-TEMPORAL-EVAL`:** Implemented `thermoai/multiscan_reconciliation.py` across all 3 inference modes & all 3 policy modes + `evaluate_known_site_temporal_memory`.
+
+# Checkpoint 266 - HelioRise v2.13.0.6 (2026-12-29)
+
+- **`CP0266-REMOTE-HOST-BROWSER-AND-UPLOAD-UX`:** Fixed `browseProjectPath` `api()` call, added multi-root/local-drive Host Workstation browsing for remote Training & Detection, and added live progress % + asset-specific upload labels, toasts, and confirmation badges.
+
+# Checkpoint 265 - HelioRise v2.13.0.5 (2026-12-29)
+
+- **`CP0265-OPTION2-GPS-NEAREST-AND-MARKER-PARITY`:** Implemented `polygon_geometric_centroid`, `serialize_camera_pose_metadata`, metric/WGS84 geodesic GPS-nearest eligible raw-frame ranking, independent `H^-1` anchor projection, out-of-bounds rejection, and backward-compatible `raw_image_markers` metadata.
+
+# Checkpoint 264 - HelioRise v2.13.0.4 (2026-12-29)
+
+- **`CP0264-REMOTE-TUNNEL-UPLOADS`:** Fixed remote tunnel/proxy HTTPS `Origin` upload check, live Docker tunnel host allowlist, streaming 8 MiB client SHA-256, and full UI `Upload`/`Upload Folder` buttons across Detect & Make Dataset.
+
+# Checkpoint 263 - HelioRise v2.13.0.3 (2026-12-29)
+
+- **`CP0263-CODEBASE-DEDUPLICATION`:** Unified YAML parser, site-level splitter, `optional_finite_float`, atomic metrics writer, worker DB path jailer, and `sha256_file` usage (`0` structural AST duplicates >=6 lines).
+- **`CP0263-VLM-EVAL-PROMOTE-ROLLBACK`:** Implemented `evaluate_heldout_workspace`, `promote_trained_model` with multimodal image smoke test & prompt-only rejection, and `rollback_previous_model` in `VLMTrainingManager` + routes + VLM Studio UI.
+
+# Checkpoint 262 - HelioRise v2.13.0.2 (2026-12-29)
+
+- **`CP0262-UNIFIED-VLM-CORPUS`:** Unified multi-site local YOLO + reviewed positive VLM consolidation, raw-class SFT preservation & `consolidated_corpus_report.json`.
+- **`CP0262-HOSTED-LOCAL-STORAGE-TENANT`:** Fixed hosted local-root `tenant_allows_storage_uri` false 403 while keeping remote/cross-tenant paths fail-closed.
+- **`CP0262-AUD02-READINESS-PAGINATION` & `CP0262-CI-DOC-SYNC`:** Unlimited cursor-paged readiness scan and `docs/CANONICAL_DOCS_INDEX.md` CI gate alignment.
+
 # Checkpoint 260 - HelioRise v2.13.0.0 (2026-12-29)
 
 Three local corrections: local training input UI scope/payload; dataset manifest class-name mapping preserves source indices/names and avoids mislabelling; repeated dated scans group under one site, separate scan IDs and disjoint site-level validation. Preserved the newer GitHub README changes from 39a02938cbd8c63beac7660468f4071e096e5a27.

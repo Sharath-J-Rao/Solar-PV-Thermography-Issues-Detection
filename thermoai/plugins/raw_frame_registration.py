@@ -62,6 +62,62 @@ class ImageRegistration:
     reconstruction_image_count: int = 0
 
 
+def serialize_camera_pose_metadata(pose: CameraPose | None) -> dict[str, Any]:
+    """Serialize validated camera GPS/POS coordinates and provenance onto a registration row."""
+    if pose is None:
+        return {}
+    try:
+        cx = float(pose.x)
+        cy = float(pose.y)
+    except (TypeError, ValueError, OverflowError):
+        return {}
+    crs_str = str(pose.crs or "").strip()
+    if not (math.isfinite(cx) and math.isfinite(cy)) or not crs_str:
+        return {}
+    cz: float | None = None
+    if pose.z is not None:
+        try:
+            zv = float(pose.z)
+            if math.isfinite(zv):
+                cz = zv
+        except (TypeError, ValueError, OverflowError):
+            cz = None
+    src_raw = str(pose.source_file or "").strip()
+    src_low = src_raw.casefold()
+    if src_raw and not src_low.endswith((".jpg", ".jpeg", ".tif", ".tiff", ".png", ".bmp", ".webp", ".xmp")):
+        gps_src = "calibration_pos_sidecar"
+    elif src_low.endswith(".xmp"):
+        gps_src = "xmp_sidecar_or_packet"
+    else:
+        gps_src = "embedded_exif_xmp"
+
+    lon_val: float | None = None
+    lat_val: float | None = None
+    crs_up = crs_str.upper()
+    if crs_up in {"EPSG:4326", "WGS84", "CRS84", "OGC:CRS84"}:
+        if -180.0 <= cx <= 180.0 and -90.0 <= cy <= 90.0 and not (abs(cx) < 1e-9 and abs(cy) < 1e-9):
+            lon_val, lat_val = cx, cy
+    else:
+        try:
+            tr = _cached_transformer(crs_str, "EPSG:4326")
+            tx, ty = tr.transform(cx, cy)
+            tx_f, ty_f = float(tx), float(ty)
+            if math.isfinite(tx_f) and math.isfinite(ty_f) and -180.0 <= tx_f <= 180.0 and -90.0 <= ty_f <= 90.0 and not (abs(tx_f) < 1e-9 and abs(ty_f) < 1e-9):
+                lon_val, lat_val = tx_f, ty_f
+        except Exception:
+            lon_val, lat_val = None, None
+
+    return {
+        "camera_x": cx,
+        "camera_y": cy,
+        "camera_z": cz,
+        "camera_crs": crs_str,
+        "camera_lon": lon_val,
+        "camera_lat": lat_val,
+        "gps_position_source": gps_src,
+    }
+
+
 def _norm(value: Any) -> str:
     return re.sub(r"[^a-z0-9]+", "", str(value or "").strip().casefold())
 

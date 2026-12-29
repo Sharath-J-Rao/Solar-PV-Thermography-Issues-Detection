@@ -439,7 +439,24 @@ def build_inference_geojson(
                     "class_name": str(class_info["name"]),
                     "model_class_name": str(class_info["name"]),
                     # Preserve original class separately from the final reviewed taxonomy.
-                    **{key: detection[key] for key in ("raw_yolo_class_index", "raw_yolo_class_name", "module_technology", "vlm_site_reference_ids") if key in detection},
+                    **{
+                        key: detection[key]
+                        for key in (
+                            "raw_yolo_class_index",
+                            "raw_yolo_class_name",
+                            "module_technology",
+                            "vlm_site_reference_ids",
+                            "site_id",
+                            "scan_id",
+                            "radiometric_traceability",
+                            "reconciliation_state",
+                            "prior_scan_id",
+                            "prior_job_id",
+                            "prior_detection_id",
+                            "delta_t_change_c",
+                        )
+                        if key in detection and detection[key] is not None
+                    },
                     "model_index": class_index,
                     "class_display_name": inference_display_name(class_info),
                     "confidence": confidence,
@@ -604,7 +621,12 @@ def build_inference_geojson(
         raise ExportError("GeoJSON profile does not match the loaded canonical 41-class taxonomy.")
     if metadata_payload.get("crs") != "EPSG:4326":
         raise ExportError("GeoJSON coordinates must be exported as EPSG:4326.")
-    return {"type": "FeatureCollection", "metadata": metadata_payload, "features": features}
+    from .geojson_quality import run_geojson_quality_engine
+    return run_geojson_quality_engine(
+        {"type": "FeatureCollection", "metadata": metadata_payload, "features": features},
+        class_map=cmap,
+        error_cls=ExportError,
+    )
 
 
 
@@ -656,8 +678,8 @@ def render_single_issue_marked_jpeg(
         if isinstance(mk, (list, tuple)) and len(mk) >= 2 and all(math.isfinite(float(v)) for v in mk[:2]):
             ax, ay = float(mk[0]), float(mk[1])
         elif len(pts) >= 3:
-            ax = sum(p[0] for p in pts) / len(pts)
-            ay = sum(p[1] for p in pts) / len(pts)
+            from .obb import polygon_geometric_centroid
+            ax, ay = polygon_geometric_centroid(pts)
         else:
             ax, ay = img_w * 0.5, img_h * 0.5
         ax = max(2.0, min(float(max(2, img_w - 2)), ax))
@@ -2132,22 +2154,27 @@ class ExportService:
                 }
             )
 
-        payload: dict[str, Any] = {
-            "type": "FeatureCollection",
-            "metadata": {
-                "schema_version": "1.0.0",
-                "geojson_crs": "EPSG:4326",
-                "orthomosaic_crs": str(crs),
-                "run_id": "",
-                "profile": self.class_map.profile,
-                "crs": "EPSG:4326",
-                "model_hash": None,
-                "class_map_hash": self.class_map.hash,
-                "runtime_provider": None,
-                "measurement_policy": "Temperature fields remain null unless a validated sensor calibration adapter supplies calibrated measurements.",
+        from .geojson_quality import run_geojson_quality_engine
+        payload: dict[str, Any] = run_geojson_quality_engine(
+            {
+                "type": "FeatureCollection",
+                "metadata": {
+                    "schema_version": "1.0.0",
+                    "geojson_crs": "EPSG:4326",
+                    "orthomosaic_crs": str(crs),
+                    "run_id": "",
+                    "profile": self.class_map.profile,
+                    "crs": "EPSG:4326",
+                    "model_hash": None,
+                    "class_map_hash": self.class_map.hash,
+                    "runtime_provider": None,
+                    "measurement_policy": "Temperature fields remain null unless a validated sensor calibration adapter supplies calibrated measurements.",
+                },
+                "features": features,
             },
-            "features": features,
-        }
+            class_map=self.class_map,
+            error_cls=ExportError,
+        )
         out_str: str | None = None
         if output_path is not None:
             p = Path(output_path)

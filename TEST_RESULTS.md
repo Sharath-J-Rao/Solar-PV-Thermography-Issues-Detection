@@ -1,3 +1,59 @@
+## [2.13.0.8] - cp0268 - Audit, final-map accuracy and operator guidance (2026-12-29)
+
+- Fixed release-blocking duplicate mergeReviewedCorpus in bundled JS and missing state in the adjacent VLM component; all embedded scripts now parse.
+- Corrected optional previous-scan chronology/status/job identity, class validation, same-class spatial matching, all-assets matching before retention, repeated-call ID safety. Unregistered raw frames cannot prove physical identity. Review Import includes explicit prior-scan compare/recheck and annotate-only actions.
+- GeoJSON QC uses spatial STRtree indices instead of quadratic feature-pair scans; generic token/cookie redaction and blocking QC flags corrected.
+- Batch accuracy aggregates pre-review polygon TP/FP/FN and class precision/recall/F1 across unique completed scored runs; observed confidence reliability bins report support and are diagnostic, not calibrated probabilities.
+- Review > Exports > Final GeoJSON accuracy check compares actual exported polygons with independently hand-marked GeoJSON in EPSG:6933 using the existing one-to-one same-class IoU 0.50 matcher. Both inputs support declared CRS, require valid canonical issue classes and prediction confidence, and exclude layout/rejected features. Both Batch and final reports downloadable; instructions explain complete annotations, unseen sites, no leakage and distinction from pre-review scoring.
+- Restored 30-minute successful detection upload expiry from requested earlier implementation, including owned raw ZIP inputs. Background minute checks preserve local originals, outputs, active/retryable jobs, in-progress uploads, shared/registered files and newer images; raw ZIP extraction caches not explicitly covered.
+- Added separate no-Torch CI fast-test job, all-module syntax/Node check script and active-source version bump utility; full training/runtime CI remains separate and unchanged.
+
+Verification: source Python 3.10 AST across all manifest Python files, production syntax and three bundled JS scripts passed. 23 targeted worker/retention/UI tests and 9 export tests passed; later field/upload/JS run 27 passed, one missing-defusedxml environment failure; rerun of field scorer excluding missing package 7 passed. Synthetic multi-asset temporal, idempotence, 999-feature indexed QC/redaction, actual final GeoJSON TP/FP/FN, aggregate/reliability and 30-minute raw archive/ortho cleanup passed. Windows raster dependency DLL and pyreadline cleanup warnings observed. No frozen tests altered; no full live CUDA/QGIS/host acceptance.
+
+Outstanding: true independently validated per-class probability calibrator and confidence application, opt-in class-weight adaptation with leakage-safe training data, quantitative VLM-versus-human outcome audit, full operator preset workflow, explicit native GIS export (WGS84 is supported, reproject in GIS), frontend source splitting/API-based suite migration, full line-by-line verification, Cloudflare/Caddy live acceptance, and automatic inference-start temporal option wiring (manual Review action available). User deferred QGIS/website/future phases; preserve that scope. Prior-scan unmatched issues require evidence/human review; no automatic assertion of resolved status without current evidence.
+
+## [2.13.0.7] — 2026-12-29 (`cp0267`) — Permitted Verification Matrix (`tests/` Frozen)
+- **Python 3.10 AST + `symtable` + undefined-symbol check:** PASS across all 436 `.py` files.
+- **AST structural duplicate scan (>=6 lines across all 162 production `.py` files):** PASS (`0` duplicates).
+- **CI Release Doc-Sync, Cyclomatic Complexity ceilings (7/7 hotspots), CSS token gate & `run_preflight(skip_pip_check=True)`:** PASS.
+- **Isolated synthetic quicktests (outside `tests/`):** PASS — verified GeoJSON Quality Engine (rotated/skewed affine transform, same-class duplicate suppression, cross-class overlap preservation + QC flagging, signed-URL & Bearer-token redaction, self-intersection rejection, Draft 2020-12 schema structural compliance), source-ZIP Sentera 16-bit Centi-Kelvin vs colorized RGB JPEG radiometric traceability (zero fabricated Celsius), known-site temporal evaluation across repeated dated scans, and optional multi-scan previous-vector reconciliation across all 3 inference modes (`orthomosaic_only`, `orthomosaic_with_raw_fallback`, `standalone_thermal_batch`) and all 3 policy modes (`conservative_retain`, `annotate_only`, `verified_only_retain`) + single-scan no-op safety.
+- **Not run:** repository `pytest` suite (`274` files untouched), live 24 GB CUDA GPU inference, and live QGIS `v2.8.6` Desktop client round-trip (`qgis_plugin_v2.8.6.zip` not yet attached in chat).
+
+## [2.13.0.6] — 2026-12-29 (`cp0266`) — Permitted Verification Matrix (`tests/` Frozen)
+- **Python 3.10 AST + `symtable` + undefined-symbol check:** PASS across all 434 `.py` files.
+- **AST structural duplicate scan (>=6 lines across all 160 production `.py` files):** PASS (`0` duplicates).
+- **Frozen CSS class-token parity gate (`index.html` `<style>` vs JS `className`):** PASS (`0` missing CSS tokens).
+- **Isolated synthetic quicktests:** PASS — verified RBAC (`viewer`/`reviewer` denied, `operator`/`admin` allowed on `/api/v1/workspace/browse` & `/api/v1/hosted/files`) and `run_preflight(skip_pip_check=True)`.
+- **Not run:** repository `pytest` suite (`274` files untouched) and live Windows multi-drive GUI click-through.
+
+## [2.13.0.5] — 2026-12-29 (`cp0265`) — Permitted Verification Matrix (`tests/` Frozen)
+- **Python 3.10 AST + `symtable` + undefined-symbol check:** PASS across all 434 `.py` files.
+- **AST structural duplicate scan (>=6 lines across all 160 production `.py` files):** PASS (`0` duplicates).
+- **Zero-omission contract parity, CI Doc-Sync, CI CC ceilings & `run_preflight(skip_pip_check=True)`:** PASS.
+- **Isolated non-suite synthetic quicktests (outside `tests/`):** PASS — verified shoelace `polygon_geometric_centroid` vs skewed/trapezoid vertex mean at UTM scale, perspective `H^-1` independent anchor vs polygon projection, UTM metric & WGS84 geodesic GPS-nearest ranking matching manual `numpy.linalg.norm` nearest-frame order (even when a farther frame is in `preferred_image_names`), invalid/unanchored homography rejection despite closer GPS, out-of-bounds anchor rejection, missing/partial GPS & local-CRS deterministic `registration_fallback`, `HR-79` edge-of-frame fallback honesty (`inside_support_hull=False`), and full-frame `render_single_issue_marked_jpeg(crop_to_strip=False)` exact pixel dimension & marker alignment.
+- **Not run:** repository `pytest` suite (`274` files untouched), live CUDA GPU inference, and live QGIS Desktop client acceptance.
+
+## [2.13.0.4] — 2026-12-29 (`cp0264`) — Permitted Verification Matrix (`tests/` Frozen)
+- **Python 3.10 AST + `symtable` + undefined-symbol check:** PASS across all 434 `.py` files.
+- **AST structural duplicate scan (>=6 lines across all 160 production `.py` files):** PASS (`0` duplicates).
+- **Zero-omission contract parity, CI Doc-Sync, CI CC ceilings & `run_preflight(skip_pip_check=True)`:** PASS.
+- **Not run:** repository `pytest` suite (`274` files untouched), live CUDA training, and live Cloudflare internet edge probe.
+
+## [2.13.0.3] — 2026-12-29 (`cp0263`) — Permitted Verification Matrix (`tests/` Frozen)
+- **Python 3.10 AST + `symtable` compilation:** PASS across all 434 `.py` files.
+- **AST structural duplicate scan (>=6 lines across all 160 production `.py` files):** PASS (`0` duplicates).
+- **Zero-omission contract check (routes, MCP tools, settings keys, 41-class taxonomy):** PASS.
+- **CI Release Doc-Sync & Cyclomatic Complexity Gates:** PASS across all 7 tracked hotspots.
+- **Isolated non-suite synthetic quicktests (outside `tests/`):** PASS — verified deduplicated `parse_dataset_yaml_text` / `_parse_minimal_dataset_yaml`, `optional_finite_float`, `training_live_metrics._atomic_write_json`, `resolve_jailed_worker_database_paths`, held-out unseen-site VLM evaluation gate (pass & fail), prompt-only wrapper promotion refusal, fine-tuned VLM promotion with real multimodal image smoke-test pass & failure rollback isolation, 1-click `rollback_previous_model()`, zero YOLO weight interference, and `run_preflight(skip_pip_check=True)`.
+- **Not run:** repository `pytest` suite (`274` files untouched), live 24 GB CUDA LoRA fine-tuning, live `ollama` CLI binary execution, and live QGIS desktop client round-trip.
+
+## [2.13.0.2] — 2026-12-29 (`cp0262`) — Permitted Verification Matrix (`tests/` Frozen)
+- **Python 3.10 AST + `symtable` compilation:** PASS across all 435 Python modules.
+- **Inline JS syntax/delimiter balance (`thermoai/web/index.html`):** PASS.
+- **CI Release Doc-Sync & Cyclomatic Complexity Gates:** PASS across all 7 tracked hotspots.
+- **Isolated non-suite synthetic quicktests (outside `tests/`):** PASS — verified 10-case `tenant_allows_storage_uri` matrix, unified 3-site (4-scan) VLM workspace merge, zero cross-source site split leakage, pre-consolidation `raw_yolo_class_index` preservation, `consolidated_corpus_report.json` Section 7.2 totals, legacy `positive_only=False` compatibility, `run_preflight(skip_pip_check=True)`, and unlimited cursor-paged readiness scan.
+- **Not run (prohibited by Section 19 freeze or target-host hardware unavailable):** repository `pytest` suite (`274` files untouched), live 24 GB CUDA LoRA fine-tuning, Ollama binary execution, and live QGIS desktop client round-trip.
+
 ## [2.13.0.1] — 2026-12-29 (`cp0261`) — Audit fixes
 - **`thermoai/web/index.html`:** replaced undefined `text-muted-foreground` class with the defined `--text-muted` token.
 - **`pyproject.toml`:** `image` extra now pins Pillow by Python version (`<3.11` → 12.x, `>=3.11` → 13.x) as the startup contract requires.

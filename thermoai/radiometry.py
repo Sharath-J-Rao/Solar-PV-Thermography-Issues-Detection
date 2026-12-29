@@ -771,12 +771,106 @@ def _find_nearest_healthy_module_temp(
     return round(ref_val, 2), "panel_band_p20_fallback"
 
 
+def inspect_radiometric_source_provenance(
+    image_path: str | Path,
+    *,
+    calibrated: bool,
+    dji_irp_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Inspect sensor vendor/model, capture timestamp, calibration decoder, and Images-ZIP archive lineage."""
+    from .inference_paths import resolve_extracted_archive_member_lineage
+
+    p = Path(image_path)
+    suffix = p.suffix.lower()
+    make_s = ""
+    model_s = ""
+    captured_at: str | None = None
+    has_dji_xmp = False
+    has_flir_app1 = False
+
+    if p.is_file():
+        try:
+            from PIL import Image as _PilImg
+            with _PilImg.open(p) as im:
+                exif = im.getexif()
+                if exif:
+                    make_s = str(exif.get(271) or "").strip().rstrip("\x00")
+                    model_s = str(exif.get(272) or "").strip().rstrip("\x00")
+                    dt_raw = str(exif.get(36867) or exif.get(306) or "").strip().rstrip("\x00")
+                    if dt_raw:
+                        captured_at = dt_raw
+                raw_xmp = im.info.get("XML:com.adobe.xmp") or im.info.get("xmp") or ""
+                if isinstance(raw_xmp, (bytes, bytearray)):
+                    raw_xmp = raw_xmp.decode("utf-8", errors="ignore")
+                if "drone-dji" in str(raw_xmp).casefold():
+                    has_dji_xmp = True
+            if suffix in {".jpg", ".jpeg"}:
+                with p.open("rb") as fh:
+                    head_b = fh.read(65536)
+                if b"FLIR\x00" in head_b:
+                    has_flir_app1 = True
+                if b"drone-dji" in head_b.lower():
+                    has_dji_xmp = True
+        except Exception:
+            pass
+
+    vendor = make_s
+    if not vendor:
+        comb = f"{make_s} {model_s} {p.name}".casefold()
+        if has_flir_app1 or "flir" in comb:
+            vendor = "FLIR"
+        elif has_dji_xmp or "dji" in comb or "m3t" in comb or "m30t" in comb or "h20t" in comb or "h30t" in comb or "m2ea" in comb:
+            vendor = "DJI"
+        elif "sentera" in comb:
+            vendor = "Sentera"
+
+    cal_source: str | None = None
+    uncal_reason: str | None = None
+    if calibrated:
+        if suffix in {".tif", ".tiff", ".btf"}:
+            cal_source = "sentera_6x_centikelvin_tiff" if "sentera" in f"{vendor} {model_s}".casefold() else "radiometric_thermal_tiff"
+        elif suffix in {".fff", ".seq"} or has_flir_app1:
+            cal_source = "flir_fff_planck_or_tlinear"
+        elif suffix in {".jpg", ".jpeg"}:
+            cal_source = "dji_thermal_sdk_irp" if (has_dji_xmp or vendor.upper() == "DJI" or _find_dji_irp_executable(dji_irp_path) is not None) else "radiometric_rjpeg"
+        else:
+            cal_source = "radiometric_sensor_decoder"
+    else:
+        if suffix in {".jpg", ".jpeg"}:
+            if (has_dji_xmp or vendor.upper() == "DJI") and _find_dji_irp_executable(dji_irp_path) is None:
+                uncal_reason = "dji_rjpeg_sdk_unavailable"
+            else:
+                uncal_reason = "non_radiometric_colorized_or_rgb_jpeg"
+        elif suffix in {".png", ".bmp", ".webp"}:
+            uncal_reason = "non_radiometric_display_image"
+        elif suffix in {".tif", ".tiff", ".btf"}:
+            uncal_reason = "uncalibrated_raw_dn_or_rgb_tiff"
+        else:
+            uncal_reason = "unsupported_or_missing_radiometric_signal"
+
+    arch_meta = resolve_extracted_archive_member_lineage(p)
+    return {
+        "temperature_unit": "C",
+        "calibrated": bool(calibrated),
+        "calibration_source": cal_source,
+        "uncalibrated_reason": uncal_reason,
+        "sensor_vendor": vendor or None,
+        "sensor_model": model_s or None,
+        "capture_timestamp": captured_at,
+        "source_image": p.name,
+        "source_archive_name": arch_meta.get("source_archive_name") or None,
+        "source_archive_member": arch_meta.get("source_archive_member") or None,
+        "source_member_crc32": arch_meta.get("source_member_crc32") or None,
+    }
+
+
 def measure_raw_frame_temperatures(
     image_path: str | Path,
     detections: list | tuple,
     *,
     dji_irp_path: str | Path | None = None,
     ring_px: int = 30,
+    include_traceability: bool = False,
 ) -> list[dict[str, object]]:
     """Extract corner-free, ground-free, glare-filtered temperatures per issue.
 
@@ -809,8 +903,21 @@ def measure_raw_frame_temperatures(
 
     extracted = extract_celsius_map(image_path, dji_irp_path=dji_irp_path)
     if extracted is None:
+        uncal_prov = (
+            inspect_radiometric_source_provenance(image_path, calibrated=False, dji_irp_path=dji_irp_path)
+            if include_traceability else None
+        )
         return [
-            mechanical_zero_measurement() if is_mechanical_zero_class(c_idx, c_name) else {}
+            mechanical_zero_measurement()
+            if is_mechanical_zero_class(c_idx, c_name)
+            else (
+                {
+                    "measurement_state": "unavailable",
+                    "measurement_quality": str((uncal_prov or {}).get("uncalibrated_reason") or "unavailable"),
+                    "radiometric_traceability": dict(uncal_prov),
+                }
+                if uncal_prov is not None else {}
+            )
             for c_idx, c_name, _ in det_meta
         ]
     celsius_map, state = extracted
@@ -899,7 +1006,11 @@ def measure_raw_frame_temperatures(
         delta_val = round(final_max - final_min, 2)
         qual = f"{peer_quality}_glare_filtered" if glare_filtered else peer_quality
 
-        results.append({
+        cal_prov = (
+            inspect_radiometric_source_provenance(image_path, calibrated=True, dji_irp_path=dji_irp_path)
+            if include_traceability else None
+        )
+        row_out: dict[str, object] = {
             "t_max_c": round(final_max, 2),
             "t_min_c": round(final_min, 2),
             "t_mean_c": t_mean,
@@ -908,7 +1019,15 @@ def measure_raw_frame_temperatures(
             "delta_t_c": delta_val,
             "measurement_state": state,
             "measurement_quality": qual,
-        })
+        }
+        if cal_prov is not None:
+            px_cx = round(float(spoly[:, 0].mean()), 2)
+            px_cy = round(float(spoly[:, 1].mean()), 2)
+            row_out["radiometric_traceability"] = {
+                **cal_prov,
+                "thermal_pixel_xy": [px_cx, px_cy],
+            }
+        results.append(row_out)
     return results
 
 
@@ -968,6 +1087,22 @@ def reconcile_multiframe_glare_temperatures(
     chosen["t_ref_c"] = avg_min
     chosen["delta_t_c"] = round(med_max - avg_min, 2)
     chosen["measurement_quality"] = f"{high_m.get('measurement_quality', 'valid')}_multiview_verified"
+    if isinstance(chosen.get("radiometric_traceability"), dict):
+        sampled_frames = []
+        for vm in ordered:
+            rt = vm.get("radiometric_traceability")
+            if isinstance(rt, dict) and rt.get("source_image"):
+                sampled_frames.append({
+                    "source_image": rt.get("source_image"),
+                    "source_archive_member": rt.get("source_archive_member"),
+                    "t_max_c": vm.get("t_max_c"),
+                    "delta_t_c": vm.get("delta_t_c"),
+                })
+        chosen["radiometric_traceability"] = {
+            **dict(chosen["radiometric_traceability"]),
+            "reconciled_view_count": len(ordered),
+            "sampled_raw_frames": sampled_frames,
+        }
     return chosen
 
 

@@ -412,6 +412,10 @@ class DetectRequest(BaseModel):
     enable_yoloe_pass2: bool = False
     enable_legacy_heuristic_pass2: bool = False
     yoloe_weights_path: str | None = Field(default=None, max_length=2048)
+    reconcile_previous_scan: bool = False
+    previous_scan_reconciliation_mode: Literal["conservative_retain", "annotate_only", "verified_only_retain"] = "conservative_retain"
+    previous_scan_job_id: str | None = Field(default=None, max_length=128)
+    previous_scan_geojson_path: str | None = Field(default=None, max_length=2048)
 
 
 class GeoJSONDetectionInput(BaseModel):
@@ -471,6 +475,7 @@ class VLMTrainConfigRequest(BaseModel):
     include_needs_review: bool = False
     positive_only: bool = True
     local_yolo_dataset_path: str | None = Field(default=None, max_length=4096)
+    merge_reviewed_corpus: bool = True
     base_model: str = Field(default="Qwen/Qwen3-VL-8B-Instruct", min_length=2, max_length=512)
     template: str = Field(default="qwen3_vl", min_length=2, max_length=64)
     lora_backend: Literal["auto", "llamafactory", "unsloth"] = "auto"
