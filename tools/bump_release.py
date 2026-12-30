@@ -10,7 +10,7 @@ parser.add_argument("version")
 parser.add_argument("--apply", action="store_true", help="Write confirmed active version updates")
 args = parser.parse_args()
 if not re.fullmatch(r"\d+\.\d+\.\d+\.\d+", args.version):
-    parser.error("Use a four-part version, e.g. 2.13.0.11")
+    parser.error("Use a four-part version, e.g. 2.13.0.12")
 state = json.loads((ROOT / "PROJECT_STATE.json").read_text(encoding="utf-8"))
 old = state["version"]
 new = args.version
@@ -19,7 +19,7 @@ manifest = json.loads((ROOT / "FILE_MANIFEST.json").read_text(encoding="utf-8"))
 for entry in manifest["files"]:
     path = ROOT / entry["path"]
     relative = path.relative_to(ROOT)
-    if relative.parts[0] in {"tests", "docs", "reference"} or path.suffix not in {".py", ".bat", ".ps1", ".toml"}:
+    if relative.parts[0] in {"tests", "docs", "reference"} or (path.suffix not in {".py", ".bat", ".ps1", ".toml"} and relative.as_posix() != "README.md"):
         continue
     data = path.read_bytes()
     if old.encode() in data:

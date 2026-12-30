@@ -161,10 +161,12 @@ def test_cuda_profile_is_optional_and_does_not_install_tensorrt():
 
     root = Path(__file__).resolve().parents[1]
     pyproject = (root / "pyproject.toml").read_text(encoding="utf-8")
-    installer = (root / "Install_ONNX_CUDA_Components.bat").read_text(encoding="utf-8")
+    wrapper = (root / "Install_ONNX_CUDA_Components.bat").read_text(encoding="utf-8")
+    installer = (root / "Install_Component.ps1").read_text(encoding="utf-8")
 
     assert 'cuda = ["onnxruntime-gpu>=1.17"]' in pyproject
-    assert "[cuda]" in installer
+    assert '-Component "OnnxCuda"' in wrapper and "Install_Component.ps1" in wrapper
+    assert "Extra = 'cuda'" in installer
     assert "CUDAExecutionProvider" in installer
     assert "TensorRT is NOT installed" in installer
     cuda_extra = next(line for line in pyproject.splitlines() if line.startswith("cuda ="))

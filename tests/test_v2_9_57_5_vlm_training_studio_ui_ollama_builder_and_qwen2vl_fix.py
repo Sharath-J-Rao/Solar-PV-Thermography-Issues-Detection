@@ -69,6 +69,7 @@ def test_vlm_training_manager_stages_full_qwen2vl_qlora_workspace_and_normalizes
     }
     store.persist_inference_result(jid, {"module_type": "crystalline_silicon", "assets": [asset_doc]})
     store.update_job(jid, status="completed", phase="completed", result={"module_type": "crystalline_silicon", "assets": [asset_doc]})
+    store.review_detection("d-pos", {"status": "confirmed", "notes": "Human verified hotspot"})
 
     mgr = VLMTrainingManager(store=store, app_home=app_home)
     status = mgr.get_status(project_id=pid)
@@ -95,7 +96,8 @@ def test_vlm_training_manager_stages_full_qwen2vl_qlora_workspace_and_normalizes
         "learning_rate": 1e-4,
         "num_train_epochs": 4.0,
     })
-    assert staged["sample_count"] == 2
+    # DECISION-03 (AUD-01): default positive_only=True exports strictly human-approved positive crops (1 of 2)
+    assert staged["sample_count"] == 1
     assert staged["template"] == "qwen2_vl"
     train_yaml = Path(staged["train_yaml_path"]).read_text(encoding="utf-8")
     assert 'template: "qwen2_vl"' in train_yaml

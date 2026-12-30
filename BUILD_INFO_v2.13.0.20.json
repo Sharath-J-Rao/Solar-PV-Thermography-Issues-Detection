@@ -1,0 +1,9 @@
+{
+  "version": "2.13.0.20",
+  "checkpoint": "cp0282-sensehawk-calibration-audit",
+  "display_name": "HelioRise \u2014 Solar PV Thermography Workstation",
+  "package_scope": "Checkpoint 282: mission and calibration integration audit. Scoped duplicate-job reuse by authenticated operator and mission; jailed hosted calibration paths; verified signed TXT transfer into Pix4D camera-position reader; original intrinsics preserved, not interpreted as camera positions. Real GPU/SenseHawk site acceptance remains necessary.",
+  "built_utc": "2026-12-30T02:37:58.504340+00:00",
+  "parent_archive": "HelioRise_v2.13.0.20_cp0281_sensehawk.zip",
+  "parent_sha256": "3f437f585006866799b952a92a9126b1255bd5675c6fa6e54ef658039af5903a"
+}

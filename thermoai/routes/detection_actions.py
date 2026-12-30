@@ -27,12 +27,7 @@ from ..store import SQLiteStore, StoreError
 try:
     from fastapi import APIRouter, HTTPException
 except ImportError:  # pragma: no cover - headless worker/test fallback
-    APIRouter = Any  # type: ignore[misc,assignment]
-    class HTTPException(Exception):  # type: ignore[no-redef]
-        def __init__(self, status_code: int, detail: str = "") -> None:
-            super().__init__(detail)
-            self.status_code = status_code
-            self.detail = detail
+    from ._headless import HeadlessAPIRouter as APIRouter, HeadlessHTTPException as HTTPException  # type: ignore[assignment,misc]
 
 
 def _batch_reuse_key(model_digest, request, comparison, taxonomy):
@@ -2411,5 +2406,223 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.get("/api/v1/detect/batch-feedback")
+    def get_detect_batch_feedback(project_id: str | None = None) -> dict[str, Any]:
+        """Return persistent Batch Process accuracy feedback, weak-class repeat boosts, and confidence calibration."""
+        from ..batch_feedback import get_batch_feedback_snapshot
+        pid = str(project_id or "").strip() or str((store.ensure_default_project() or {}).get("id") or "default")
+        return get_batch_feedback_snapshot(app_home, pid)
+
+    @router.post("/api/v1/detect/batch-feedback/reset")
+    def reset_detect_batch_feedback(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Reset persisted Batch Process accuracy feedback and confidence calibration for a new model cycle."""
+        from ..batch_feedback import reset_batch_feedback
+        body = payload if isinstance(payload, dict) else {}
+        pid = str(body.get("project_id") or "").strip() or str((store.ensure_default_project() or {}).get("id") or "default")
+        return reset_batch_feedback(app_home, pid)
+
+    @router.post("/api/v1/detect/{job_id}/discover-missing-modules")
+    def discover_job_missing_modules(job_id: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """AUD-16: Discover candidate missing-module layout gaps gated on a supplied module footprint layer."""
+        from ..module_association import ModuleAssociationError, discover_missing_module_gaps, load_module_catalog
+
+        body = payload if isinstance(payload, dict) else {}
+        job = store.get_job(job_id)
+        if job is None or job.get("kind") != "inference":
+            raise HTTPException(status_code=404, detail="Inference job not found.")
+        if job.get("status") != "completed" or not isinstance(job.get("result"), dict):
+            raise HTTPException(status_code=409, detail="Missing-module discovery requires a completed inference job.")
+        res_doc = job["result"]
+        req_doc = job.get("request") if isinstance(job.get("request"), dict) else {}
+        fp_path = str(body.get("module_footprints_path") or req_doc.get("module_footprints_path") or "").strip()
+        if not fp_path:
+            raise HTTPException(status_code=422, detail="module_footprints_path is required to gate layout-gap missing-module discovery.")
+        if hosted_data_root is not None:
+            try:
+                fp_path = _constrain_hosted_input_path(
+                    fp_path, hosted_data_root=hosted_data_root, upload_root=upload_root,
+                    app_home=app_home, label="module_footprints_path",
+                ) or fp_path
+            except (ValueError, OSError, PathBoundaryError) as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+        ortho_asset = next(
+            (a for a in (res_doc.get("assets") or []) if isinstance(a, dict) and a.get("coordinate_space") == "georeferenced" and a.get("asset_path")),
+            None,
+        )
+        if ortho_asset is None:
+            raise HTTPException(status_code=422, detail="No georeferenced orthomosaic asset found on this job.")
+        ortho_crs = str(ortho_asset.get("crs_wkt") or ortho_asset.get("crs") or "").strip()
+        if not ortho_crs:
+            raise HTTPException(status_code=422, detail="Orthomosaic asset lacks CRS metadata.")
+
+        run_id = str(job.get("run_id") or "")
+        existing_dets = store.list_detections(run_id, include_retired=False, include_excluded=False) if run_id else []
+        try:
+            catalog = load_module_catalog(fp_path, ortho_crs)
+            discovery = discover_missing_module_gaps(
+                str(ortho_asset["asset_path"]),
+                catalog,
+                existing_detections=existing_dets,
+                zscore_threshold=float(body.get("zscore_threshold") or 2.2),
+                max_candidates=min(2000, max(1, int(body.get("max_candidates") or 500))),
+            )
+        except (ModuleAssociationError, OSError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        persisted_count = 0
+        if bool(body.get("persist", False)) and run_id and discovery.get("candidates"):
+            existing_ids = {str(d.get("id") or "") for d in existing_dets}
+            new_rows = [c for c in discovery["candidates"] if str(c.get("id") or "") not in existing_ids]
+            if new_rows:
+                updated_res = json.loads(json.dumps(res_doc))
+                target_asset = next(
+                    (
+                        a for a in (updated_res.get("assets") or [])
+                        if isinstance(a, dict)
+                        and a.get("coordinate_space") == "georeferenced"
+                        and str(a.get("asset_path") or "") == str(ortho_asset["asset_path"])
+                    ),
+                    None,
+                )
+                if target_asset is not None:
+                    cur_dets = list(target_asset.get("detections") or [])
+                    cur_ids = {str(d.get("id") or "") for d in cur_dets if isinstance(d, dict)}
+                    to_append = [c for c in new_rows if str(c.get("id") or "") not in cur_ids]
+                    if to_append:
+                        cur_dets.extend(to_append)
+                        target_asset["detections"] = cur_dets
+                        target_asset["detection_count"] = len(cur_dets)
+                        updated_res["detection_count"] = sum(
+                            len(a.get("detections") or [])
+                            for a in (updated_res.get("assets") or [])
+                            if isinstance(a, dict) and not a.get("detail_only")
+                        )
+                        store.persist_inference_result(job_id, updated_res)
+                        store.update_job(job_id, result=updated_res)
+                        persisted_count = len(to_append)
+        return {**discovery, "job_id": job_id, "persisted_count": persisted_count}
+
+    @router.post("/api/v1/detect/{job_id}/resume", status_code=202)
+    def resume_interrupted_detect_job(job_id: str) -> dict[str, Any]:
+        """AUD-21: Idempotently re-queue an interrupted, cancelled, or failed inference job."""
+        job = store.get_job(job_id)
+        if job is None or job.get("kind") != "inference":
+            raise HTTPException(status_code=404, detail="Inference job not found.")
+        cur_status = str(job.get("status") or "").lower()
+        if cur_status in {"queued", "running"}:
+            return {"ok": True, "already_active": True, "job_id": job_id, "resumed_job_id": job_id, "status": cur_status}
+        if cur_status == "completed":
+            raise HTTPException(status_code=409, detail="Inference job already completed; resume is only for interrupted/failed/cancelled jobs.")
+        req_doc = job.get("request") if isinstance(job.get("request"), dict) else {}
+        if not req_doc:
+            raise HTTPException(status_code=422, detail="Original inference request payload is unavailable for resume.")
+
+        project_id = str(job.get("project_id") or (store.ensure_default_project() or {}).get("id") or "default")
+        # Idempotency check: if an active resumed child job already exists, return it instead of duplicating work.
+        try:
+            recent = store.list_jobs(project_id, limit=100) if hasattr(store, "list_jobs") else []
+            for rj in recent:
+                if str(rj.get("kind") or "") == "inference" and str(rj.get("status") or "").lower() in {"queued", "running"}:
+                    rj_req = rj.get("request") if isinstance(rj.get("request"), dict) else {}
+                    if str(rj_req.get("resumed_from_job_id") or "") == job_id:
+                        return {
+                            "ok": True,
+                            "already_active": True,
+                            "job_id": job_id,
+                            "resumed_job_id": str(rj.get("job_id") or rj.get("id") or ""),
+                            "status": str(rj.get("status") or "queued"),
+                        }
+        except Exception:
+            logging.getLogger(__name__).debug("Non-fatal active-resume scan skip", exc_info=True)
+
+        run_cfg = {**req_doc, "resumed_from_job_id": job_id}
+        model_id = str(req_doc.get("model_id") or "") or None
+        if not model_id and job.get("run_id"):
+            try:
+                rdoc = store.get_run(str(job["run_id"])) if hasattr(store, "get_run") else None
+                if isinstance(rdoc, dict) and rdoc.get("model_version_id"):
+                    model_id = str(rdoc["model_version_id"])
+            except Exception:
+                model_id = None
+        new_jid = uuid.uuid4().hex
+        enq_jid, enq_rid, dup = store.enqueue_hosted_inference_job(
+            new_jid, project_id, str(req_doc.get("mode") or "ortho_only"), model_id, run_cfg
+        )
+        if inference_dispatch_mode != "external" and callable(pump_inference_queue):
+            try:
+                pump_inference_queue()
+            except Exception:
+                logging.getLogger(__name__).debug("Non-fatal pump skip during detect job resume", exc_info=True)
+        return {
+            "ok": True,
+            "already_active": bool(dup),
+            "job_id": job_id,
+            "resumed_job_id": enq_jid,
+            "run_id": enq_rid,
+            "status": "queued",
+        }
+
+    @router.post("/api/v1/detect/batch-folder-job/{batch_id}/resume", status_code=202)
+    def resume_interrupted_batch_folder_job(batch_id: str) -> dict[str, Any]:
+        """AUD-21: Idempotently re-queue only interrupted, failed, or cancelled sites in a Batch Folder manifest."""
+        found = _find_batch_manifest(batch_id)
+        if found is None:
+            raise HTTPException(status_code=404, detail="Batch folder job not found.")
+        proj_id, manifest = found
+        sites_in = list(manifest.get("sites") or [])
+        resumed_sites: list[dict[str, Any]] = []
+        skipped_completed = 0
+        already_active = 0
+
+        for s in sites_in:
+            jid = str(s.get("job_id") or "")
+            jdoc = store.get_job(jid) if jid else None
+            jst = str((jdoc or {}).get("status") or s.get("status") or "").lower()
+            if s.get("skipped_already_done") or jst == "completed":
+                skipped_completed += 1
+                continue
+            if jst in {"queued", "running"}:
+                already_active += 1
+                continue
+            req_doc = (jdoc or {}).get("request") if isinstance((jdoc or {}).get("request"), dict) else None
+            if not req_doc:
+                continue
+            run_cfg = {**req_doc, "resumed_from_job_id": jid, "batch_id": batch_id}
+            model_id = str(req_doc.get("model_id") or "") or None
+            if not model_id and (jdoc or {}).get("run_id") and hasattr(store, "get_run"):
+                try:
+                    rdoc = store.get_run(str(jdoc["run_id"]))
+                    if isinstance(rdoc, dict) and rdoc.get("model_version_id"):
+                        model_id = str(rdoc["model_version_id"])
+                except Exception:
+                    model_id = None
+            new_jid = uuid.uuid4().hex
+            enq_jid, enq_rid, _dup = store.enqueue_hosted_inference_job(
+                new_jid, proj_id, "ortho_only", model_id, run_cfg
+            )
+            s["previous_job_id"] = jid
+            s["job_id"] = enq_jid
+            s["run_id"] = enq_rid
+            s["status"] = "queued"
+            resumed_sites.append({"site_label": s.get("site_label"), "previous_job_id": jid, "job_id": enq_jid})
+
+        manifest["stop_requested"] = None
+        manifest["resumed_utc"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        _write_batch_manifest(proj_id, manifest)
+        if resumed_sites and inference_dispatch_mode != "external" and callable(pump_inference_queue):
+            try:
+                pump_inference_queue()
+            except Exception:
+                logging.getLogger(__name__).debug("Non-fatal pump skip during batch resume", exc_info=True)
+        return {
+            **_hydrate_batch_status(manifest, nudge_pump=False),
+            "ok": True,
+            "resumed_count": len(resumed_sites),
+            "resumed_sites": resumed_sites,
+            "skipped_completed_count": skipped_completed,
+            "already_active_count": already_active,
+        }
 
     return router

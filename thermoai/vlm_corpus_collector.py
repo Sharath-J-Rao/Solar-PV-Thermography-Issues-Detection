@@ -191,6 +191,24 @@ def discover_local_multisite_datasets(
     }
 
 
+_TECHNOLOGY_DISPLAY_LABELS: dict[str, str] = {
+    "thin_film": "Thin-film",
+    "crystalline_silicon": "Polycrystalline / crystalline-silicon",
+    "mixed": "Mixed (poly + thin-film)",
+    "unknown": "Unknown",
+}
+
+
+def _provenance_tier_for_trust(trust_tier: str) -> str:
+    if trust_tier == "trusted_human":
+        return "verified_positive"
+    if trust_tier == "vlm_pseudo":
+        return "pseudo_positive"
+    if trust_tier == "rejected_operational":
+        return "rejected"
+    return "pending_review"
+
+
 def _classify_trust_tier(det: dict[str, Any]) -> str:
     st = str(det.get("review_status") or "needs_review").strip().casefold()
     v_act = str(det.get("vlm_action") or "").strip().casefold()
@@ -339,6 +357,8 @@ class SiteVLMCorpusCollector:
             "schema_version": "1.0.0",
             "policy": "positive_only_initial",
             "negative_learning_active": False,
+            "negative_learning_enabled": False,
+            "supported_sample_types": ["positive", "negative"],
             "updated_utc": utc_now_iso(),
             "rejected_operational_excluded_count": 0,
             "skipped_unverified_count": 0,
@@ -446,16 +466,21 @@ class SiteVLMCorpusCollector:
                     raw_cls_name = str(det.get("raw_yolo_class_name") or det.get("yolo_original_class_name") or det.get("class_name") or f"class_{raw_cls_idx}")
                     cur_cls_name = str(det.get("class_name") or raw_cls_name)
                     uid = _canonical_sample_uid(ident["site_id"], ident["scan_id"], det_id, raw_cls_idx, clean_poly)
+                    norm_tech = normalize_vlm_technology_context(det.get("module_technology") or ident["technology"])
                     rec = {
                         "sample_uid": uid,
+                        "sample_type": "positive",
                         "policy": "positive_only",
                         "trust_tier": trust_tier,
+                        "provenance_tier": _provenance_tier_for_trust(trust_tier),
                         "human_verified": trust_tier == "trusted_human",
                         "site_id": ident["site_id"],
                         "site_slug": ident["site_slug"],
                         "scan_id": ident["scan_id"],
                         "scan_date": ident["scan_date"],
-                        "technology": normalize_vlm_technology_context(det.get("module_technology") or ident["technology"]),
+                        "technology": norm_tech,
+                        "module_technology": norm_tech,
+                        "module_technology_display": _TECHNOLOGY_DISPLAY_LABELS.get(norm_tech, "Unknown"),
                         "project_id": str(project_id or ""),
                         "job_id": str(job_id or ""),
                         "asset_path": a_path,
@@ -596,10 +621,25 @@ class SiteVLMCorpusCollector:
                 sk = str(s.get("site_id") or "unknown")
                 by_tech[tk] = by_tech.get(tk, 0) + 1
                 by_site[sk] = by_site.get(sk, 0) + 1
+            class_by_tech: dict[str, dict[str, int]] = {}
+            prov_counts: dict[str, int] = {}
+            for s_item in samples:
+                if not isinstance(s_item, dict):
+                    continue
+                c_nm = str(s_item.get("raw_yolo_class_name") or s_item.get("class_name") or "unknown")
+                t_nm = str(s_item.get("module_technology") or s_item.get("technology") or "unknown")
+                t_b = class_by_tech.setdefault(c_nm, {})
+                t_b[t_nm] = int(t_b.get(t_nm, 0)) + 1
+                p_tr = str(s_item.get("provenance_tier") or _provenance_tier_for_trust(str(s_item.get("trust_tier") or "")))
+                prov_counts[p_tr] = int(prov_counts.get(p_tr, 0)) + 1
             return {
+                "schema_version": doc.get("schema_version", "1.0.0"),
                 "policy": doc.get("policy", "positive_only_initial"),
                 "negative_learning_active": bool(doc.get("negative_learning_active", False)),
+                "negative_learning_enabled": bool(doc.get("negative_learning_enabled", False)),
                 "positive_sample_count": len(samples),
+                "provenance_tier_counts": prov_counts,
+                "class_by_technology": class_by_tech,
                 "site_count": len(by_site),
                 "by_technology": by_tech,
                 "rejected_operational_excluded_count": int(doc.get("rejected_operational_excluded_count") or 0),

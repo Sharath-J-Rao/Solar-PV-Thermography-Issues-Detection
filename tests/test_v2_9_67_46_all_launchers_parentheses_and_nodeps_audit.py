@@ -60,9 +60,9 @@ def test_launcher_no_deps_ban_apostrophe_safety_and_docker_updater_guards() -> N
     assert "'%INSTALL_DIR%" not in launch_txt
     assert "$env:SOLARPV_HOME" in launch_txt
 
-    train_bat = (root / "Install_Training_Components.bat").read_text(encoding="utf-8")
-    assert "r'%INSTALL_DIR%'" not in train_bat
-    assert "Path(sys.argv[1])" in train_bat
+    comp_ps1 = (root / "Install_Component.ps1").read_text(encoding="utf-8")
+    assert "r'%INSTALL_DIR%'" not in comp_ps1
+    assert "Path(sys.argv[1])" in comp_ps1
 
     upd_bat = (root / "Update_Hosted_Docker.bat").read_text(encoding="utf-8")
     assert "docker info" in upd_bat

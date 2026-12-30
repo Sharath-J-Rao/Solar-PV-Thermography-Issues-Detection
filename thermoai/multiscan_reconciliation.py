@@ -249,17 +249,25 @@ def reconcile_job_with_previous_scan(
     previous_geojson_path: str | Path | None = None,
     match_distance_m: float = 3.5,
     persist: bool = True,
+    result_override: dict[str, Any] | None = None,
+    dispatch_owner: str | None = None,
 ) -> dict[str, Any]:
-    """Reconcile a completed multi-scan inference job against its prior scan conservatively."""
+    """Reconcile a multi-scan inference job (completed or finalizing) against its prior scan conservatively."""
     policy = str(mode_policy or "conservative_retain").strip().casefold()
     if policy not in VALID_RECONCILIATION_MODES:
         raise ValueError(f"Unsupported reconciliation mode {mode_policy!r}; choose from {sorted(VALID_RECONCILIATION_MODES)}.")
 
     job = store.get_job(job_id)
-    if not isinstance(job, dict) or job.get("kind") != "inference" or job.get("status") != "completed" or not isinstance(job.get("result"), dict):
+    if not isinstance(job, dict) or job.get("kind") != "inference":
         raise ValueError(f"Completed inference job not found for reconciliation: {job_id}")
-
-    result_doc = json.loads(json.dumps(job["result"]))
+    if result_override is not None:
+        if job.get("status") not in {"running", "completed"} or not isinstance(result_override, dict):
+            raise ValueError(f"Active or completed inference job not found for reconciliation: {job_id}")
+        result_doc = json.loads(json.dumps(result_override))
+    else:
+        if job.get("status") != "completed" or not isinstance(job.get("result"), dict):
+            raise ValueError(f"Completed inference job not found for reconciliation: {job_id}")
+        result_doc = json.loads(json.dumps(job["result"]))
     assets = [a for a in (result_doc.get("assets") or []) if isinstance(a, dict) and not a.get("detail_only")]
     if not assets:
         return {"applied": False, "multi_scan_site": False, "reason": "no_primary_assets", "policy": policy}
@@ -342,7 +350,6 @@ def reconcile_job_with_previous_scan(
         crs_s = str(asset.get("crs_wkt") or asset.get("crs") or "")
         w_px = int(asset.get("width") or 0)
         h_px = int(asset.get("height") or 0)
-        cur_stem = Path(str(asset.get("asset_path") or asset.get("asset_name") or "")).stem.casefold()
 
         dets = list(asset.get("detections") or [])
         for det in dets:
@@ -481,7 +488,17 @@ def reconcile_job_with_previous_scan(
     total_after = sum(len(a.get("detections") or []) for a in (result_doc.get("assets") or []) if isinstance(a, dict) and not a.get("detail_only"))
     result_doc["detection_count"] = int(total_after)
 
+    if result_override is not None:
+        result_override["assets"] = result_doc.get("assets", result_override.get("assets"))
+        result_override["detection_count"] = result_doc.get("detection_count", result_override.get("detection_count"))
+        result_override["previous_scan_reconciliation"] = summary
     if persist:
-        store.persist_inference_result(job_id, result_doc)
-        store.update_job(job_id, result=result_doc)
+        if dispatch_owner:
+            store.persist_inference_result(job_id, result_doc, dispatch_owner=dispatch_owner)
+            if result_override is None:
+                store.update_job(job_id, dispatch_owner=dispatch_owner, result=result_doc)
+        else:
+            store.persist_inference_result(job_id, result_doc)
+            if result_override is None:
+                store.update_job(job_id, result=result_doc)
     return summary

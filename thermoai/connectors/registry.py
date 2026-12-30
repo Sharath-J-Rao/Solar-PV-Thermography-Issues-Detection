@@ -720,6 +720,16 @@ def build_default_connector_registry(*, app_home: Path | None = None) -> Connect
             lazy_load=lambda: __import__("thermoai.yoloe_pass2", fromlist=["YOLOEPass2Connector"]).YOLOEPass2Connector,
         ),
         ModuleDescriptor(
+            module_id="vlm_macro_scanner",
+            display_name="VLM Macro Scanner (String / Tracker / Combiner Offline)",
+            category="verifier",
+            connector_slot="VerifierConnector",
+            enabled_by_default=True,
+            description="HR-98/HR-130 5-class two-level fast/deep VLM macro scanner with annotated preview approval cards.",
+            lazy_load=lambda: __import__("thermoai.vlm_macro_scan", fromlist=["VLMMacroScannerConnector"]).VLMMacroScannerConnector(),
+            healthcheck=lambda: __import__("thermoai.vlm_macro_scan", fromlist=["VLMMacroScannerConnector"]).VLMMacroScannerConnector.healthcheck(),
+        ),
+        ModuleDescriptor(
             module_id="vlm_auto_review",
             display_name="Automated VLM Review (Gate D)",
             category="verification",
@@ -727,6 +737,11 @@ def build_default_connector_registry(*, app_home: Path | None = None) -> Connect
             enabled_by_default=True,
             description="Post-detection VLM verification & reclassification preserving immutable YOLO baseline classes.",
             lazy_load=lambda: __import__("thermoai.inference_job_runner", fromlist=["run_automated_vlm_review_on_assets"]).run_automated_vlm_review_on_assets,
+            healthcheck=lambda: (
+                {"ok": True, "status": "ready"}
+                if __import__("thermoai.ai_provider", fromlist=["configured_providers"]).configured_providers(target="vlm_strict")
+                else {"ok": True, "status": "not_configured"}
+            ),
         ),
         ModuleDescriptor(
             module_id="copilot_supervisor",
@@ -760,6 +775,11 @@ def build_default_connector_registry(*, app_home: Path | None = None) -> Connect
             connector_slot="TrainingAdvisorConnector",
             enabled_by_default=False,
             description="Optional sidecar venv Qwen3-VL LoRA training studio.",
+            healthcheck=lambda: (
+                {"ok": True, "status": "ready"}
+                if __import__("thermoai.vlm_trainer", fromlist=["resolve_lora_trainer_command"]).resolve_lora_trainer_command(app_home=app_home).get("available")
+                else {"ok": True, "status": "not_installed"}
+            ),
         ),
         ModuleDescriptor(
             module_id="site_vlm_collector",
@@ -785,6 +805,24 @@ def build_default_connector_registry(*, app_home: Path | None = None) -> Connect
             connector_slot="ExportSinkConnector",
             enabled_by_default=True,
             description="Automated Gmail/Microsoft 365/SMTP report & GeoJSON delivery.",
+        ),
+        ModuleDescriptor(
+            module_id="company_website_sink",
+            display_name="Company Website / Portal Export Sink",
+            category="export",
+            connector_slot="ExportSinkConnector",
+            enabled_by_default=False,
+            description="Optional SSRF-validated HTTPS portal sink for publishing secret-redacted GeoJSON inspection reports.",
+            lazy_load=lambda: __import__("thermoai.connectors.company_website_sink", fromlist=["CompanyWebsiteExportSink"]).CompanyWebsiteExportSink(
+                os.environ.get("SOLARPV_COMPANY_PORTAL_URL", "").strip()
+            ),
+            healthcheck=lambda: (
+                __import__("thermoai.connectors.company_website_sink", fromlist=["CompanyWebsiteExportSink"]).CompanyWebsiteExportSink(
+                    os.environ.get("SOLARPV_COMPANY_PORTAL_URL", "").strip()
+                ).healthcheck()
+                if os.environ.get("SOLARPV_COMPANY_PORTAL_URL", "").strip()
+                else {"ok": True, "status": "not_configured"}
+            ),
         ),
     )
     for desc in builtins:

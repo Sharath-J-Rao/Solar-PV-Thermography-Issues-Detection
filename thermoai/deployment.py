@@ -631,5 +631,100 @@ def main(argv: list[str] | None = None) -> int:
     return 0 if report["status"] == "passed" else 1
 
 
+def get_deployment_profile_matrix(app_root: str | Path, app_home: str | Path) -> dict[str, Any]:
+    """AUD-27: Return explicit local-host vs cloud-host deployment profile readiness & commands."""
+    root = Path(app_root)
+    home = Path(app_home)
+    deploy_mode = os.environ.get("SOLARPV_DEPLOY_MODE", "desktop").strip().lower() or "desktop"
+    inf_mode = os.environ.get("SOLARPV_INFERENCE_DISPATCH_MODE", "embedded").strip().lower() or "embedded"
+    trn_mode = os.environ.get("SOLARPV_TRAINING_DISPATCH_MODE", "embedded").strip().lower() or "embedded"
+    has_token = len(os.environ.get("SOLARPV_API_TOKEN", "").strip()) >= 32
+    has_oidc = bool(
+        os.environ.get("SOLARPV_JWT_SECRET", "").strip()
+        or os.environ.get("SOLARPV_JWT_PUBLIC_KEY", "").strip()
+        or os.environ.get("SOLARPV_JWT_JWKS_URL", "").strip()
+    )
+    has_object_store = bool(
+        os.environ.get("AWS_ACCESS_KEY_ID", "").strip()
+        or os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
+        or os.environ.get("S3_ENDPOINT_URL", "").strip()
+    )
+
+    if deploy_mode != "hosted":
+        active_profile = "local_desktop"
+    elif inf_mode == "external" or trn_mode == "external":
+        active_profile = "cloud_host_multi_gpu"
+    elif has_object_store or has_oidc:
+        active_profile = "cloud_host_single"
+    else:
+        active_profile = "local_host_docker"
+
+    profiles = [
+        {
+            "profile_id": "local_desktop",
+            "title": "Local Workstation Desktop (Direct GPU + Optional Local Tunnel)",
+            "deploy_mode": "desktop",
+            "recommended_for": "Primary 24 GB GPU workstation running YOLO/VLM training, raw-frame Option 2, and local QGIS.",
+            "compose_files": [],
+            "launch_command": "Launch_Solar_PV_Thermography_Detection_App.bat",
+            "files_present": (root / "Launch_Solar_PV_Thermography_Detection_App.bat").is_file(),
+        },
+        {
+            "profile_id": "local_host_docker",
+            "title": "Local-Host Docker Workstation (Single GPU Container + Host Volume)",
+            "deploy_mode": "hosted",
+            "recommended_for": "Office LAN / Cloudflare Tunnel GPU host with host-mounted datasets and Bearer token auth.",
+            "compose_files": ["docker-compose.yml", "docker-compose.gpu.yml", "docker-compose.local-host.yml"],
+            "launch_command": "docker compose -f docker-compose.yml -f docker-compose.gpu.yml -f docker-compose.local-host.yml up --build",
+            "files_present": all((root / f).is_file() for f in ("docker-compose.yml", "docker-compose.gpu.yml", "docker-compose.local-host.yml")),
+        },
+        {
+            "profile_id": "cloud_host_single",
+            "title": "Cloud-Host Single Node (HTTPS + Bearer/OIDC Auth)",
+            "deploy_mode": "hosted",
+            "recommended_for": "Managed single-VM HTTPS deployment with TLS reverse proxy and cloud storage.",
+            "compose_files": ["docker-compose.yml", "docker-compose.https.yml"],
+            "launch_command": "docker compose -f docker-compose.yml -f docker-compose.https.yml up --build",
+            "files_present": all((root / f).is_file() for f in ("docker-compose.yml", "docker-compose.https.yml")),
+        },
+        {
+            "profile_id": "cloud_host_multi_gpu",
+            "title": "Cloud-Host Multi-Service GPU Topology (API + Detached Inference & Training Workers)",
+            "deploy_mode": "hosted",
+            "recommended_for": "Production multi-user cloud hosting with isolated API, GPU inference worker, and GPU training worker.",
+            "compose_files": [
+                "docker-compose.multi.yml",
+                "docker-compose.gpu-worker.yml",
+                "docker-compose.gpu-training-worker.yml",
+                "docker-compose.cloud-host.yml",
+            ],
+            "launch_command": "docker compose -f docker-compose.multi.yml -f docker-compose.gpu-worker.yml -f docker-compose.gpu-training-worker.yml -f docker-compose.cloud-host.yml up --build",
+            "files_present": all(
+                (root / f).is_file()
+                for f in (
+                    "docker-compose.multi.yml",
+                    "docker-compose.gpu-worker.yml",
+                    "docker-compose.gpu-training-worker.yml",
+                    "docker-compose.cloud-host.yml",
+                )
+            ),
+        },
+    ]
+    return {
+        "app_version": __version__,
+        "active_profile": active_profile,
+        "deploy_mode": deploy_mode,
+        "inference_dispatch_mode": inf_mode,
+        "training_dispatch_mode": trn_mode,
+        "app_home": str(home),
+        "security_readiness": {
+            "api_token_configured": has_token,
+            "oidc_jwt_configured": has_oidc,
+            "cloud_object_storage_configured": has_object_store,
+        },
+        "profiles": profiles,
+    }
+
+
 if __name__ == "__main__":
     raise SystemExit(main())

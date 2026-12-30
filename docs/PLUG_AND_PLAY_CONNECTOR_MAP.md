@@ -16,4 +16,5 @@
 | `mcp_server` | `automation` | Yes | **KEEP** | `DECISION-01` (8 MiB) closed; parent-folder jail & async thread offloading verified. |
 | `email_delivery` | `export_sink` / `ExportSinkConnector` | Yes | **KEEP** | On-demand ZIP & OAuth2/SMTP delivery intact. |
 | `site_vlm_collector` | `training` / `TrainingAdvisorConnector` | Yes | **ADDED (`cp0257`)** | Live incremental positive-only multi-site Batch-to-VLM collector (`thermoai/vlm_corpus_collector.py`), lazy-loaded & toggleable in `ConnectorRegistry`. |
-| *(Future)* `company_website_sink` | `export_sink` | Yes | **DEFER (Phase 3)** | Deferred until local training + QGIS acceptance completes. |
+| `company_website_sink` | `export` / `ExportSinkConnector` | Yes | **ADDED (`cp0274`, OFF by default)** | SSRF-validated HTTPS portal sink (`thermoai/connectors/company_website_sink.py`) with automatic GeoJSON secret redaction & HMAC signing. |
+| `vlm_macro_scanner` | `verifier` / `VerifierConnector` | Yes | **ADDED (`cp0278`, HR-98/HR-130)** | 5-class String/Tracker/Combiner-Box Offline VLM Macro Scanner (`thermoai/vlm_macro_scan.py`) with `preview_data_url` approval cards. |

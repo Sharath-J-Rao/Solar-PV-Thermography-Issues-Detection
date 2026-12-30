@@ -1,0 +1,18 @@
+# AUD-27 Cloud-Host Production Overlay (Multi-Service API + Detached GPU Workers + OIDC/TLS/Object Storage)
+# Usage: docker compose -f docker-compose.multi.yml -f docker-compose.gpu-worker.yml -f docker-compose.gpu-training-worker.yml -f docker-compose.cloud-host.yml up --build
+services:
+  solarpv:
+    environment:
+      SOLARPV_DEPLOY_MODE: hosted
+      SOLARPV_PROFILE: cloud_host_multi_gpu
+      SOLARPV_INFERENCE_DISPATCH_MODE: external
+      SOLARPV_TRAINING_DISPATCH_MODE: external
+      SOLARPV_REQUIRE_HTTPS_PROXY: "1"
+      SOLARPV_RATE_LIMIT_RPM: "${SOLARPV_RATE_LIMIT_RPM:-180}"
+  inference-worker:
+    environment:
+      SOLARPV_PROFILE: cloud_host_multi_gpu
+      SOLARPV_INFERENCE_IDLE_UNLOAD_SECONDS: "${SOLARPV_INFERENCE_IDLE_UNLOAD_SECONDS:-180}"
+  training-worker:
+    environment:
+      SOLARPV_PROFILE: cloud_host_multi_gpu

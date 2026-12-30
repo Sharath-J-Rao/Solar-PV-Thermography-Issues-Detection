@@ -445,3 +445,216 @@ def associate_asset_detections(asset: dict[str, Any], catalog: ModuleCatalog) ->
         "footprint_source": catalog.source_path, "footprint_crs": catalog.source_crs,
         "analysis_crs": catalog.target_crs,
     }
+
+
+def _map_polygon_to_pixel(geometry: Polygon, transform_values: Any) -> list[list[float]] | None:
+    """Convert a map-CRS module footprint polygon back into orthomosaic pixel coordinates."""
+    try:
+        a, b, c, d, e, f = (float(v) for v in tuple(transform_values)[:6])
+    except (TypeError, ValueError, OverflowError):
+        return None
+    det = a * e - b * d
+    if abs(det) <= 1e-18:
+        return None
+    coords = list(geometry.exterior.coords)
+    if len(coords) >= 2 and coords[0] == coords[-1]:
+        coords = coords[:-1]
+    if len(coords) < 3:
+        return None
+    px_pts: list[list[float]] = []
+    for mx, my in coords:
+        dx = float(mx) - c
+        dy = float(my) - f
+        px = (e * dx - b * dy) / det
+        py = (-d * dx + a * dy) / det
+        if not (math.isfinite(px) and math.isfinite(py)):
+            return None
+        px_pts.append([round(px, 2), round(py, 2)])
+    return px_pts if len(px_pts) >= 3 else None
+
+
+def discover_missing_module_gaps(
+    ortho_path: str | Path | None,
+    catalog: ModuleCatalog,
+    *,
+    existing_detections: list[dict[str, Any]] | None = None,
+    min_valid_fraction: float = 0.60,
+    zscore_threshold: float = 2.2,
+    max_candidates: int = 500,
+    ortho_array: np.ndarray | None = None,
+    ortho_transform: Any = None,
+) -> dict[str, Any]:
+    """AUD-16: Layout-gap missing-module discovery strictly gated on a validated ModuleCatalog.
+
+    Compares each catalog PV-module footprint patch on the orthomosaic against the local
+    neighborhood median intensity & texture across sibling footprints. Footprints already
+    covered by active detections or outside raster valid data are skipped. All returned
+    candidates are conservative (`review_status="needs_review"`, `detection_source="layout_gap_discovery"`).
+    """
+    import hashlib
+    from .config import inference_display_name, load_class_map
+
+    if catalog is None or not catalog.modules:
+        return {"enabled": False, "reason": "No validated module footprint catalog supplied.", "candidates": [], "evaluated_footprints": 0}
+
+    cmap = load_class_map()
+    missing_entry = None
+    for idx_i, entry in cmap.model_by_index.items():
+        if str(entry.get("name") or "").strip().casefold() == "missing_module":
+            missing_entry = (int(idx_i), entry)
+            break
+    if missing_entry is None:
+        raise ModuleAssociationError("Canonical 41-class taxonomy does not contain 'missing_module'.")
+    missing_cls_idx, missing_cls_info = missing_entry
+    missing_display = inference_display_name(missing_cls_info)
+
+    existing_mod_ids: set[str] = set()
+    existing_polys_px: list[Polygon] = []
+    for d in existing_detections or []:
+        if not isinstance(d, dict) or d.get("excluded"):
+            continue
+        mid = str(d.get("module_id") or (d.get("module_association") or {}).get("module_id") or "").strip()
+        if mid:
+            existing_mod_ids.add(mid)
+        raw_p = d.get("polygon") or (d.get("geometry") or {}).get("polygon") or []
+        if isinstance(raw_p, list) and len(raw_p) >= 3:
+            try:
+                sp = Polygon([(float(p[0]), float(p[1])) for p in raw_p])
+                if sp.is_valid and sp.area > 1.0:
+                    existing_polys_px.append(sp)
+            except Exception:
+                continue
+
+    stats_rows: list[dict[str, Any]] = []
+
+    def _collect_with_reader(tf: tuple[float, ...], width: int, height: int, read_patch) -> None:
+        for fp in catalog.modules:
+            if fp.module_id in existing_mod_ids:
+                continue
+            px_poly = _map_polygon_to_pixel(fp.geometry, tf)
+            if not px_poly:
+                continue
+            xs = [p[0] for p in px_poly]
+            ys = [p[1] for p in px_poly]
+            x0 = max(0, int(math.floor(min(xs))))
+            y0 = max(0, int(math.floor(min(ys))))
+            x1 = min(width, int(math.ceil(max(xs))))
+            y1 = min(height, int(math.ceil(max(ys))))
+            if (x1 - x0) < 4 or (y1 - y0) < 4:
+                continue
+            cand_shp = Polygon([(p[0], p[1]) for p in px_poly])
+            if not cand_shp.is_valid or cand_shp.area <= 1.0:
+                continue
+            if any(cand_shp.intersects(ep) and (cand_shp.intersection(ep).area / max(cand_shp.area, 1e-6)) >= 0.35 for ep in existing_polys_px):
+                continue
+            gray, valid_2d = read_patch(x0, y0, x1, y1)
+            if float(valid_2d.mean()) < float(min_valid_fraction):
+                continue
+            vals = gray[valid_2d]
+            if vals.size < 16:
+                continue
+            stats_rows.append({
+                "fp": fp,
+                "px_poly": px_poly,
+                "mean": float(np.mean(vals)),
+                "std": float(np.std(vals)),
+                "cx": float(fp.geometry.centroid.x),
+                "cy": float(fp.geometry.centroid.y),
+            })
+
+    if ortho_array is not None and ortho_transform is not None:
+        arr_in = np.asarray(ortho_array, dtype=np.float32)
+        if arr_in.ndim == 3 and arr_in.shape[0] in {1, 3, 4} and arr_in.shape[0] < min(arr_in.shape[1], arr_in.shape[2]):
+            h_in, w_in = int(arr_in.shape[1]), int(arr_in.shape[2])
+            gray_full = arr_in[:3].mean(axis=0)
+        elif arr_in.ndim == 3:
+            h_in, w_in = int(arr_in.shape[0]), int(arr_in.shape[1])
+            gray_full = arr_in[:, :, :3].mean(axis=2)
+        else:
+            h_in, w_in = int(arr_in.shape[0]), int(arr_in.shape[1])
+            gray_full = arr_in
+        _collect_with_reader(
+            tuple(float(v) for v in tuple(ortho_transform)[:6]),
+            w_in,
+            h_in,
+            lambda x0, y0, x1, y1: (gray_full[y0:y1, x0:x1], np.isfinite(gray_full[y0:y1, x0:x1])),
+        )
+    else:
+        import rasterio
+        from rasterio.windows import Window
+        ortho_file = _regular_source(ortho_path or "")
+        with rasterio.open(ortho_file) as ds:
+            if ds.crs is None:
+                raise ModuleAssociationError("Orthomosaic lacks a valid CRS for layout-gap missing-module discovery.")
+            indexes = [1, 2, 3] if ds.count >= 3 else [1]
+
+            def _read_ds_patch(x0: int, y0: int, x1: int, y1: int):
+                arr = ds.read(indexes=indexes, window=Window(x0, y0, x1 - x0, y1 - y0), masked=True)
+                data = np.asarray(arr.data, dtype=np.float32)
+                valid_mask = ~np.ma.getmaskarray(arr) & np.isfinite(data)
+                valid_2d = np.all(valid_mask, axis=0) if valid_mask.ndim == 3 else valid_mask
+                gray = data.mean(axis=0) if data.ndim == 3 else data
+                return gray, valid_2d
+
+            _collect_with_reader(tuple(ds.transform)[:6], int(ds.width), int(ds.height), _read_ds_patch)
+
+    if len(stats_rows) < 4:
+        return {
+            "enabled": True,
+            "evaluated_footprints": len(stats_rows),
+            "candidates": [],
+            "reason": "Need at least 4 valid module footprints inside orthomosaic bounds for baseline comparison.",
+        }
+
+    all_means = np.asarray([r["mean"] for r in stats_rows], dtype=np.float64)
+    all_stds = np.asarray([r["std"] for r in stats_rows], dtype=np.float64)
+    global_med = float(np.median(all_means))
+    global_mad = max(1.0, 1.4826 * float(np.median(np.abs(all_means - global_med))))
+    std_med = max(1e-3, float(np.median(all_stds)))
+
+    coords_arr = np.asarray([[r["cx"], r["cy"]] for r in stats_rows], dtype=np.float64)
+    candidates: list[dict[str, Any]] = []
+    for idx_r, row in enumerate(stats_rows):
+        dists = np.hypot(coords_arr[:, 0] - row["cx"], coords_arr[:, 1] - row["cy"])
+        order = np.argsort(dists)
+        nbr_indices = [int(j) for j in order[1:13]]
+        nbr_means = all_means[nbr_indices] if len(nbr_indices) >= 3 else all_means
+        local_med = float(np.median(nbr_means))
+        local_mad = max(global_mad * 0.5, 1.4826 * float(np.median(np.abs(nbr_means - local_med))))
+        z_drop = abs(row["mean"] - local_med) / max(local_mad, 1.0)
+        flat_ratio = row["std"] / std_med
+        if z_drop >= float(zscore_threshold) or (z_drop >= float(zscore_threshold) * 0.75 and flat_ratio <= 0.35):
+            fp = row["fp"]
+            det_id = "gap-" + hashlib.sha256(f"{fp.module_id}|{row['px_poly'][0]}".encode("utf-8")).hexdigest()[:12]
+            score = min(0.88, max(0.35, 0.40 + 0.12 * min(z_drop, 4.0)))
+            candidates.append({
+                "id": det_id,
+                "class_index": missing_cls_idx,
+                "class_id": int(missing_cls_info["class_id"]),
+                "class_name": "missing_module",
+                "class_display_name": missing_display,
+                "confidence": round(float(score), 4),
+                "polygon": row["px_poly"],
+                "review_status": "needs_review",
+                "excluded": False,
+                "detection_source": "layout_gap_discovery",
+                "module_id": fp.module_id,
+                "module_association": {
+                    "state": "matched",
+                    "module_id": fp.module_id,
+                    "overlap_ratio": 1.0,
+                    "catalog_source": str(catalog.source_path),
+                    "gap_zscore": round(float(z_drop), 3),
+                    "texture_ratio": round(float(flat_ratio), 3),
+                },
+            })
+            if len(candidates) >= int(max_candidates):
+                break
+
+    return {
+        "enabled": True,
+        "catalog_source": str(catalog.source_path),
+        "evaluated_footprints": len(stats_rows),
+        "candidate_count": len(candidates),
+        "candidates": candidates,
+    }

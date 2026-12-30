@@ -174,7 +174,8 @@ def _safe_yaml_load(path: Path) -> dict[str, Any]:
             raise TrainingDataError(f"Cannot read dataset YAML {path}: {exc}") from exc
     else:
         try:
-            value = _parse_minimal_dataset_yaml(raw_txt)
+            stripped_yaml = raw_txt.lstrip()
+            value = json.loads(stripped_yaml) if stripped_yaml.startswith("{") else _parse_minimal_dataset_yaml(raw_txt)
         except Exception as exc:
             raise TrainingDataError(f"Cannot read dataset YAML {path}: {exc}") from exc
     if not isinstance(value, dict):
@@ -1917,6 +1918,29 @@ def _accumulate_split_counts_stage(
     return acc_by_name, acc_by_id
 
 
+def _append_reviewed_missed_repeats(
+    train_images: list[Path],
+    training: list[Path],
+    source: dict[str, Any],
+    class_repeat_extra: dict[int, int] | None,
+) -> int:
+    """Append standard 2x reviewed-missed repeats plus any per-class batch-feedback repeat boosts."""
+    if not training or not bool(source.get("reviewed_missed_issues", False)):
+        return 0
+    train_images.extend(training)
+    if not class_repeat_extra:
+        return 0
+    from .batch_feedback import extra_repeats_for_image
+    counts = source.get("per_image_class_counts") or {}
+    extra_total = 0
+    for img in training:
+        extra_n = extra_repeats_for_image(class_repeat_extra, counts.get(img, ()))
+        if extra_n:
+            train_images.extend([img] * extra_n)
+            extra_total += extra_n
+    return extra_total
+
+
 def prepare_virtual_dataset(
     parent_dir: str | Path | None,
     output_root: str | Path,
@@ -2481,16 +2505,9 @@ def prepare_virtual_dataset(
                 if doc.get("orthomosaic_path"):
                     held_out_assets.add(_path_key(doc["orthomosaic_path"]))
         train_images.extend(training)
-        if training and bool(source.get("reviewed_missed_issues", False)):
-            train_images.extend(training)
-            if class_repeat_extra:
-                from .batch_feedback import extra_repeats_for_image
-                _counts = source.get("per_image_class_counts") or {}
-                for _img in training:
-                    _n = extra_repeats_for_image(class_repeat_extra, _counts.get(_img, ()))
-                    if _n:
-                        train_images.extend([_img] * _n)
-                        batch_feedback_extra_repeats += _n
+        batch_feedback_extra_repeats += _append_reviewed_missed_repeats(
+            train_images, training, source, class_repeat_extra
+        )
         val_images.extend(validation)
         source_summaries.append({
             "dataset": str(source["dataset_dir"]),
@@ -3867,7 +3884,13 @@ def update_replay_bank(
             sup_manifest = validate_manifest_payload(json.loads(sup_path.read_text(encoding="utf-8")))
         except (OSError, ValueError) as exc:
             raise TrainingDataError(f"Cannot use replay supervision at {sup_path}: {exc}") from exc
-    sup_img_groups = sup_manifest.get("image_groups") or {}
+    # Normalize legacy Windows backslash keys to the same canonical keys used for lookup.
+    sup_img_groups: dict[str, str] = {}
+    for source_key, group_id in (sup_manifest.get("image_groups") or {}).items():
+        canonical_key = _path_key(source_key)
+        if canonical_key in sup_img_groups and sup_img_groups[canonical_key] != group_id:
+            raise TrainingDataError("Conflicting replay supervision groups for a normalized image path")
+        sup_img_groups[canonical_key] = group_id
     sup_group_masks = sup_manifest.get("group_masks") or {}
     sup_group_types = sup_manifest.get("group_module_types") or {}
     sup_absent = sup_manifest.get("group_absent_masks") or {}

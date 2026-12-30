@@ -17,12 +17,7 @@ from ..schemas import ExportONNXRequest
 try:
     from fastapi import APIRouter, HTTPException
 except ImportError:  # pragma: no cover - headless test fallback
-    APIRouter = Any  # type: ignore[misc,assignment]
-    class HTTPException(Exception):  # type: ignore[no-redef]
-        def __init__(self, status_code: int, detail: str = "") -> None:
-            super().__init__(detail)
-            self.status_code = status_code
-            self.detail = detail
+    from ._headless import HeadlessAPIRouter as APIRouter, HeadlessHTTPException as HTTPException  # type: ignore[assignment,misc]
 
 
 

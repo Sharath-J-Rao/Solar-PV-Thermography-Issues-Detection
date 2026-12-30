@@ -15,16 +15,9 @@ try:
     from fastapi import APIRouter, HTTPException, Query, Request
     from fastapi.responses import Response
 except ImportError:  # pragma: no cover - headless test fallback
-    APIRouter = Any  # type: ignore[misc,assignment]
+    from ._headless import HeadlessAPIRouter as APIRouter, HeadlessHTTPException as HTTPException, headless_param as Query  # type: ignore[assignment,misc]
     Request = Any  # type: ignore[misc,assignment]
     Response = Any  # type: ignore[misc,assignment]
-    def Query(default: Any = None, **_kw: Any) -> Any:  # type: ignore[no-redef]
-        return default
-    class HTTPException(Exception):  # type: ignore[no-redef]
-        def __init__(self, status_code: int, detail: str = "") -> None:
-            super().__init__(detail)
-            self.status_code = status_code
-            self.detail = detail
 
 
 

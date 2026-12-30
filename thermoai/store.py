@@ -4069,6 +4069,188 @@ class SQLiteStore:
                 "dataset_id": dataset_id, "sample_image_path": sample_image,
                 "sample_label_path": sample_label, "status": effective_status, "updated_at": now}
 
+    def record_vlm_macro_detections(
+        self,
+        *,
+        job_id: str,
+        asset_id: str,
+        detections: list[dict[str, Any]],
+        notes: str = "",
+    ) -> dict[str, Any]:
+        """Atomically persist operator-approved VLM Macro Scanner detections into SQLite & job result."""
+        if not isinstance(detections, list) or not detections:
+            return {"job_id": job_id, "inserted_count": 0, "detection_ids": []}
+        now = _now()
+        inserted_ids: list[str] = []
+        with self.transaction() as conn:
+            job = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+            if job is None or job["kind"] != "inference" or job["status"] != "completed" or not job["run_id"]:
+                raise StoreError("The inference job is not complete or is no longer available")
+            run_id = str(job["run_id"])
+            project_id = str(job["project_id"])
+            asset_row = None
+            if asset_id:
+                asset_row = conn.execute(
+                    "SELECT a.id, a.path, a.metadata_json FROM assets a "
+                    "JOIN run_assets ra ON ra.asset_id = a.id "
+                    "WHERE a.id=? AND a.project_id=? AND ra.run_id=? AND ra.retired_at IS NULL",
+                    (asset_id, project_id, run_id),
+                ).fetchone()
+            if asset_row is None:
+                if asset_id:
+                    raise StoreError("The specified asset is not linked to this inference run")
+                asset_row = conn.execute(
+                    "SELECT a.id, a.path, a.metadata_json FROM run_assets ra JOIN assets a ON a.id=ra.asset_id "
+                    "WHERE ra.run_id=? AND a.project_id=? AND ra.retired_at IS NULL ORDER BY a.created_at ASC LIMIT 1",
+                    (run_id, project_id),
+                ).fetchone()
+            if asset_row is None:
+                raise StoreError("No linked source asset found for this inference run")
+            eff_asset_id = str(asset_row["id"])
+            target_path = str(Path(str(asset_row["path"])).expanduser().resolve(strict=False))
+            asset_meta = _load(asset_row["metadata_json"], {})
+            if not isinstance(asset_meta, dict):
+                asset_meta = {}
+            nat_w = int(asset_meta.get("width") or 0)
+            nat_h = int(asset_meta.get("height") or 0)
+
+            result = _load(job["result_json"], {})
+            assets = result.get("assets") if isinstance(result, dict) else None
+            target_asset = None
+            if isinstance(assets, list):
+                for a_item in assets:
+                    if not isinstance(a_item, dict):
+                        continue
+                    raw_p = str(a_item.get("asset_path") or a_item.get("path") or "").strip()
+                    if raw_p and str(Path(raw_p).expanduser().resolve(strict=False)) == target_path:
+                        target_asset = a_item
+                        break
+                if target_asset is None and assets:
+                    target_asset = assets[0]
+            if target_asset is not None:
+                nat_w = nat_w or int(target_asset.get("width") or 0)
+                nat_h = nat_h or int(target_asset.get("height") or 0)
+            coord_space = str((target_asset or {}).get("coordinate_space") or ("georeferenced" if asset_meta.get("crs") else "image_pixels"))
+            is_compacted = bool(isinstance(result, dict) and result.get("detections_compacted") is True)
+            det_list_ref = None if (is_compacted or target_asset is None) else target_asset.setdefault("detections", [])
+            det_index_by_id = (
+                {str(d.get("id")): i for i, d in enumerate(det_list_ref) if isinstance(d, dict) and d.get("id")}
+                if det_list_ref is not None else {}
+            )
+
+            for item in detections:
+                model_index = int(item["model_index"])
+                class_id = int(item["class_id"])
+                class_name = str(item["class_name"])
+                class_display_name = str(item.get("class_display_name") or class_name)
+                polygon = [[float(p[0]), float(p[1])] for p in (item.get("polygon") or [])]
+                if not 0 <= model_index <= 40:
+                    raise StoreError(f"Macro detection class index {model_index} is outside the canonical 41-class range")
+                if len(polygon) != 4:
+                    raise StoreError("Macro detection polygon must have 4 vertices")
+                conf_raw = float(item.get("confidence", 0.70))
+                if not math.isfinite(conf_raw):
+                    raise StoreError("Macro detection confidence must be finite")
+                conf = min(1.0, max(0.0, conf_raw))
+                det_id = str(item.get("id") or f"vlm-macro-{uuid.uuid4().hex[:12]}")
+                rationale = str(item.get("rationale") or notes or "Approved VLM Macro Scanner detection")[:1000]
+                vlm_model = str(item.get("vlm_model") or "")
+                rev_st = str(item.get("review_status") or "needs_review").strip().lower()
+                if rev_st not in {"confirmed", "needs_review", "rejected", "unclassified"}:
+                    rev_st = "needs_review"
+
+                prev_det = conn.execute("SELECT run_id FROM detections WHERE id=?", (det_id,)).fetchone()
+                if prev_det is not None and str(prev_det["run_id"]) != run_id:
+                    det_id = f"vlm-macro-{uuid.uuid4().hex[:12]}"
+
+                geometry = {"polygon": polygon, "coordinate_space": coord_space, "width": nat_w, "height": nat_h}
+                measurement = {
+                    "detection_source": "vlm_macro_scanner",
+                    "proposal_score": float(item.get("proposal_score", 0.0) or 0.0),
+                    "macro_scan_mode": str(item.get("macro_scan_mode") or "fast"),
+                    "macro_scan_status": str(item.get("macro_scan_status") or "completed"),
+                    "macro_scan_coverage_pct": float(item.get("macro_scan_coverage_pct", 100.0) or 100.0),
+                    "macro_scan_elapsed_ms": float(item.get("macro_scan_elapsed_ms", 0.0) or 0.0),
+                    "vlm_reviewed": True,
+                    "vlm_changed": False,
+                    "vlm_action": "macro_detected",
+                    "vlm_confidence": conf,
+                    "vlm_model": vlm_model,
+                    "vlm_rationale": rationale,
+                    "measurement_state": "unavailable",
+                }
+                conn.execute(
+                    "INSERT INTO detections(id,run_id,asset_id,model_index,class_id,confidence,geometry_json,"
+                    "measurement_json,notes,review_status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?) "
+                    "ON CONFLICT(id) DO UPDATE SET asset_id=excluded.asset_id,model_index=excluded.model_index,"
+                    "class_id=excluded.class_id,confidence=excluded.confidence,geometry_json=excluded.geometry_json,"
+                    "measurement_json=excluded.measurement_json,notes=excluded.notes,review_status=excluded.review_status,"
+                    "retired_at=NULL,excluded_at=NULL",
+                    (det_id, run_id, eff_asset_id, model_index, class_id, conf, _json(geometry), _json(measurement), rationale, rev_st, now),
+                )
+                conn.execute(
+                    "INSERT INTO review_events(id,detection_id,action,old_value_json,new_value_json,created_at) VALUES(?,?,?,?,?,?)",
+                    (
+                        str(uuid.uuid4()),
+                        det_id,
+                        "add_vlm_macro_detection",
+                        None,
+                        _json({"model_index": model_index, "class_id": class_id, "class_name": class_name, "polygon": polygon, "confidence": conf, "rationale": rationale}),
+                        now,
+                    ),
+                )
+                if det_list_ref is not None:
+                    det_payload = {
+                        "id": det_id,
+                        "class_index": model_index,
+                        "class_id": class_id,
+                        "class_name": class_name,
+                        "class_display_name": class_display_name,
+                        "confidence": conf,
+                        "polygon": polygon,
+                        "review_status": rev_st,
+                        "notes": rationale,
+                        "detection_source": "vlm_macro_scanner",
+                        "source_image": Path(target_path).name,
+                        "vlm_reviewed": True,
+                        "vlm_changed": False,
+                        "vlm_action": "macro_detected",
+                        "vlm_confidence": conf,
+                        "vlm_model": vlm_model,
+                        "vlm_rationale": rationale,
+                    }
+                    prev_i = det_index_by_id.get(det_id)
+                    if prev_i is None:
+                        det_index_by_id[det_id] = len(det_list_ref)
+                        det_list_ref.append(det_payload)
+                    else:
+                        det_list_ref[prev_i] = det_payload
+                inserted_ids.append(det_id)
+
+            active_total = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM detections WHERE run_id=? AND retired_at IS NULL AND excluded_at IS NULL",
+                    (run_id,),
+                ).fetchone()[0]
+            )
+            if isinstance(result, dict):
+                if target_asset is not None:
+                    target_asset["detection_count"] = (
+                        len(det_list_ref) if det_list_ref is not None else active_total
+                    )
+                result["detection_count"] = active_total
+                result["persisted_detection_count"] = active_total
+                conn.execute("UPDATE jobs SET result_json=?, updated_at=? WHERE id=?", (_json(result), now, job_id))
+        return {
+            "job_id": job_id,
+            "run_id": run_id,
+            "asset_id": eff_asset_id,
+            "inserted_count": len(inserted_ids),
+            "detection_ids": inserted_ids,
+            "active_detection_count": active_total,
+        }
+
+
     def record_reviewed_missed_issues_bulk(
         self,
         *,

@@ -18,26 +18,30 @@ def test_main_launcher_installs_and_runs_from_permanent_versioned_source() -> No
 
 
 def test_optional_installers_share_permanent_non_editable_application_source() -> None:
-    optional = (
-        "Install_Training_Components.bat",
-        "Install_MCP_Components.bat",
-        "Install_Advanced_Localization_Components.bat",
-        "Install_Module_Vector_Components.bat",
-        "Install_ONNX_CUDA_Components.bat",
-        "Install_ONNX_DirectML_Components.bat",
-    )
-    for filename in optional:
+    optional = {
+        "Install_Training_Components.bat": "Training",
+        "Install_MCP_Components.bat": "MCP",
+        "Install_Advanced_Localization_Components.bat": "AdvancedLocalization",
+        "Install_Module_Vector_Components.bat": "ModuleVector",
+        "Install_ONNX_CUDA_Components.bat": "OnnxCuda",
+        "Install_ONNX_DirectML_Components.bat": "OnnxDirectML",
+        "Install_VLM_LoRA_Components.bat": "VlmLora",
+    }
+    for filename, comp_id in optional.items():
         content = (ROOT / filename).read_text(encoding="utf-8")
-        assert "Install_Application_Source.ps1" in content, filename
-        assert 'pip install -e "%APP_ROOT%[' not in content, filename
-        if filename.startswith("Install_ONNX_"):
-            assert 'pip install "%APP_DIR%[' in content, filename
-            assert 'pip download --only-binary=:all:' in content, filename
-            assert content.index("pip download") < content.index("pip uninstall"), filename
-            assert "ORT_ROLLBACK_DIR" in content, filename
-        else:
-            assert 'pip install --upgrade "%APP_DIR%[' in content, filename
-        assert 'set "PYTHONPATH=%APP_DIR%"' in content, filename
+        assert "Run_Installer_Locked.ps1" in content, filename
+        assert "Install_Component.ps1" in content, filename
+        assert f'-Component "{comp_id}"' in content, filename
+        assert len(content.splitlines()) <= 30, f"{filename} should remain a thin wrapper"
+
+    ps1 = (ROOT / "Install_Component.ps1").read_text(encoding="utf-8")
+    assert "Install_Application_Source.ps1" in ps1
+    assert "pip install -e" not in ps1
+    assert "'--only-binary=:all:'" in ps1
+    assert ps1.index("'download'") < ps1.index("pip uninstall")
+    assert "ORT_ROLLBACK_DIR" in ps1
+    assert "$env:PYTHONPATH = $appDir" in ps1
+    assert "finally {" in ps1 and "$instMutex.ReleaseMutex()" in ps1
 
 
 def test_permanent_source_installer_uses_staging_and_excludes_runtime_state() -> None:

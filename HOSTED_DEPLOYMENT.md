@@ -1,17 +1,3 @@
-## [2.13.0.8] - cp0268 - Audit, final-map accuracy and operator guidance (2026-12-29)
-
-- Fixed release-blocking duplicate mergeReviewedCorpus in bundled JS and missing state in the adjacent VLM component; all embedded scripts now parse.
-- Corrected optional previous-scan chronology/status/job identity, class validation, same-class spatial matching, all-assets matching before retention, repeated-call ID safety. Unregistered raw frames cannot prove physical identity. Review Import includes explicit prior-scan compare/recheck and annotate-only actions.
-- GeoJSON QC uses spatial STRtree indices instead of quadratic feature-pair scans; generic token/cookie redaction and blocking QC flags corrected.
-- Batch accuracy aggregates pre-review polygon TP/FP/FN and class precision/recall/F1 across unique completed scored runs; observed confidence reliability bins report support and are diagnostic, not calibrated probabilities.
-- Review > Exports > Final GeoJSON accuracy check compares actual exported polygons with independently hand-marked GeoJSON in EPSG:6933 using the existing one-to-one same-class IoU 0.50 matcher. Both inputs support declared CRS, require valid canonical issue classes and prediction confidence, and exclude layout/rejected features. Both Batch and final reports downloadable; instructions explain complete annotations, unseen sites, no leakage and distinction from pre-review scoring.
-- Restored 30-minute successful detection upload expiry from requested earlier implementation, including owned raw ZIP inputs. Background minute checks preserve local originals, outputs, active/retryable jobs, in-progress uploads, shared/registered files and newer images; raw ZIP extraction caches not explicitly covered.
-- Added separate no-Torch CI fast-test job, all-module syntax/Node check script and active-source version bump utility; full training/runtime CI remains separate and unchanged.
-
-Verification: source Python 3.10 AST across all manifest Python files, production syntax and three bundled JS scripts passed. 23 targeted worker/retention/UI tests and 9 export tests passed; later field/upload/JS run 27 passed, one missing-defusedxml environment failure; rerun of field scorer excluding missing package 7 passed. Synthetic multi-asset temporal, idempotence, 999-feature indexed QC/redaction, actual final GeoJSON TP/FP/FN, aggregate/reliability and 30-minute raw archive/ortho cleanup passed. Windows raster dependency DLL and pyreadline cleanup warnings observed. No frozen tests altered; no full live CUDA/QGIS/host acceptance.
-
-Outstanding: true independently validated per-class probability calibrator and confidence application, opt-in class-weight adaptation with leakage-safe training data, quantitative VLM-versus-human outcome audit, full operator preset workflow, explicit native GIS export (WGS84 is supported, reproject in GIS), frontend source splitting/API-based suite migration, full line-by-line verification, Cloudflare/Caddy live acceptance, and automatic inference-start temporal option wiring (manual Review action available). User deferred QGIS/website/future phases; preserve that scope. Prior-scan unmatched issues require evidence/human review; no automatic assertion of resolved status without current evidence.
-
 # Hosted deployment notes
 
 SolarPV defaults to the Windows desktop workflow. Hosted deployment is opt-in via `SOLARPV_DEPLOY_MODE=hosted` and requires `SOLARPV_DATA_ROOT`, `SOLARPV_API_TOKEN` and an explicit `SOLARPV_ALLOWED_HOSTS` list.
@@ -79,3 +65,16 @@ Application startup conservatively removes unreferenced completed browser upload
 ## Tenant Isolation Architecture (`HR-AUD-09`)
 
 Each hosted HelioRise deployment operates as a dedicated **single-tenant** instance sharing one `SOLARPV_DATA_ROOT` and `app.sqlite3` database. When integrating with a shared enterprise OIDC/JWKS identity provider, set `SOLARPV_ALLOWED_TENANT_ID=<your-tenant-id>` in `.env` so `authenticate_bearer_token()` rejects JWTs issued for any other `tenant_id` / `org_id` with HTTP 403 before route execution. For multi-tenant SaaS separation, deploy one isolated container + volume stack per tenant.
+
+
+## Detached GPU Training-Worker Overlay (`docker-compose.gpu-training-worker.yml`)
+Combine the multi-service topology with GPU overlays for detached inference and training:
+```bash
+docker compose -f docker-compose.multi.yml -f docker-compose.gpu-worker.yml -f docker-compose.gpu-training-worker.yml up --build
+```
+
+
+## Local-Host vs Cloud-Host Deployment Profiles (`AUD-27`)
+- **Local-Host Docker Workstation:** `docker compose -f docker-compose.yml -f docker-compose.gpu.yml -f docker-compose.local-host.yml up --build`
+- **Cloud-Host Multi-Service GPU Production:** `docker compose -f docker-compose.multi.yml -f docker-compose.gpu-worker.yml -f docker-compose.gpu-training-worker.yml -f docker-compose.cloud-host.yml up --build`
+- Inspect active profile readiness via `GET /api/v1/system/deployment-profiles`.

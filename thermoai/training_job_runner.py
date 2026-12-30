@@ -23,6 +23,97 @@ from .settings import FIELDS, SettingsError, resolve_training_workers, training_
 from .store import StoreError
 
 
+def _reconcile_completed_training_metadata(
+    metadata: dict[str, Any],
+    *,
+    run_dir: Path,
+    trainer: Any,
+    metrics: dict[str, Any] | None,
+    requested_epochs: int,
+    selected_weights: Path,
+    selected_sha256: str,
+) -> dict[str, Any]:
+    """Reconcile requested vs completed CSV/trainer epochs, stop reason & checkpoint hashes (B-1-20-T audit closure)."""
+    from .core.hashing import sha256_file
+
+    out = dict(metadata)
+    req_ep = max(1, int(requested_epochs))
+    csv_rows = 0
+    if isinstance(metrics, dict):
+        hist = metrics.get("history") or metrics.get("epochs")
+        if isinstance(hist, list):
+            csv_rows = len(hist)
+        elif isinstance(metrics.get("epoch_count"), int):
+            csv_rows = int(metrics["epoch_count"])
+    csv_path = run_dir / "results.csv"
+    if csv_rows == 0 and csv_path.is_file():
+        try:
+            lines = [ln for ln in csv_path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+            csv_rows = max(0, len(lines) - 1)
+        except OSError:
+            csv_rows = 0
+
+    trainer_ep: int | None = None
+    stopper_triggered = False
+    max_time_reached = False
+    trainer_stopped = False
+    if trainer is not None:
+        raw_ep = getattr(trainer, "epoch", None)
+        if isinstance(raw_ep, int) and raw_ep >= 0:
+            trainer_ep = raw_ep + 1
+        stopper = getattr(trainer, "stopper", None)
+        stopper_triggered = bool(getattr(stopper, "possible_stop", False))
+        trainer_stopped = bool(getattr(trainer, "stop", False))
+        t_lim = getattr(getattr(trainer, "args", None), "time", None)
+        t_start = getattr(trainer, "train_time_start", None)
+        if t_lim and t_start:
+            try:
+                import time as _time
+                max_time_reached = (_time.time() - float(t_start)) >= (float(t_lim) * 3600.0 * 0.98)
+            except (TypeError, ValueError):
+                max_time_reached = False
+
+    if max_time_reached:
+        stop_reason = "max_time_budget_reached"
+    elif stopper_triggered:
+        stop_reason = "early_stopping_patience"
+    elif csv_rows >= req_ep or (trainer_ep is not None and trainer_ep >= req_ep):
+        stop_reason = "completed_all_epochs"
+    elif trainer_stopped:
+        stop_reason = "trainer_stop_flag"
+    elif 0 < csv_rows < req_ep:
+        stop_reason = "early_return_before_requested_epochs"
+    else:
+        stop_reason = "completed"
+
+    best_p = run_dir / "weights" / "best.pt"
+    last_p = run_dir / "weights" / "last.pt"
+    base_w = str(out.get("base_weights") or out.get("pretrained_weights") or "").strip()
+    base_sha = None
+    if base_w:
+        bp = Path(base_w).expanduser()
+        if bp.is_file() and not bp.is_symlink():
+            try:
+                base_sha = sha256_file(bp)
+            except OSError:
+                base_sha = None
+
+    out["requested_epochs"] = req_ep
+    out["completed_epochs_csv"] = csv_rows
+    out["trainer_epoch_reached"] = trainer_ep
+    out["epoch_csv_reconciled"] = (trainer_ep is None) or (csv_rows == trainer_ep)
+    out["stop_reason"] = stop_reason
+    out["selected_checkpoint_kind"] = selected_weights.stem
+    out["selected_checkpoint_sha256"] = selected_sha256
+    if best_p.is_file() and not best_p.is_symlink():
+        out["best_checkpoint_sha256"] = selected_sha256 if selected_weights == best_p else sha256_file(best_p)
+    if last_p.is_file() and not last_p.is_symlink():
+        out["last_checkpoint_sha256"] = selected_sha256 if selected_weights == last_p else sha256_file(last_p)
+    if base_sha:
+        out["base_weights_sha256"] = base_sha
+    return out
+
+
 def _write_run_metadata(path: Path, metadata: dict[str, Any]) -> None:
     """Publish a complete JSON snapshot without exposing partially written metadata."""
     from .core.filesystem import atomic_write_json
@@ -820,6 +911,18 @@ def _run_training_stage_with_overnight_recovery(
             raise
 
 
+def _load_batch_feedback_class_repeat_extra(app_home: Path, project_id: str) -> dict[int, int] | None:
+    """Return optional per-class missed-issue repeat boosts from Batch Process feedback."""
+    if os.environ.get("SOLARPV_BATCH_FEEDBACK_BOOST", "1").strip().casefold() in {"0", "false", "no", "off"}:
+        return None
+    try:
+        from .batch_feedback import class_repeat_extra as _cre, load_training_feedback
+        return _cre(load_training_feedback(app_home, project_id)) or None
+    except Exception:
+        logging.getLogger(__name__).debug("Batch feedback boost unavailable", exc_info=True)
+        return None
+
+
 def execute_training_job(
     request: Any,
     *,
@@ -1381,13 +1484,7 @@ def execute_training_job(
 
                 _abort_if_cancelled("dataset preparation")
                 if prepared is None:
-                    _repeat_extra: dict[int, int] | None = None
-                    if os.environ.get("SOLARPV_BATCH_FEEDBACK_BOOST", "1").strip().casefold() not in {"0", "false", "no", "off"}:
-                        try:
-                            from .batch_feedback import class_repeat_extra as _cre, load_training_feedback
-                            _repeat_extra = _cre(load_training_feedback(app_home, training_project["id"])) or None
-                        except Exception:
-                            logging.getLogger(__name__).debug("Batch feedback boost unavailable", exc_info=True)
+                    _repeat_extra = _load_batch_feedback_class_repeat_extra(app_home, training_project["id"])
                     prepared = prepare_virtual_dataset(
                         dataset_parent_value,
                         app_home / "cache" / "datasets",
@@ -2470,6 +2567,15 @@ def execute_training_job(
             )
             store.link_run_model(training_run_id, model_id, output_path=run_dir, connection=connection)
             metadata["ended_utc"] = ended_utc
+            metadata = _reconcile_completed_training_metadata(
+                metadata,
+                run_dir=run_dir,
+                trainer=trainer,
+                metrics=metrics,
+                requested_epochs=int(epochs),
+                selected_weights=selected_weights,
+                selected_sha256=precomputed_model_sha256,
+            )
             _write_run_metadata(run_dir / "run_metadata.json", metadata)
             training_result = {"run_name": run_name, "run_dir": str(run_dir.resolve()),
                                "model_id": model_id, "dataset_id": dataset_id,

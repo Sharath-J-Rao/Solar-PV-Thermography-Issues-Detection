@@ -18,10 +18,26 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import unquote
 
-from fastapi import APIRouter, HTTPException, Query, Request
-from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
-from starlette.requests import ClientDisconnect
+
+try:
+    from fastapi import APIRouter, HTTPException, Query, Request
+    from fastapi.responses import FileResponse, JSONResponse
+    from starlette.requests import ClientDisconnect
+except ImportError:  # pragma: no cover - headless test fallback
+    from ._headless import HeadlessAPIRouter as APIRouter, HeadlessHTTPException as HTTPException, headless_param as Query  # type: ignore[assignment,misc]
+    Request = Any  # type: ignore[misc,assignment]
+    FileResponse = Any  # type: ignore[misc,assignment]
+
+    class ClientDisconnect(Exception):  # type: ignore[no-redef]
+        """Headless Starlette ClientDisconnect fallback."""
+
+    class JSONResponse:  # type: ignore[no-redef]
+        """Minimal JSONResponse fallback exposing ``body`` for headless quality-report callers."""
+
+        def __init__(self, content: Any = None, status_code: int = 200, **_kw: Any) -> None:
+            self.status_code = status_code
+            self.body = json.dumps(content, ensure_ascii=False).encode("utf-8")
 
 from .. import __version__ as APP_VERSION
 from ..filesystem import (
@@ -33,6 +49,202 @@ from ..filesystem import (
 )
 from ..schemas import DetectRequest
 from ..store import SQLiteStore, StoreError
+
+class PluginDetectRequest(DetectRequest):
+    """QGIS / SenseHawk paired-resource detection contract extending ``DetectRequest`` backward-compatibly."""
+
+    client: str | None = Field(default=None, max_length=64)
+    client_version: str | None = Field(default=None, max_length=64)
+    project_uid: str | None = Field(default=None, max_length=128)
+    organization_uid: str | None = Field(default=None, max_length=128)
+    scan_id: str | None = Field(default=None, max_length=128)
+    site_id: str | None = Field(default=None, max_length=128)
+    ortho: str | None = Field(default=None, max_length=2048)
+    orthomosaic: str | None = Field(default=None, max_length=2048)
+    compressedImages: str | None = Field(default=None, max_length=2048)
+    images_zip: str | None = Field(default=None, max_length=2048)
+    calibratedParameters: str | dict[str, Any] | None = None
+    externalCalibratedParameters: str | dict[str, Any] | None = None
+    idempotency_key: str | None = Field(default=None, max_length=256)
+    require_paired_inputs: bool | None = None
+
+
+def _resolve_and_validate_qgis_detect_request(
+    request: PluginDetectRequest,
+    *,
+    app_home: Path,
+    store: SQLiteStore,
+    allowed_root: Path | None,
+    principal: Any = None,
+) -> tuple[DetectRequest, dict[str, Any], dict[str, Any] | None]:
+    """Normalize paired SenseHawk/QGIS inputs, enforce strict pair presence when requested, and check idempotency."""
+    import hashlib as _hashlib
+    from ..core.filesystem import atomic_write_json
+
+    used_paired_aliases = any(
+        bool(getattr(request, k, None))
+        for k in ("ortho", "orthomosaic", "compressedImages", "images_zip", "calibratedParameters", "externalCalibratedParameters")
+    )
+    eff_ortho = str(request.asset_path or request.ortho or request.orthomosaic or "").strip() or None
+    eff_raw = str(request.raw_folder_path or request.compressedImages or request.images_zip or "").strip() or None
+
+    must_pair = bool(request.require_paired_inputs) or (
+        used_paired_aliases and "mode" not in getattr(request, "model_fields_set", set())
+    )
+    if must_pair and (not eff_ortho or not eff_raw):
+        missing_parts = []
+        if not eff_ortho:
+            missing_parts.append("ortho (orthomosaic)")
+        if not eff_raw:
+            missing_parts.append("compressedImages (Images ZIP)")
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"Paired QGIS/SenseHawk thermal detection is missing required resource(s): {', '.join(missing_parts)}. "
+                "Refusing silent orthomosaic-only fallback."
+            ),
+        )
+
+    for label_res, val_res in (("orthomosaic", eff_ortho), ("images_zip", eff_raw)):
+        if not val_res:
+            continue
+        from ..object_storage import ObjectStorageError, parse_object_uri
+        from ..auth import tenant_allows_storage_uri
+        try:
+            location = parse_object_uri(val_res)
+        except ObjectStorageError as exc:
+            raise HTTPException(status_code=422, detail=f"Unsupported {label_res} source.") from exc
+        permitted, reason = tenant_allows_storage_uri(principal, location, store=store)
+        if not permitted:
+            raise HTTPException(status_code=403, detail=reason or "Source access denied.")
+        if location.is_remote:
+            continue
+        cand_p = Path(location.key).expanduser()
+        if allowed_root is not None:
+            try:
+                reject_linked_path_components(allowed_root, cand_p, label=f"Plugin {label_res}")
+                cand_p = resolve_within_root(allowed_root, cand_p, label=f"Plugin {label_res}", must_exist=False)
+            except PathBoundaryError as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+        if must_pair:
+            if is_link_or_reparse_point(cand_p) or not cand_p.exists():
+                raise HTTPException(status_code=422, detail=f"Paired {label_res} resource does not exist or is unsafe: {cand_p.name}")
+            if cand_p.is_file() and cand_p.stat().st_size == 0:
+                raise HTTPException(status_code=422, detail=f"Paired {label_res} file is empty: {cand_p.name}")
+
+    eff_cal_path = str(request.calibration_path or "").strip() or None
+    cal_attached = bool(eff_cal_path)
+    cal_inline_payload: dict[str, Any] = {}
+    for cal_key in ("calibratedParameters", "externalCalibratedParameters"):
+        cal_val = getattr(request, cal_key, None)
+        if isinstance(cal_val, str) and cal_val.strip():
+            cal_attached = True
+            if not eff_cal_path:
+                eff_cal_path = cal_val.strip()
+        elif isinstance(cal_val, dict) and cal_val:
+            cal_attached = True
+            cal_inline_payload[cal_key] = cal_val
+
+    if cal_inline_payload and not eff_cal_path:
+        cal_dir = (allowed_root or app_home) / "uploads" / "plugin_calibration"
+        cal_bytes = json.dumps(cal_inline_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        if len(cal_bytes) > 16 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="Inline calibration exceeds 16 MiB.")
+        cal_dir.mkdir(parents=True, exist_ok=True)
+        cal_hash = _hashlib.sha256(cal_bytes).hexdigest()[:16]
+        # Preserve actual Pix4D pose files under names the registration loader recognizes.
+        text_payloads = {
+            key: value["file_text"] for key, value in cal_inline_payload.items()
+            if isinstance(value.get("file_text"), str) and value["file_text"].strip()
+        }
+        if text_payloads:
+            from ..core.filesystem import atomic_write_text
+            cal_folder = cal_dir / f"sensehawk_calibration_{cal_hash}"
+            cal_folder.mkdir(parents=True, exist_ok=True)
+            names = {
+                "calibratedParameters": "calibrated_camera_parameters.txt",
+                "externalCalibratedParameters": "calibrated_external_camera_parameters.txt",
+            }
+            for key, contents in text_payloads.items():
+                target = cal_folder / names[key]
+                atomic_write_text(target, contents)
+            atomic_write_json(cal_folder / "calibration_metadata.json", cal_inline_payload, indent=2, ensure_ascii=False)
+            eff_cal_path = str(cal_folder)
+        else:
+            cal_file = cal_dir / f"sensehawk_calibration_{cal_hash}.json"
+            if not cal_file.exists():
+                atomic_write_json(cal_file, cal_inline_payload, indent=2, ensure_ascii=False)
+            eff_cal_path = str(cal_file)
+
+    if eff_cal_path:
+        from ..object_storage import ObjectStorageError, parse_object_uri
+        from ..auth import tenant_allows_storage_uri
+        try:
+            cal_location = parse_object_uri(eff_cal_path)
+        except ObjectStorageError as exc:
+            raise HTTPException(status_code=422, detail="Calibration must be an uploaded file or supported object-storage URI.") from exc
+        ok, reason = tenant_allows_storage_uri(principal, cal_location, store=store)
+        if not ok:
+            raise HTTPException(status_code=403, detail=reason or "Calibration access denied.")
+        if not cal_location.is_remote and allowed_root is not None:
+            try:
+                reject_linked_path_components(allowed_root, Path(cal_location.key), label="Plugin calibration")
+                eff_cal_path = str(resolve_within_root(allowed_root, Path(cal_location.key), label="Plugin calibration", must_exist=True))
+            except PathBoundaryError as exc:
+                raise HTTPException(status_code=403, detail="Calibration is outside the permitted hosted directories.") from exc
+
+    eff_mode = str(request.mode or "orthomosaic_only")
+    if eff_ortho and eff_raw and (
+        must_pair or ("mode" not in getattr(request, "model_fields_set", set()) and used_paired_aliases)
+    ):
+        if eff_mode == "orthomosaic_only":
+            eff_mode = "orthomosaic_with_raw_fallback"
+
+    idem_key = str(request.idempotency_key or "").strip() or None
+    # Never return another authenticated operator's job; project/scan scope is part of reuse.
+    owner_scope = None
+    if principal is not None:
+        scope_bytes = json.dumps([str(getattr(principal, "tenant_id", "")), str(getattr(principal, "subject", ""))]).encode()
+        owner_scope = _hashlib.sha256(scope_bytes).hexdigest()
+    def normalized(value):
+        return str(value or "").strip() or None
+    mission_scope = {key: normalized(getattr(request,key,None)) for key in
+                     ("project_uid","organization_uid","scan_id","site_id")}
+    if idem_key and hasattr(store, "list_jobs"):
+        proj = store.ensure_default_project() or {}
+        pid = str(proj.get("id") or "default")
+        for existing in store.list_jobs(pid, limit=100):
+            if str(existing.get("kind") or "") != "inference" or str(existing.get("status") or "") not in {"queued","running","completed"}:
+                continue
+            ex_full = store.get_job(str(existing["id"])) if "request" not in existing else existing
+            ex_ctx = ((ex_full or {}).get("request") or {}).get("sensehawk_context")
+            if (isinstance(ex_ctx, dict) and ex_ctx.get("idempotency_key") == idem_key
+                    and ex_ctx.get("owner_scope") == owner_scope
+                    and all(normalized(ex_ctx.get(key)) == value for key,value in mission_scope.items())):
+                return request, ex_ctx, {"job_id":str(existing["id"]), "run_id":(ex_full or existing).get("run_id"),
+                                         "status":str(existing.get("status")), "reused_idempotent":True}
+
+    sh_ctx: dict[str, Any] = {
+        "client": str(request.client or "qgis").strip()[:64],
+        "client_version": str(request.client_version or "").strip()[:64] or None,
+        "project_uid": str(request.project_uid or "").strip()[:128] or None,
+        "organization_uid": str(request.organization_uid or "").strip()[:128] or None,
+        "scan_id": str(request.scan_id or "").strip()[:128] or None,
+        "site_id": str(request.site_id or "").strip()[:128] or None,
+        "idempotency_key": idem_key,
+        "owner_scope": owner_scope,
+        "paired_inputs": bool(eff_ortho and eff_raw),
+        "calibration_attached": cal_attached,
+        "calibration_status": "attached" if cal_attached else "not_provided",
+    }
+
+    base_payload = {k: getattr(request, k) for k in DetectRequest.model_fields}
+    base_payload["mode"] = eff_mode
+    base_payload["asset_path"] = eff_ortho
+    base_payload["raw_folder_path"] = eff_raw
+    base_payload["calibration_path"] = eff_cal_path
+    return DetectRequest(**base_payload), sh_ctx, None
+
 
 _PLUGIN_API_VERSION = "1.1"
 _PLUGIN_OWNERSHIP_MARKER = b"SolarPV plugin upload v1\n"
@@ -52,6 +264,14 @@ class PluginReviewRequest(BaseModel):
 
     action: str = Field(..., description="One of: approve, confirmed, reject, needs_review, exclude, undo")
     notes: str | None = Field(default=None, max_length=2000)
+
+class PluginBulkReviewRequest(BaseModel):
+    """Batch review handback from QGIS to confirm, reject, or exclude multiple detections atomically."""
+
+    detection_ids: list[str] = Field(..., min_length=1, max_length=10000)
+    action: str = Field(..., min_length=1, max_length=32)
+    notes: str = Field(default="", max_length=2000)
+
 
 
 def _sanitize_filename(name: str | None) -> str:
@@ -190,8 +410,24 @@ def build_qgis_plugin_router(
                 "open_manual_workspace": "/api/v1/detect/open-manual-workspace",
                 "reflectance_map": "/api/v1/detect/{job_id}/reflectance-map",
                 "import_missed_geojson": "/api/v1/detect/{job_id}/import-missed-geojson",
+                "job_kml": "/api/v1/plugin/jobs/{job_id}/kml",
+                "job_quality_report": "/api/v1/plugin/jobs/{job_id}/quality-report",
+                "job_review_batch": "/api/v1/plugin/jobs/{job_id}/review-batch",
+                "issue_raw_image": "/api/v1/detect/{job_id}/detections/{detection_id}/issue-raw-image/{slot}",
+                "reconcile_previous_scan": "/api/v1/detect/{job_id}/reconcile-previous-scan",
+                "batch_feedback": "/api/v1/detect/batch-feedback",
                 "export_yolo_dataset": "/api/v1/detect/{job_id}/export-yolo-dataset",
                 "export_vlm_sft_rag": "/api/v1/vlm/export-sft-rag",
+            },
+            "capabilities": {
+                "geojson_quality_engine": True,
+                "option2_gps_nearest_markers": True,
+                "sensehawk_paired_handoff": True,
+                "idempotent_submission": True,
+                "vlm_macro_scanner": True,
+                "calibrated_confidence": True,
+                "bulk_review_handback": True,
+                "multiscan_reconciliation_modes": ["conservative_retain", "annotate_only", "verified_only_retain"],
             },
         }
 
@@ -371,9 +607,27 @@ def build_qgis_plugin_router(
                 shutil.rmtree(target_dir, ignore_errors=True)
 
     @router.post("/detect", status_code=202)
-    def plugin_start_detect(request: DetectRequest) -> dict[str, Any]:
-        """Start an inference job on an uploaded or accessible orthomosaic / image set."""
-        return run_detection_fn(request)
+    def plugin_start_detect(request: PluginDetectRequest, http_request: Request = None) -> dict[str, Any]:
+        """Start an inference job from QGIS (supports standard DetectRequest and paired SenseHawk ortho + compressedImages)."""
+        base_req, sh_ctx, reused = _resolve_and_validate_qgis_detect_request(
+            request, app_home=app_home, store=store, allowed_root=hosted_data_root,
+            principal=getattr(getattr(http_request, "state", None), "principal", None),
+        )
+        if reused is not None:
+            return reused
+        out = run_detection_fn(base_req)
+        jid = str((out or {}).get("job_id") or "").strip()
+        if jid and any(sh_ctx.get(k) for k in ("project_uid", "organization_uid", "scan_id", "site_id", "idempotency_key", "paired_inputs", "calibration_attached")):
+            try:
+                j_cur = store.get_job(jid)
+                if isinstance(j_cur, dict):
+                    req_doc = dict(j_cur.get("request") or {})
+                    req_doc["sensehawk_context"] = sh_ctx
+                    with store.transaction() as conn:
+                        conn.execute("UPDATE jobs SET request_json=? WHERE id=?", (json.dumps(req_doc, ensure_ascii=False), jid))
+            except Exception:
+                logging.getLogger(__name__).debug("SenseHawk context stamp skipped for %s", jid, exc_info=True)
+        return {**(out if isinstance(out, dict) else {}), "sensehawk_context": sh_ctx}
 
     @router.get("/jobs/{job_id}")
     def plugin_job_status(job_id: str) -> dict[str, Any]:
@@ -409,10 +663,17 @@ def build_qgis_plugin_router(
             "reflectance_map_path": result.get("reflectance_map_path") or (job.get("request") or {}).get("reflectance_map_path"),
             "geojson_url": f"/api/v1/plugin/jobs/{job_id}/geojson" if job.get("status") == "completed" else None,
             "kml_url": f"/api/v1/plugin/jobs/{job_id}/kml" if job.get("status") == "completed" else None,
+            "quality_report_url": f"/api/v1/plugin/jobs/{job_id}/quality-report" if job.get("status") == "completed" else None,
+            "review_batch_url": f"/api/v1/plugin/jobs/{job_id}/review-batch" if job.get("status") == "completed" else None,
+            "issue_raw_image_url_template": f"/api/v1/detect/{job_id}/detections/{{detection_id}}/issue-raw-image/{{slot}}" if job.get("status") == "completed" else None,
+            "reconcile_previous_url": f"/api/v1/detect/{job_id}/reconcile-previous-scan" if job.get("status") == "completed" else None,
             "image_zip_url": f"/api/v1/plugin/jobs/{job_id}/image-zip" if job.get("status") == "completed" else None,
             "yolo_dataset_zip_url": f"/api/v1/detect/{job_id}/export-yolo-dataset" if job.get("status") == "completed" else None,
             "reflectance_map_url": f"/api/v1/detect/{job_id}/reflectance-map" if job.get("status") == "completed" else None,
             "clear_all_url": f"/api/v1/detect/{job_id}/clear-all" if job.get("status") == "completed" else None,
+            "module_type": result.get("module_type") or (job.get("request") or {}).get("module_type"),
+            "vlm_review_summary": result.get("vlm_review_summary"),
+            "reconciliation_summary": result.get("previous_scan_reconciliation"),
             "assets": assets_summary,
         }
 
@@ -420,10 +681,12 @@ def build_qgis_plugin_router(
     def plugin_export_geojson(
         job_id: str,
         review_status: str = Query(default="all", description="Filter: all, approved, confirmed, needs_review, rejected"),
+        format: str = Query(default="heliorise", description="Export schema: 'heliorise' (default) or 'sensehawk' (strict platform schema, no extra columns)"),
+        group_uid: str = Query(default="", description="Optional SenseHawk groupUid for format=sensehawk"),
     ) -> JSONResponse:
         """Send georeferenced OBB detections as a GeoJSON FeatureCollection to QGIS."""
         from ..config import load_class_map
-        from ..export import ExportError, build_inference_geojson
+        from ..export import ExportError, build_inference_geojson, build_sensehawk_platform_geojson
 
         job = store.get_job(job_id)
         if job is None or job.get("kind") != "inference":
@@ -501,10 +764,39 @@ def build_qgis_plugin_router(
 
         if not export_assets:
             return JSONResponse(content={"type": "FeatureCollection", "features": []})
+        sh_ctx = dict_or_empty((job.get("request") or {}).get("sensehawk_context"))
         try:
-            geojson = build_inference_geojson(export_assets, class_map=load_class_map())
+            from ..batch_feedback import load_calibration
+            extra_meta: dict[str, Any] = {
+                "job_id": job_id,
+                "confidence_calibration": load_calibration(app_home, str(job.get("project_id") or "")),
+            }
+            for ctx_k in ("project_uid", "organization_uid", "scan_id", "site_id", "calibration_status"):
+                if sh_ctx.get(ctx_k) is not None:
+                    extra_meta[ctx_k] = sh_ctx[ctx_k]
+            geojson = build_inference_geojson(
+                export_assets,
+                class_map=load_class_map(),
+                metadata=extra_meta,
+            )
+            if any(sh_ctx.get(k) for k in ("project_uid", "organization_uid", "scan_id", "site_id")):
+                for feat in geojson.get("features") or []:
+                    props = feat.get("properties")
+                    if isinstance(props, dict):
+                        props.setdefault("job_id", job_id)
+                        for ctx_k in ("project_uid", "organization_uid", "scan_id", "site_id"):
+                            if sh_ctx.get(ctx_k) and not props.get(ctx_k):
+                                props[ctx_k] = sh_ctx[ctx_k]
         except ExportError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        fmt = format.strip().lower() if isinstance(format, str) else "heliorise"
+        grp = group_uid.strip() if isinstance(group_uid, str) else ""
+        if fmt == "sensehawk":
+            geojson = build_sensehawk_platform_geojson(
+                geojson,
+                project_uid=str(sh_ctx.get("project_uid") or ""),
+                group_uid=grp or str(sh_ctx.get("group_uid") or ""),
+            )
         return JSONResponse(content=geojson)
 
     @router.get("/jobs/{job_id}/kml")
@@ -743,5 +1035,91 @@ def build_qgis_plugin_router(
             status_code=422,
             detail=f"Unsupported plugin review action '{action}'. Use approve, confirmed, reject, needs_review, exclude, or undo.",
         )
+
+    @router.get("/jobs/{job_id}/quality-report")
+    def plugin_job_quality_report(
+        job_id: str,
+        review_status: str = Query(default="all", description="Filter: all, approved, confirmed, needs_review, rejected"),
+    ) -> dict[str, Any]:
+        """Return GeoJSON Quality Engine QC summary and inspection status for QGIS without full geometry transfer."""
+        import json as _json
+        resp = plugin_export_geojson(job_id, review_status=review_status)
+        body = _json.loads(bytes(resp.body).decode("utf-8"))
+        meta = body.get("metadata") if isinstance(body.get("metadata"), dict) else {}
+        qe = meta.get("quality_engine") if isinstance(meta.get("quality_engine"), dict) else {}
+        return {
+            "job_id": job_id,
+            "feature_count": len(body.get("features") or []),
+            "inspection_status": qe.get("inspection_status") or "ready_for_human_qc",
+            "confidence_calibration_applied": bool(meta.get("confidence_calibration_applied", False)),
+            "calibrated_class_count": int(meta.get("calibrated_class_count") or 0),
+            "quality_report": qe,
+        }
+
+    @router.post("/jobs/{job_id}/review-batch")
+    def plugin_bulk_review_job_detections(job_id: str, request: PluginBulkReviewRequest) -> dict[str, Any]:
+        """Receive atomic bulk confirm/reject/exclude review handback from QGIS for a completed job."""
+        job = store.get_job_summary(job_id) if hasattr(store, "get_job_summary") else store.get_job(job_id)
+        if job is None or job.get("kind") != "inference":
+            raise HTTPException(status_code=404, detail="Inference job not found.")
+        action = str(request.action or "").strip().lower()
+        status_map = {
+            "approve": ("confirmed", False),
+            "approved": ("confirmed", False),
+            "confirm": ("confirmed", False),
+            "confirmed": ("confirmed", False),
+            "reject": ("rejected", False),
+            "rejected": ("rejected", False),
+            "exclude": ("rejected", True),
+            "needs_review": ("needs_review", False),
+        }
+        if action not in status_map:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Unsupported bulk review action '{action}'. Use approve, confirm, reject, exclude, or needs_review.",
+            )
+        target_status, target_excluded = status_map[action]
+        clean_ids = [str(x or "").strip() for x in request.detection_ids if str(x or "").strip()]
+        if not clean_ids:
+            raise HTTPException(status_code=422, detail="Provide at least one non-empty detection_id.")
+        try:
+            res = store.bulk_review_detections(
+                job_id,
+                clean_ids,
+                status=target_status,
+                excluded=target_excluded,
+                notes=str(request.notes or ""),
+            )
+        except StoreError as exc:
+            status_code = 404 if str(exc).startswith("Unknown") else 422
+            raise HTTPException(status_code=status_code, detail=str(exc)) from exc
+        updated_ids = list(res.get("updated_ids") or [])
+        pid_s = str(job.get("project_id") or "")
+        if updated_ids and pid_s:
+            if target_excluded or target_status == "rejected":
+                try:
+                    from ..annotation import remove_confirmed_positive_feedback_bulk
+                    remove_confirmed_positive_feedback_bulk(
+                        app_home / "reviewed_confirmed_positives" / pid_s,
+                        job_id=job_id,
+                        detection_ids=updated_ids,
+                    )
+                except Exception:
+                    logging.getLogger(__name__).debug("Plugin bulk TP removal skipped", exc_info=True)
+            elif target_status == "confirmed" and not target_excluded and len(updated_ids) <= 250:
+                try:
+                    from ..annotation import sync_confirmed_positive_feedback_for_detection
+                    for did in updated_ids:
+                        sync_confirmed_positive_feedback_for_detection(
+                            store=store, app_home=app_home, job_id=job_id, detection_id=did
+                        )
+                except Exception:
+                    logging.getLogger(__name__).debug("Plugin bulk TP sync skipped", exc_info=True)
+        return {
+            **res,
+            "job_id": job_id,
+            "review_status": target_status,
+            "excluded": target_excluded,
+        }
 
     return router

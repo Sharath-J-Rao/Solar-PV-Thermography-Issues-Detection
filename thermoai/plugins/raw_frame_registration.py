@@ -19,7 +19,6 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 from xml.etree import ElementTree as ET
 
-from ..xml_metadata import parse_metadata_xml
 
 import numpy as np
 
@@ -346,6 +345,7 @@ def _parse_xmp_gps_coord(raw_value: Any, ref_value: Any = None) -> float | None:
 def _xml_poses(path: Path, default_crs: str, override_crs: str | None) -> list[CameraPose]:
     """Read position references from Metashape-style camera XML or XMP sidecars."""
     try:
+        from ..xml_metadata import parse_metadata_xml
         root = parse_metadata_xml(_read_text(path))
     except (ET.ParseError, OSError):
         return []
@@ -467,7 +467,9 @@ def load_camera_pose_index(
                     continue
                 if candidate.suffix.casefold() in supported and candidate.is_file():
                     files.append(candidate)
-    files = [p for p in files if p.suffix.casefold() in supported]
+    # Pix4D intrinsics are retained for provenance, not misread as camera positions.
+    files = [p for p in files if p.suffix.casefold() in supported
+             and p.name.casefold() != "calibrated_camera_parameters.txt"]
     if len(files) > 5000:
         raise ValueError("The calibration input contains more than 5,000 candidate files; select the relevant export folder.")
     index: dict[str, CameraPose | None] = {}
@@ -571,6 +573,7 @@ def _parse_xmp_packet_fields(xml_text: str) -> dict[str, str]:
         if end_idx > start_idx:
             xml_text = xml_text[start_idx:end_idx + len("</x:xmpmeta>")]
     try:
+        from ..xml_metadata import parse_metadata_xml
         root = parse_metadata_xml(xml_text.strip())
     except ET.ParseError:
         return flat

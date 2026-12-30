@@ -1,0 +1,14 @@
+# AUD-27 Local-Host Workstation Overlay (LAN / Cloudflare Tunnel + GPU + optional host datasets mount)
+# Usage: docker compose -f docker-compose.yml -f docker-compose.gpu.yml -f docker-compose.local-host.yml up --build
+services:
+  solarpv:
+    environment:
+      SOLARPV_DEPLOY_MODE: hosted
+      SOLARPV_PROFILE: local_host_docker
+      SOLARPV_INFERENCE_DISPATCH_MODE: embedded
+      SOLARPV_TRAINING_DISPATCH_MODE: embedded
+      SOLARPV_ENABLE_EXTERNAL_CLIENT_API: "1"
+    volumes:
+      - solarpv_data:/data
+      # Optional read/write bind mount for a local workstation dataset directory:
+      # - "${SOLARPV_HOST_DATA_DIR:-./local_data}:/data/host_datasets"

@@ -208,6 +208,22 @@ class StandaloneVLMChatRequest(BaseModel):
     attachment_ids: list[str] = Field(default_factory=list, max_length=6)
 
 
+class VLMMacroScanRequest(BaseModel):
+    """Validated request schema for HR-98/HR-130 VLM Macro Scanner (`/api/v1/vlm/scan-macro`)."""
+    conversation_id: str | None = Field(default=None, max_length=64)
+    job_id: str = Field(min_length=1, max_length=128)
+    asset_path: str | None = Field(default=None, max_length=4096)
+    classes: list[str] | None = Field(default=None, max_length=10)
+    mode: str = Field(default="fast", pattern="^(fast|deep)$")
+    budget_seconds: float | None = Field(default=None, ge=1.0, le=180.0)
+    top_k_windows: int = Field(default=4, ge=1, le=16)
+    grid_rows: int = Field(default=1, ge=1, le=4)
+    grid_cols: int = Field(default=1, ge=1, le=4)
+    min_confidence: float = Field(default=0.55, ge=0.10, le=0.99)
+    max_proposals: int = Field(default=40, ge=1, le=100)
+    instruction: str = Field(default="", max_length=2000)
+
+
 class ClearAllDetectionsRequest(BaseModel):
     """Validated request/response schema for clear all detections request."""
     asset_path: str | None = Field(default=None, max_length=4096)
@@ -417,6 +433,9 @@ class DetectRequest(BaseModel):
     previous_scan_reconciliation_mode: Literal["conservative_retain", "annotate_only", "verified_only_retain"] = "conservative_retain"
     previous_scan_job_id: str | None = Field(default=None, max_length=128)
     previous_scan_geojson_path: str | None = Field(default=None, max_length=2048)
+    enable_vlm_macro_scan: bool = False
+    vlm_macro_scan_mode: Literal["fast", "deep"] = "fast"
+    vlm_macro_scan_budget_seconds: float | None = Field(default=None, ge=1.0, le=180.0)
 
 
 class GeoJSONDetectionInput(BaseModel):

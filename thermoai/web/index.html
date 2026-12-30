@@ -15311,6 +15311,10 @@ function AiVlmSidebar({ open, onClose, activeTab, onNavigate, selectedBox, activ
 			children: [
 				import_jsx_runtime.jsx("div", { className: "font-semibold text-[11px] text-[var(--text-primary)]", children: toText(pa.title || pa.tool, "Approval required") }),
 				Boolean(pa.summary) && import_jsx_runtime.jsx("div", { className: "text-[11px] text-[var(--text-secondary)]", children: toText(pa.summary) }),
+				Boolean(pa.preview_data_url) && import_jsx_runtime.jsx("div", {
+					className: "overflow-hidden rounded border border-[var(--border-hairline)] bg-slate-950",
+					children: import_jsx_runtime.jsx("img", { src: pa.preview_data_url, alt: "VLM Macro Scan Preview", className: "max-h-44 w-full object-contain" })
+				}),
 				pa.status && pa.status !== "pending"
 					? import_jsx_runtime.jsx("span", { className: "font-mono text-[10px] uppercase text-[var(--text-muted)]", children: toText(pa.status) })
 					: import_jsx_runtime.jsxs("div", {
@@ -15365,6 +15369,48 @@ function AiVlmSidebar({ open, onClose, activeTab, onNavigate, selectedBox, activ
 			}]);
 		} finally {
 			setCopilotBusy(false);
+		}
+	}
+	async function runVlmMacroScan(scanMode = "fast") {
+		if (!activeJobId) {
+			notify("Open a completed detection run first to run VLM Macro Scan.", "warn");
+			return;
+		}
+		if (vlmBusy) return;
+		const effMode = scanMode === "deep" ? "deep" : "fast";
+		const instr = vlmInput.trim();
+		setVlmMsgs((prev) => [...prev, {
+			id: `u-${Date.now()}`,
+			role: "user",
+			content: instr ? `Scan Macro (${effMode}): ${instr}` : `Scan Macro (${effMode} · String / Tracker / Combiner Box Offline)`,
+			timestamp: (/* @__PURE__ */ new Date()).toLocaleTimeString()
+		}]);
+		setVlmBusy(true);
+		try {
+			const res = await post("/api/v1/vlm/scan-macro", {
+				conversation_id: ensureUuid("vlm.sidebarConvId"),
+				job_id: activeJobId,
+				mode: effMode,
+				instruction: instr,
+				grid_rows: effMode === "deep" ? 2 : 1,
+				grid_cols: effMode === "deep" ? 2 : 1
+			});
+			const rawActs = Array.isArray(res?.pending_actions) ? res.pending_actions : [];
+			setVlmMsgs((prev) => [...prev, {
+				id: `a-${Date.now()}`,
+				role: "assistant",
+				content: res?.reply || "Macro scan completed.",
+				pending: rawActs,
+				timestamp: (/* @__PURE__ */ new Date()).toLocaleTimeString()
+			}]);
+			const stTag = res?.partial ? ` (${res?.status || "partial"} · ${Math.round(Number(res?.coverage_pct || 0))}% coverage)` : "";
+			notify(rawActs.length ? `VLM Macro Scanner proposed ${res?.proposal_count || 0} anomaly box(es)${stTag}.` : `VLM Macro Scanner found 0 new macro anomalies${stTag}.`, rawActs.length ? "ok" : (res?.partial ? "warn" : "info"));
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : "VLM Macro Scan failed.";
+			setVlmMsgs((prev) => [...prev, { id: `e-${Date.now()}`, role: "system", content: msg, timestamp: (/* @__PURE__ */ new Date()).toLocaleTimeString() }]);
+			notify(msg, "err");
+		} finally {
+			setVlmBusy(false);
 		}
 	}
 	async function sendVlm(customPrompt, vlmMode = "chat") {
@@ -15788,6 +15834,14 @@ function AiVlmSidebar({ open, onClose, activeTab, onNavigate, selectedBox, activ
 												void sendVlm(vlmInput.trim(), "triage_queue");
 											},
 											children: [import_jsx_runtime.jsx(Zap, { className: "h-3 w-3" }), " 3. Triage Queue"]
+										}),
+										import_jsx_runtime.jsxs(Button, {
+											variant: "outline",
+											size: "xs",
+											disabled: vlmBusy || !activeJobId,
+											title: "HR-98/HR-130: Fast macro scan (Shift+Click for Deep 2x2 grid scan) for String Hot/Short, Tracker Malfunction, Table Disorientation & Combiner Box Offline",
+											onClick: (ev) => void runVlmMacroScan(ev?.shiftKey ? "deep" : "fast"),
+											children: [import_jsx_runtime.jsx(ScanSearch, { className: "h-3 w-3" }), " Scan Macro"]
 										}), import_jsx_runtime.jsx(Button, { variant: "outline", size: "xs", disabled: vlmBusy || !activeJobId || !vlmInput.trim(), onClick: () => void sendVlm(vlmInput.trim(), "pattern_review"), children: "Review keep/reject pattern (16 at a time)", title: "Type a pattern rule (keep clear cell hotspots; reject reflection bands). Click again for next page. Approve only verified proposals; uncertain detections remain unchanged." })
 									]
 								}),
@@ -18053,9 +18107,23 @@ function CanvasAnnotatorView({ classes, notify, onOpenSourceModal, assetInfo, la
 			origin: pan
 		});
 	}
+	const panRafRef = import_react.useRef(null);
+	const pendingPanRef = import_react.useRef(null);
+	import_react.useEffect(() => () => {
+		if (panRafRef.current !== null) {
+			cancelAnimationFrame(panRafRef.current);
+			panRafRef.current = null;
+		}
+	}, []);
 	function handlePointerMove(e) {
 		if (panning) {
-			setPan([panning.origin[0] + (e.clientX - panning.start[0]), panning.origin[1] + (e.clientY - panning.start[1])]);
+			pendingPanRef.current = [panning.origin[0] + (e.clientX - panning.start[0]), panning.origin[1] + (e.clientY - panning.start[1])];
+			if (panRafRef.current === null) {
+				panRafRef.current = requestAnimationFrame(() => {
+					panRafRef.current = null;
+					if (pendingPanRef.current) setPan(pendingPanRef.current);
+				});
+			}
 			return;
 		}
 		const pt = toImageCoords(e.clientX, e.clientY);
@@ -20183,7 +20251,7 @@ function DetectPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 	const [batchPenalizeFp, setBatchPenalizeFp] = usePersistedState("det.batchPenalizeFp", false);
 	const [batchExcludeHotspot2x, setBatchExcludeHotspot2x] = usePersistedState("det.batchExcludeHotspot2x", true);
 	const [batchSkipDone, setBatchSkipDone] = usePersistedState("det.batchSkipDone", true);
-	const [inferMode, setInferMode] = usePersistedState("det.inferMode", "orthomosaic_only");
+	const [inferMode, setInferMode] = usePersistedState("det.inferMode", "orthomosaic_with_raw_fallback");
 	const [reflectancePath, setReflectancePath] = usePersistedState("det.reflectancePath", "");
 	const [rawFolderPath, setRawFolderPath] = usePersistedState("det.rawFolderPath", "");
 	const [calibrationPath, setCalibrationPath] = usePersistedState("det.calibrationPath", "");
@@ -20217,6 +20285,10 @@ function DetectPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 		return () => window.removeEventListener("heliorise:modules-updated", onMod);
 	}, []);
 	const [autoVlmReview, setAutoVlmReview] = usePersistedState("det.autoVlmReview", () => SERVER_SETTINGS_CACHE?.VLM?.AutoReviewEnabled ?? true);
+	const [reconcilePrevScan, setReconcilePrevScan] = usePersistedState("det.reconcilePrevScan", false);
+	const [reconcilePrevMode, setReconcilePrevMode] = usePersistedState("det.reconcilePrevMode", "conservative_retain");
+	const [reconcilePrevGeojson, setReconcilePrevGeojson] = usePersistedState("det.reconcilePrevGeojson", "");
+	const [batchFeedbackDoc, setBatchFeedbackDoc] = import_react.useState(null);
 	const [autoVlmGateMode, setAutoVlmGateMode] = usePersistedState("det.autoVlmGateMode", () => SERVER_SETTINGS_CACHE?.VLM?.AutoGateMode || "smart");
 	const [hybridRamLoader, setHybridRamLoader] = usePersistedState("det.hybridRamLoader", () => SERVER_SETTINGS_CACHE?.DETECTION?.HybridInMemoryLoader === true);
 	const [fastBatchExport, setFastBatchExport] = usePersistedState("det.fastBatchExport", () => SERVER_SETTINGS_CACHE?.DETECTION?.FastBatchLightweightZip !== false);
@@ -20392,6 +20464,7 @@ function DetectPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 		if (!bs || !bs.batch_id) return;
 		if (Array.isArray(bs.sites)) setBatchResults(bs.sites);
 		setBatchAccuracy(bs.accuracy_report || null);
+				api("/api/v1/detect/batch-feedback").then((bf) => { if (bf) setBatchFeedbackDoc(bf); }).catch(() => {});
 		if (Array.isArray(bs.classwise_summary)) setBatchClasswise(bs.classwise_summary);
 		else if (Array.isArray(bs.result?.classwise_summary)) setBatchClasswise(bs.result.classwise_summary);
 		if (bs.summary_message) setBatchStatus(bs.summary_message);
@@ -20624,6 +20697,9 @@ function DetectPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 				yoloe_weights_path: enableYoloePass2 && yoloeWeightsPath.trim() ? yoloeWeightsPath.trim() : void 0,
 				auto_vlm_review: Boolean(autoVlmReview),
 				auto_vlm_gate_mode: String(autoVlmGateMode || "smart"),
+				reconcile_previous_scan: Boolean(reconcilePrevScan),
+				previous_scan_reconciliation_mode: String(reconcilePrevMode || "conservative_retain"),
+				previous_scan_geojson_path: reconcilePrevScan && reconcilePrevGeojson.trim() ? reconcilePrevGeojson.trim() : void 0,
 				hybrid_in_memory_loader: Boolean(hybridRamLoader),
 				fast_batch_export: Boolean(fastBatchExport),
 				create_export_zip: Boolean(createExportZip),
@@ -21683,6 +21759,13 @@ function DetectPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 												onClick: () => void stopBatchDetect(true),
 												children: [/* @__PURE__ */ import_jsx_runtime.jsx(Square, { className: "h-3.5 w-3.5" }), " Cancel now"]
 											}),
+											(!batchRunning && Boolean(activeBatchId) && batchResults.some((r) => ["interrupted", "failed", "cancelled"].includes(String(r?.status || "").toLowerCase()))) && /* @__PURE__ */ import_jsx_runtime.jsxs(Button, {
+												variant: "outline",
+												size: "sm",
+												disabled: batchBusy,
+												onClick: () => void post(`/api/v1/detect/batch-folder-job/${encodeURIComponent(activeBatchId)}/resume`, {}).then((r) => { setBatchRunning(true); notify(`Resumed ${r?.resumed_count || 0} interrupted batch site(s) (skipped ${r?.skipped_completed_count || 0} completed).`, "ok"); }).catch((e) => notify(e?.message || "Batch resume failed.", "err")),
+												children: [/* @__PURE__ */ import_jsx_runtime.jsx(Play, { className: "h-3.5 w-3.5" }), " Resume Interrupted"]
+											}),
 											(batchResults.length > 0 || Boolean(activeBatchId) || batchSkipped.length > 0 || gpuQueueEntries.some((e) => e?.kind === "inference")) && /* @__PURE__ */ import_jsx_runtime.jsxs(Button, {
 												variant: "outline",
 												size: "sm",
@@ -21704,6 +21787,30 @@ function DetectPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
     import_jsx_runtime.jsx(Button, { variant: "outline", size: "sm", onClick: () => { const url = URL.createObjectURL(new Blob([JSON.stringify(batchAccuracy, null, 2)], {type: "application/json"})); const a = document.createElement("a"); a.href=url; a.download="batch-spatial-accuracy.json"; a.click(); setTimeout(() => URL.revokeObjectURL(url), 1000); }, children: "Download accuracy report" })
   ]
 }),
+import_jsx_runtime.jsxs("div", {
+										className: "space-y-2 rounded-md border border-[var(--border-hairline)] bg-[var(--surface-subtle)] p-3",
+										children: [
+											import_jsx_runtime.jsxs("div", {
+												className: "flex flex-wrap items-center justify-between gap-2",
+												children: [
+													import_jsx_runtime.jsx("span", { className: "text-xs font-semibold text-[var(--text-primary)]", children: `Cumulative Batch Accuracy Feedback & Confidence Calibration (${batchFeedbackDoc?.sites_scored ?? 0} scored site(s))` }),
+													import_jsx_runtime.jsxs("div", {
+														className: "flex gap-1.5",
+														children: [
+															import_jsx_runtime.jsx(Button, { variant: "outline", size: "xs", onClick: () => void api("/api/v1/detect/batch-feedback").then((bf) => { setBatchFeedbackDoc(bf); notify("Refreshed batch feedback & calibration report.", "ok"); }).catch((e) => notify(e?.message || "Could not load batch feedback.", "warn")), children: "Refresh Feedback" }),
+															(batchFeedbackDoc?.sites_scored > 0) && import_jsx_runtime.jsx(Button, { variant: "ghost", size: "xs", onClick: () => void post("/api/v1/detect/batch-feedback/reset", {}).then(() => api("/api/v1/detect/batch-feedback")).then((bf) => { setBatchFeedbackDoc(bf); notify("Reset project batch feedback & calibration for new model cycle.", "ok"); }).catch((e) => notify(e?.message || "Reset failed.", "err")), children: "Reset Feedback" })
+														]
+													})
+												]
+											}),
+											import_jsx_runtime.jsx("div", {
+												className: "font-mono text-[11px] text-[var(--text-secondary)]",
+												children: batchFeedbackDoc?.sites_scored > 0
+													? `Macro F1: ${batchFeedbackDoc.macro_f1 == null ? "N/A" : (100 * batchFeedbackDoc.macro_f1).toFixed(1) + "%"} · Training Boost (${batchFeedbackDoc.boost_enabled ? "ON" : "OFF"}): ${Object.keys(batchFeedbackDoc.boosted_classes || {}).length ? Object.entries(batchFeedbackDoc.boosted_classes).map(([k, v]) => "cls " + k + " (+" + v + "x)").join(", ") : "None"} · Calibrated Classes: ${asArray(batchFeedbackDoc?.calibrated_classes).length ? asArray(batchFeedbackDoc?.calibrated_classes).join(", ") : "None yet (needs >=30 outcomes/class)"}`
+													: "Run Batch Folder detection against manual GeoJSONs to auto-compute per-class training repeat boosts and isotonic GeoJSON calibrated_confidence."
+											})
+										]
+									}),
 batchStatus && /* @__PURE__ */ import_jsx_runtime.jsx("div", {
 										className: "rounded-md border border-[var(--border-hairline)] bg-[var(--surface-subtle)] px-3 py-2 text-[11.5px] text-[var(--text-secondary)]",
 										children: batchStatus
@@ -22166,6 +22273,41 @@ batchStatus && /* @__PURE__ */ import_jsx_runtime.jsx("div", {
 														import_jsx_runtime.jsx("option", { value: "all", children: "All detections" })
 													]
 												})
+											}),
+											import_jsx_runtime.jsx(SwitchRow, {
+												label: "Multi-scan previous-vector reconciliation (optional — multi-scan sites only)",
+												description: "Conservatively retains unverified prior-scan issues inside current scan bounds as needs_review.",
+												checked: reconcilePrevScan,
+												onChange: (v) => { setReconcilePrevScan(v); saveLocal("det.reconcilePrevScan", v); }
+											}),
+											reconcilePrevScan && import_jsx_runtime.jsxs("div", {
+												className: "space-y-2 rounded-md border border-[var(--border-hairline)] bg-[var(--surface-subtle)] p-2.5",
+												children: [
+													import_jsx_runtime.jsx(Field, {
+														label: "Previous-scan reconciliation policy",
+														children: import_jsx_runtime.jsxs(Select, {
+															value: reconcilePrevMode,
+															onChange: (e) => { setReconcilePrevMode(e.target.value); saveLocal("det.reconcilePrevMode", e.target.value); },
+															className: "h-8 text-xs",
+															children: [
+																import_jsx_runtime.jsx("option", { value: "conservative_retain", children: "Conservative retain (keep unverified prior issues as needs_review)" }),
+																import_jsx_runtime.jsx("option", { value: "annotate_only", children: "Annotate only (mark persistent vs new without injecting)" }),
+																import_jsx_runtime.jsx("option", { value: "verified_only_retain", children: "Verified only retain (inject only human-confirmed prior issues)" })
+															]
+														})
+													}),
+													import_jsx_runtime.jsx(Field, {
+														label: "Prior-scan GeoJSON override (optional — blank auto-matches earlier scan of same site)",
+														children: import_jsx_runtime.jsxs("div", {
+															className: "flex flex-wrap items-center gap-2",
+															children: [
+																import_jsx_runtime.jsx(Input, { value: reconcilePrevGeojson, onChange: (e) => { setReconcilePrevGeojson(e.target.value); saveLocal("det.reconcilePrevGeojson", e.target.value); }, placeholder: "Optional prior-scan .geojson path…", className: "flex-1 font-mono text-xs" }),
+																import_jsx_runtime.jsx(Button, { variant: "outline", size: "icon", title: "Browse Host PC for prior-scan GeoJSON", onClick: () => void browsePath((p) => { setReconcilePrevGeojson(p); saveLocal("det.reconcilePrevGeojson", p); }, "file", "Select Prior-Scan GeoJSON"), children: import_jsx_runtime.jsx(FolderOpen, { className: "h-4 w-4" }) }),
+																import_jsx_runtime.jsx(ChunkedUploadButton, { accept: ".geojson,.json", label: "Upload", assetLabel: "Prior-Scan GeoJSON", showBadge: true, onUploaded: (u) => { if (u?.path) { setReconcilePrevGeojson(u.path); saveLocal("det.reconcilePrevGeojson", u.path); } }, notify })
+															]
+														})
+													})
+												]
 											}),
 											import_jsx_runtime.jsx(SwitchRow, {
 												label: "Consolidate technology classes (Poly → Hotspot / Thin-Film → Cell Failure)",
@@ -25077,7 +25219,8 @@ function ReviewPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 												style: {
 													width: stageDispW,
 													height: stageDispH,
-													transform: `translate(-50%, -50%) translate(${pan[0]}px, ${pan[1]}px) scale(${zoom})`
+													transform: `translate(-50%, -50%) translate(${pan[0]}px, ${pan[1]}px) scale(${zoom})`,
+													willChange: "transform"
 												},
 												children: /* @__PURE__ */ import_jsx_runtime.jsxs("div", {
 													className: "relative h-full w-full overflow-hidden rounded ring-1 ring-[var(--border-strong)] bg-slate-900 shadow-xl",

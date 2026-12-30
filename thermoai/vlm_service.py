@@ -803,6 +803,67 @@ def execute_vlm_approved_action(
                 logging.getLogger(__name__).debug("Non-fatal fallback path at line 557", exc_info=True)
         return saved_pat
 
+    if name == "add_vlm_macro_detections":
+        import math as _math
+        from .vlm_macro_scan import resolve_allowed_macro_classes
+
+        job_id = str(arguments.get("job_id") or "").strip()
+        asset_id = str(arguments.get("asset_id") or "").strip()
+        raw_dets = arguments.get("detections")
+        if not job_id or not isinstance(raw_dets, list) or not raw_dets:
+            raise VLMReviewError("Macro detection approval requires job_id and a non-empty detections list.")
+        job = _fast_job_meta(store, job_id)
+        if not job or job.get("kind") != "inference" or job.get("status") != "completed" or not job.get("run_id"):
+            raise VLMReviewError("Completed inference job not found.")
+        norm_mt_m, _excl_m = _job_excluded_classes(job)
+        allowed_m = resolve_allowed_macro_classes(class_map=cmap, module_type=norm_mt_m)
+        validated: list[dict[str, Any]] = []
+        for item in raw_dets[:100]:
+            if not isinstance(item, dict):
+                continue
+            cname = str(item.get("class_name") or "").strip().casefold()
+            cinfo = allowed_m.get(cname)
+            if cinfo is None:
+                raise VLMReviewError(f"Macro class {cname!r} is not permitted for {norm_mt_m} modules.")
+            poly = _validate_vlm_polygon_points(item.get("polygon"))
+            try:
+                conf_v = float(item.get("confidence", 0.70))
+            except (TypeError, ValueError) as exc:
+                raise VLMReviewError("Macro detection confidence must be numeric.") from exc
+            if not _math.isfinite(conf_v) or not (0.0 <= conf_v <= 1.0):
+                raise VLMReviewError("Macro detection confidence must be finite and within [0, 1].")
+            validated.append({
+                "id": item.get("id"),
+                "model_index": cinfo["model_index"],
+                "class_id": cinfo["class_id"],
+                "class_name": cinfo["class_name"],
+                "class_display_name": cinfo["class_display_name"],
+                "confidence": conf_v,
+                "proposal_score": float(item.get("proposal_score", 0.0) or 0.0),
+                "macro_scan_mode": str(item.get("macro_scan_mode") or arguments.get("scan_mode") or "fast"),
+                "macro_scan_status": str(item.get("macro_scan_status") or arguments.get("scan_status") or "completed"),
+                "macro_scan_coverage_pct": float(item.get("macro_scan_coverage_pct", arguments.get("coverage_pct", 100.0)) or 100.0),
+                "macro_scan_elapsed_ms": float(item.get("macro_scan_elapsed_ms", arguments.get("elapsed_ms", 0.0)) or 0.0),
+                "polygon": poly,
+                "rationale": str(item.get("rationale") or "Approved VLM Macro Scanner detection")[:500],
+                "vlm_model": str(item.get("vlm_model") or ""),
+                "review_status": str(item.get("review_status") or "needs_review"),
+            })
+        if not validated:
+            raise VLMReviewError("No valid macro detections remained after validation.")
+        recorded = store.record_vlm_macro_detections(
+            job_id=job_id,
+            asset_id=asset_id,
+            detections=validated,
+            notes=str(arguments.get("notes") or ""),
+        )
+        for did in recorded.get("detection_ids") or []:
+            try:
+                assoc_cb(job_id, str(did))
+            except Exception:
+                logging.getLogger(__name__).debug("Module association refresh skipped for macro detection %s", did, exc_info=True)
+        return recorded
+
     raise VLMReviewError(f"Unsupported VLM action: {name}")
 
 

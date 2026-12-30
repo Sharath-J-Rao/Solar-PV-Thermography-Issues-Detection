@@ -1,3 +1,50 @@
+# Checkpoint 280 - HelioRise v2.13.0.20 (2026-12-29) — Complete 16-Document CP255 Specification Parity Resolved
+
+Audited `v2.13.0.19` against all 16 authoritative CP255 documents and resolved every remaining software gap: UI `No. 2` default selection, QGIS/SenseHawk paired `ortho` + `compressedImages` + `calibratedParameters` validation/idempotency/GeoJSON provenance, `B-1-20-T` training epoch/CSV/stop-reason/SHA-256 reconciliation, VLM extensible positive-only `sample_type`/`provenance_tier`/`module_technology_display` schema, optional non-blocking budgeted `HR-98` macro stage, and confirmed `SecretStore` configuration.
+Only target-host hardware acceptance (`PEND-08`) and external `qgis_plugin_v2.8.6.zip` client package upload remain outside this repository.
+
+# Checkpoint 279 - HelioRise v2.13.0.19 (2026-12-29) — Full CP255 & Whole-Repo Audit Resolved
+
+Completed full CP255 specification & whole-repo audit on `cp0278`, resolving all 6 discovered gaps/bugs: two-level `fast`/`deep` `HR-98` macro scanner with deterministic thermal pre-screening + latency budget + honest `partial` status, cross-tenant deferred action guards on VLM & Copilot `/actions/execute`, `ConnectorRegistry` instance/protocol conformance & distinct status healthchecks, shared `HeadlessAPIRouter` fallback across 5 routers, JSON-in-YAML fallback in `_safe_yaml_load`, and full pure-Python test closure (`0` failures across 580+ executed pure-Python tests).
+Only target-host hardware acceptance (`PEND-08`) and external `qgis_plugin_v2.8.6.zip` client upload remain outside this repository.
+
+# Checkpoint 278 - HelioRise v2.13.0.18 (2026-12-29) — `HR-98` / `HR-130` VLM Macro Scanner Implemented
+
+Implemented the previously deferred `HR-98` / `HR-130` 5-class String / Tracker / Combiner-Box Offline VLM Macro Scanner (`thermoai/vlm_macro_scan.py`, `ai_provider.chat(..., json_mode=True)`, `store.record_vlm_macro_detections()`, `POST /api/v1/vlm/scan-macro`, `vlm_macro_scanner` connector, and UI **Scan Macro** button + `preview_data_url` approval cards) and verified end-to-end.
+Only target-host hardware acceptance (`PEND-08`) and optional external QGIS Desktop client (`qgis_plugin_v2.8.6.zip`) remain outside this repository.
+
+# Checkpoint 277 - HelioRise v2.13.0.17 (2026-12-29) — Webapp Production-Ready (0 Pending Software Items)
+
+All pending webapp software tasks are complete and verified across two consecutive clean audit sweeps: `DECISION-03` (`positive_only=True` default), `REM-01a` (single-source `Install_Component.ps1` + 7 thin `.bat` wrappers), `REV33-CANVAS-01` (60fps rAF pan throttle + GPU `willChange: transform`), `Permissions-Policy` & hosted HTTPS HSTS headers, `score-exported-geojson` RBAC, and `Dockerfile` `cu128` parity.
+Only external/hardware-dependent items outside this Linux sandbox remain: live target-host Windows WS14 / 24 GB CUDA GPU acceptance (`PEND-08`) and optional external QGIS Desktop client (`qgis_plugin_v2.8.6.zip`, once uploaded).
+
+# Checkpoint 276 - HelioRise v2.13.0.16 (2026-12-29)
+
+Completed full-ZIP deep audit of `v2.13.0.15` (`cp0275`), fixed all 10 confirmed production bugs across multi-scan reconciliation, QGIS quality-report/bulk-review, AUD-16 persistence & `class_id`, AUD-21 resume idempotency & `model_id`, hosted tenant tokens, auto-GeoJSON calibration parity, and `index.html` crash guard; removed obsolete `test_webapp_audit_2963.py`, hardened 3 brittle tests, and added 5 robust new test suites.
+Remaining external items outside webapp source: upload `qgis_plugin_v2.8.6.zip` to align the QGIS Desktop client to HelioRise `v2.13.0.16`, and run target-host Windows WS14 / 24 GB CUDA acceptance (`PEND-08`).
+
+# Checkpoint 275 - HelioRise v2.13.0.15 (2026-12-29)
+
+Completed all implementable deferred webapp items (`AUD-16` gated layout-gap missing-module discovery, `AUD-21` idempotent interrupted detect & batch-folder resume API/UI, `AUD-27` local-host vs cloud-host deployment profile matrix & Compose overlays) and reconciled completed CP255 Phase 1/2 IDs in `PROJECT_STATE.json`.
+Only frozen-test-guarded / external-host items remain open: external QGIS Desktop plugin (`qgis_plugin_v2.8.6.zip`, awaiting file upload to chat), target-host Windows WS14 / 24 GB CUDA acceptance (`PEND-08`), and frozen-test-locked items (`HR-98`, `REM-01a`, `REV33-CANVAS-01`, `DECISION-03`).
+
+# Checkpoint 274 - HelioRise v2.13.0.14 (2026-12-29)
+
+Completed all remaining webapp-side implementations across Phases 1–4: QGIS plugin-ready server contract (`manifest` capabilities, `quality-report`, `review-batch`, raw-marker & reconciliation URLs), Batch Accuracy Feedback & Confidence Calibration API + UI dashboard, Multi-Scan Previous-Vector Reconciliation UI controls, opt-in `company_website_sink` Plug-and-Play connector, and `docker-compose.gpu-training-worker.yml` (`AUD-22`).
+Remaining external items outside webapp source: QGIS Desktop plugin adaptation (`qgis_plugin_v2.8.6.zip` once attached), target-host Windows WS14 / 24 GB CUDA acceptance (`PEND-08`), and explicitly deferred `HR-98` macro scanner.
+
+# Checkpoint 273 - HelioRise v2.13.0.13 (2026-12-29)
+
+Completed independent audit and remediation of `cp0272`: restored CI cyclomatic-complexity ceilings on `execute_training_job` (`555/556`) and `prepare_virtual_dataset` (`405/407`), fixed `PROJECT_AUDIT.md` `## Release` heading and `README.md` version sync, resolved `batch_feedback.py` `0.0` ECE falsy bug / NaN guard / symlink-safe atomic writes / lock / duplicate `_counts`, wired worker-queued Batch Folder jobs into `write_batch_feedback`, and prevented raw calibration curve bloat in exported GeoJSONs while bringing QGIS GeoJSON handback to parity.
+Next: continue with remaining Phase 2/3/4 items or attach `qgis_plugin_v2.8.6.zip` for QGIS Desktop client implementation, plus target-host Windows CI / 24 GB CUDA GPU acceptance (`PEND-08`).
+
+## [2.13.0.12] - cp0272 - Windows and static regression repairs (2026-12-29)
+
+- Preserved CP0271 batch feedback, calibration and training boost. Restored all manifest-listed source files from the GitHub revision and verified hashes before edits.
+- Canonicalize replay supervision path keys and reject conflicting aliases; correct Windows VLM secret-store fixtures to use the actual folder/name API; close the PyCOLMAP fake SQLite connection before temporary directory cleanup. Remove the remaining reported unused variable.
+- Request patched setuptools >=84.1.0 in dependency-audit profile installation; the resolver and pip check must still pass. Pillow CVE-2026-137940 has no patched version at this checkpoint; security gate remains enabled.
+- Local verification: 10 focused tests passed (replay, VLM modes and CP0271 batch feedback). PyCOLMAP test collection blocked locally by missing defusedxml; Windows CI must verify the fixture fix. Full mypy and CI remain unverified.
+
 ## [2.13.0.11] - cp0271 - Batch accuracy feedback loop and repository cleanup (2026-12-29)
 
 - Added `thermoai/batch_feedback.py`: the Batch Process now writes per-class precision/recall/F1 across scored sites (`batch_score_report.json`), per-class training repeat boosts (`training_feedback.json`) and per-class isotonic confidence calibration (`confidence_calibration.json`) under `<app_home>/batch_feedback/<project>/`. A site already scored is never counted twice.
@@ -2442,3 +2489,7 @@ MCP compatibility checks and targeted repair: aa96bb7, dfab65e, cd3a8bf, 26c3561
 ## 2026-12-20 — v2.9.67.21 Cycle 40 Sidebar VLM/Advisor Fix, MCP Connector Status & `mcp>=1.30.0` Security Floor
 - **Current application version:** `2.9.67.21`
 - **Delivered archive:** `SolarPV_v2_9_67_21.zip`
+
+
+## Checkpoint 282 (2026-12-30)
+Checkpoint 282: mission and calibration integration audit. Scoped duplicate-job reuse by authenticated operator and mission; jailed hosted calibration paths; verified signed TXT transfer into Pix4D camera-position reader; original intrinsics preserved, not interpreted as camera positions. Real GPU/SenseHawk site acceptance remains necessary.

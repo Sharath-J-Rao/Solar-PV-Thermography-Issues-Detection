@@ -1,3 +1,55 @@
+# Checkpoint 280 - HelioRise v2.13.0.20 (2026-12-29)
+
+- **`CP0280-NO2-DEFAULT-SELECTION`:** Set UI `#detInferMode` default to `orthomosaic_with_raw_fallback` (`2. Raw primary + orthomosaic gap-fill`).
+- **`CP0280-SENSEHAWK-PAIRED-QGIS-CONTRACT`:** Added `PluginDetectRequest` SenseHawk paired resource validation, inline calibration sidecar persistence, idempotency, and GeoJSON provenance.
+- **`CP0280-B1-20-T-EPOCH-RECONCILIATION`:** Added `_reconcile_completed_training_metadata()` recording requested/CSV/trainer epochs, stop reason, and checkpoint SHA-256 hashes.
+- **`CP0280-VLM-EXTENSIBLE-SCHEMA-AND-MACRO-STAGE`:** Added `sample_type='positive'`, `provenance_tier`, `module_technology_display`, `class_by_technology`, and `_run_optional_vlm_macro_stage()`.
+- **`DECISION-SECRET-STORE`:** User confirmed (`current config is ok`) keeping encrypted-on-disk Fernet `SecretStore` for provider API keys.
+
+# Checkpoint 279 - HelioRise v2.13.0.19 (2026-12-29)
+
+- **`CP0279-FULL-AUDIT-REMEDIATION`:** Resolved two-level `HR-98` fast/deep + latency budget + partial status, cross-tenant `/actions/execute` guards, `ConnectorRegistry` instance/protocol/healthcheck conformance, `HeadlessAPIRouter` fallback, JSON-in-YAML fallback, and `test_v2_9_67_38` `DECISION-03` assertion.
+
+# Checkpoint 278 - HelioRise v2.13.0.18 (2026-12-29)
+
+- **`HR-98-VLM-MACRO-SCANNER` / `HR-130-VLM-MACRO-SCANNER`:** Implemented `thermoai/vlm_macro_scan.py`, `ai_provider.chat(json_mode=True)`, `store.record_vlm_macro_detections()`, `VLMMacroScanRequest`, `POST /api/v1/vlm/scan-macro`, `vlm_macro_scanner` connector, and UI **Scan Macro** + `preview_data_url` approval cards.
+
+# Checkpoint 277 - HelioRise v2.13.0.17 (2026-12-29)
+
+- **`DECISION-03-AUD01-POSITIVE-ONLY-VS-FROZEN-TEST`:** Closed — `VLMTrainingManager.prepare_workspace()` defaults to `positive_only=True`.
+- **`REM-01A-THIN-BAT-WRAPPERS`:** Closed — single-source `Install_Component.ps1` (`try/finally` mutex release) + 7 thin `Install_*_Components.bat` wrappers.
+- **`REV33-CANVAS-01-60FPS-AND-SPLIT-BUNDLE`:** Closed — 60fps `requestAnimationFrame` pan throttling + GPU `willChange: transform`.
+- **`CP0277-PRODUCTION-HARDENING`:** Added `Permissions-Policy`, hosted HTTPS HSTS, `score-exported-geojson` reviewer RBAC, `Dockerfile` `cu128` parity, and `PEND-09` Clean Sweeps 1 & 2.
+
+# Checkpoint 276 - HelioRise v2.13.0.16 (2026-12-29)
+
+- **`CP0276-FULL-AUDIT-10-BUG-FIXES`:** Resolved all 10 production bugs caught during full-ZIP audit.
+- **`CP0276-TEST-SUITE-MODERNIZATION`:** Removed obsolete `test_webapp_audit_2963.py`, hardened 3 brittle tests, and added 5 comprehensive new test suites.
+
+# Checkpoint 275 - HelioRise v2.13.0.15 (2026-12-29)
+
+- **`CP0275-AUD16-MISSING-MODULE-GAPS`:** Added gated `discover_missing_module_gaps()` and `POST /api/v1/detect/{job_id}/discover-missing-modules`.
+- **`CP0275-AUD21-IDEMPOTENT-JOB-AND-BATCH-RESUME`:** Added `POST /api/v1/detect/{job_id}/resume`, `POST /api/v1/detect/batch-folder-job/{batch_id}/resume`, and UI **Resume Interrupted** control.
+- **`CP0275-AUD27-DEPLOYMENT-PROFILE-MATRIX`:** Added `get_deployment_profile_matrix()`, `GET /api/v1/system/deployment-profiles`, `docker-compose.local-host.yml`, and `docker-compose.cloud-host.yml`.
+
+# Checkpoint 274 - HelioRise v2.13.0.14 (2026-12-29)
+
+- **`CP0274-QGIS-SERVER-CONTRACT`:** Added `/api/v1/plugin/jobs/{job_id}/quality-report`, `/review-batch`, and enriched `/manifest` & `/jobs/{job_id}`.
+- **`CP0274-BATCH-FEEDBACK-UI-API`:** Added `GET /api/v1/detect/batch-feedback`, `POST /reset`, and live Batch Folder feedback/calibration panel.
+- **`CP0274-MULTISCAN-RECONCILE-UI`:** Wired optional multi-scan reconciliation switch, policy selector, and prior GeoJSON input into Detect Run Setup.
+- **`CP0274-PORTAL-SINK-AND-GPU-TRAINING-OVERLAY`:** Added `company_website_sink` (`ExportSinkConnector`) and `docker-compose.gpu-training-worker.yml` (`AUD-22`).
+
+# Checkpoint 273 - HelioRise v2.13.0.13 (2026-12-29)
+
+- **`CP0273-CP0272-AUDIT-REMEDIATION`:** Restored CI cyclomatic-complexity & doc-sync gates, fixed `batch_feedback` 0.0-ECE/NaN/atomic-write/lock/dedup defects, wired worker Batch Folder Queue feedback persistence, and eliminated GeoJSON calibration metadata bloat with QGIS parity.
+
+## [2.13.0.12] - cp0272 - Windows and static regression repairs (2026-12-29)
+
+- Preserved CP0271 batch feedback, calibration and training boost. Restored all manifest-listed source files from the GitHub revision and verified hashes before edits.
+- Canonicalize replay supervision path keys and reject conflicting aliases; correct Windows VLM secret-store fixtures to use the actual folder/name API; close the PyCOLMAP fake SQLite connection before temporary directory cleanup. Remove the remaining reported unused variable.
+- Request patched setuptools >=84.1.0 in dependency-audit profile installation; the resolver and pip check must still pass. Pillow CVE-2026-137940 has no patched version at this checkpoint; security gate remains enabled.
+- Local verification: 10 focused tests passed (replay, VLM modes and CP0271 batch feedback). PyCOLMAP test collection blocked locally by missing defusedxml; Windows CI must verify the fixture fix. Full mypy and CI remain unverified.
+
 ## [2.13.0.11] - cp0271 - Batch accuracy feedback loop and repository cleanup (2026-12-29)
 
 - Added `thermoai/batch_feedback.py`: the Batch Process now writes per-class precision/recall/F1 across scored sites (`batch_score_report.json`), per-class training repeat boosts (`training_feedback.json`) and per-class isotonic confidence calibration (`confidence_calibration.json`) under `<app_home>/batch_feedback/<project>/`. A site already scored is never counted twice.

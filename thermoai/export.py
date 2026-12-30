@@ -628,7 +628,12 @@ def build_inference_geojson(
         "runtime_provider": "unknown",
         "measurement_policy": "Temperature fields remain null unless a validated sensor calibration adapter supplies calibrated measurements.",
     }
-    metadata_payload.update(metadata or {})
+    raw_meta = dict(metadata or {})
+    cal_meta = raw_meta.pop("confidence_calibration", None)
+    metadata_payload.update(raw_meta)
+    if isinstance(cal_meta, dict) and cal_meta.get("classes"):
+        metadata_payload["confidence_calibration_applied"] = True
+        metadata_payload["calibrated_class_count"] = len(cal_meta["classes"])
     if metadata_payload.get("profile") != cmap.profile:
         raise ExportError("GeoJSON profile does not match the loaded canonical 41-class taxonomy.")
     if metadata_payload.get("crs") != "EPSG:4326":
@@ -2090,6 +2095,173 @@ def _sha256_stream(stream: Any) -> str:
     for chunk in iter(lambda: stream.read(1024 * 1024), b""):
         digest.update(chunk)
     return digest.hexdigest()
+
+
+# Exact SenseHawk `therm` platform GeoJSON allowlist (matches qgis_plugin/utils.py,
+# windows/bulk_approval.py, windows/projectTabs.py, and windows/thermliteQc.py).
+_SENSEHAWK_THERM_FIELDS = (
+    "uid",
+    "projectUid",
+    "groupUid",
+    "class_name",
+    "class_id",
+    "name",
+    "center",
+    "assignees",
+    "notes",
+    "element",
+    "user_attachments",
+    "attachments",
+    "priority",
+    "status",
+    "temperature_min",
+    "temperature_max",
+    "temperature_difference",
+    "raw_images",
+)
+
+
+def _sensehawk_raw_images_from_props(
+    props: dict[str, Any],
+    project_uid: str,
+    bucket: str,
+    region: str,
+) -> list[dict[str, Any]]:
+    """Build SenseHawk `raw_images` entries matching thermliteQc.py:parse_tagged_data()."""
+    refs: list[tuple[str, list[float]]] = []
+    seen: set[str] = set()
+
+    for item in (props.get("raw_image_markers") or []):
+        if not isinstance(item, dict):
+            continue
+        raw_name = str(item.get("image_name") or item.get("filename") or "").strip()
+        if not raw_name:
+            continue
+        leaf = Path(raw_name).name
+        key = leaf.casefold()
+        if key in seen:
+            continue
+        px = item.get("marker_px")
+        loc = [float(px[0]), float(px[1])] if isinstance(px, (list, tuple)) and len(px) >= 2 else [0.0, 0.0]
+        refs.append((leaf, loc))
+        seen.add(key)
+
+    for slot in (1, 2):
+        raw_name = props.get(f"nearest_raw_image_{slot}")
+        if not raw_name:
+            continue
+        leaf = Path(str(raw_name)).name
+        key = leaf.casefold()
+        if key in seen:
+            continue
+        px = props.get(f"raw_image_{slot}_marker_px")
+        loc = [float(px[0]), float(px[1])] if isinstance(px, (list, tuple)) and len(px) >= 2 else [0.0, 0.0]
+        refs.append((leaf, loc))
+        seen.add(key)
+
+    for raw_name in (props.get("nearest_raw_images") or []):
+        if not raw_name:
+            continue
+        leaf = Path(str(raw_name)).name
+        key = leaf.casefold()
+        if key in seen:
+            continue
+        refs.append((leaf, [0.0, 0.0]))
+        seen.add(key)
+
+    entries: list[dict[str, Any]] = []
+    for idx, (leaf, loc) in enumerate(refs):
+        basename = Path(leaf).stem + ".jpg" if Path(leaf).suffix.casefold() in (".tif", ".tiff") else leaf
+        entries.append({
+            "location": loc,
+            "service": {
+                "bucket": bucket,
+                "key": f"hawkai/{project_uid}/IR_rawimage/{basename}",
+                "name": "aws_s3",
+                "stage": "qgis_plugin",
+                "region": region,
+                "filename": f"Thermal Raw Image {idx}.jpg",
+            },
+        })
+    return entries
+
+
+def build_sensehawk_platform_geojson(
+    geojson: dict[str, Any],
+    *,
+    project_uid: str = "",
+    group_uid: str = "",
+    bucket: str | None = None,
+    region: str | None = None,
+) -> dict[str, Any]:
+    """Convert HelioRise FeatureCollection into the strict SenseHawk `therm` schema.
+
+    - Strictly strips every non-platform / HelioRise-only column.
+    - Converts `nearest_raw_images` / `raw_image_markers` into SenseHawk `raw_images`.
+    - Keeps only valid `Polygon` geometries (never `MultiPolygon`).
+    - Omits `parent_uid`, `num_images_tagged`, and all SenseHawk `therm_violator_fields`.
+    """
+    import os
+
+    s3_bucket = (bucket or os.environ.get("SENSEHAWK_S3_BUCKET") or "sh-inc-ap-south-1").strip()
+    s3_region = (region or os.environ.get("SENSEHAWK_S3_REGION") or "ap-south-1").strip()
+    out_features: list[dict[str, Any]] = []
+
+    for feat in (geojson.get("features") or []):
+        if not isinstance(feat, dict):
+            continue
+        geom = feat.get("geometry")
+        if not isinstance(geom, dict):
+            continue
+        gtype = geom.get("type")
+        coords = geom.get("coordinates")
+        if gtype == "MultiPolygon" and isinstance(coords, list) and len(coords) == 1:
+            gtype = "Polygon"
+            coords = coords[0]
+        if gtype != "Polygon" or not isinstance(coords, list) or not coords or not coords[0]:
+            continue
+
+        props = feat.get("properties") if isinstance(feat.get("properties"), dict) else {}
+        uid = str(props.get("uid") or props.get("detection_id") or "")
+        p_uid = str(project_uid or props.get("project_uid") or props.get("projectUid") or "")
+        g_uid = str(group_uid or props.get("group_uid") or props.get("groupUid") or "")
+        class_name = str(props.get("class_name") or "")
+        class_id = props.get("class_id")
+        if class_id is None:
+            class_id = ""
+        t_min = props.get("t_min_c") if props.get("t_min_c") is not None else props.get("min")
+        t_max = props.get("t_max_c") if props.get("t_max_c") is not None else props.get("max")
+        t_diff = props.get("delta_t_c") if props.get("delta_t_c") is not None else props.get("delta")
+
+        clean_props = {
+            "uid": uid,
+            "projectUid": p_uid,
+            "groupUid": g_uid,
+            "class_name": class_name,
+            "class_id": class_id,
+            "name": class_name,
+            "center": [[]],
+            "assignees": [],
+            "notes": [],
+            "element": {},
+            "user_attachments": [],
+            "attachments": [],
+            "priority": "",
+            "status": "",
+            "temperature_min": float(t_min) if t_min is not None else None,
+            "temperature_max": float(t_max) if t_max is not None else None,
+            "temperature_difference": float(t_diff) if t_diff is not None else None,
+            "raw_images": _sensehawk_raw_images_from_props(props, p_uid, s3_bucket, s3_region),
+        }
+        # Guarantee zero extra keys slip through.
+        strict_props = {k: clean_props[k] for k in _SENSEHAWK_THERM_FIELDS}
+        out_features.append({
+            "type": "Feature",
+            "geometry": {"type": "Polygon", "coordinates": coords},
+            "properties": strict_props,
+        })
+
+    return {"type": "FeatureCollection", "features": out_features}
 
 
 

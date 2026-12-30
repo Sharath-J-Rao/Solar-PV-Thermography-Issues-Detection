@@ -2762,4 +2762,10 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
         is_desktop = (deploy_mode == "desktop")
         return run_preflight(app_root=repo_root, app_home=app_home, create_directories=is_desktop, skip_pip_check=(not is_desktop))
 
+    @router.get("/api/v1/system/deployment-profiles")
+    def get_system_deployment_profiles() -> dict[str, Any]:
+        """AUD-27: Inspect local-host vs cloud-host deployment profile readiness and Compose overlays."""
+        from ..deployment import get_deployment_profile_matrix
+        return get_deployment_profile_matrix(repo_root, app_home)
+
     return router

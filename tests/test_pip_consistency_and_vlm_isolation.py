@@ -18,10 +18,11 @@ def test_pyproject_enforces_mcp_compatible_floors_and_no_mcp_no_deps_poison_pill
     assert '"httpx>=0.27.1,<1"' in pyproject
     assert '"mcp>=1.30.0,<2"' in pyproject
 
-    for bat_name in ("Launch_Solar_PV_Thermography_Detection_App.bat", "Install_MCP_Components.bat"):
-        bat_txt = (root / bat_name).read_text(encoding="utf-8")
-        assert "--no-deps" not in bat_txt, f"Dangerous --no-deps remained in {bat_name}"
-        assert "Version('1.30.0')" in bat_txt, bat_name
+    for script_name in ("Launch_Solar_PV_Thermography_Detection_App.bat", "Install_MCP_Components.bat", "Install_Component.ps1"):
+        txt = (root / script_name).read_text(encoding="utf-8")
+        assert "--no-deps" not in txt, f"Dangerous --no-deps remained in {script_name}"
+    assert "Version('1.30.0')" in (root / "Launch_Solar_PV_Thermography_Detection_App.bat").read_text(encoding="utf-8")
+    assert "Version('1.30.0')" in (root / "Install_Component.ps1").read_text(encoding="utf-8")
 
 
 def test_pip_consistency_ignores_llamafactory_and_gradio_conflicts_from_ws14_log() -> None:
@@ -141,23 +142,26 @@ def test_deployment_cli_pip_check_only_exit_codes() -> None:
 
 def test_launchers_use_scoped_pip_check_and_vlm_lora_uses_isolated_venv(tmp_path: Path) -> None:
     root = Path(__file__).resolve().parents[1]
+    for script_name in ("Launch_Solar_PV_Thermography_Detection_App.bat", "Install_Component.ps1"):
+        content = (root / script_name).read_text(encoding="utf-8")
+        assert "-m pip check" not in content, script_name
+        assert "--pip-check-only" in content, script_name
+        assert "--extras" in content, script_name
+        assert "--heal" in content, script_name
+
     for bat_name in (
-        "Launch_Solar_PV_Thermography_Detection_App.bat",
         "Install_Advanced_Localization_Components.bat",
         "Install_MCP_Components.bat",
         "Install_Module_Vector_Components.bat",
         "Install_ONNX_CUDA_Components.bat",
         "Install_ONNX_DirectML_Components.bat",
         "Install_Training_Components.bat",
+        "Install_VLM_LoRA_Components.bat",
     ):
         content = (root / bat_name).read_text(encoding="utf-8")
-        assert "-m pip check" not in content, bat_name
-        assert "--pip-check-only" in content, bat_name
-        assert "--extras" in content, bat_name
-        assert "--heal" in content, bat_name
+        assert "Install_Component.ps1" in content and "-m pip check" not in content, bat_name
 
-    vlm_bat = (root / "Install_VLM_LoRA_Components.bat").read_text(encoding="utf-8")
-    assert "venv_vlm_lora" in vlm_bat
+    assert "venv_vlm_lora" in (root / "Install_Component.ps1").read_text(encoding="utf-8")
 
     fake_home = tmp_path / "app_home"
     bin_dir = fake_home / "venv_vlm_lora" / ("Scripts" if os.name == "nt" else "bin")

@@ -497,6 +497,8 @@ def _request_ollama_native_chat(provider: Provider, payload: dict[str, Any], *, 
             "num_predict": int(payload.get("max_tokens", 1400)),
         },
     }
+    if isinstance(payload.get("response_format"), dict) and payload["response_format"].get("type") == "json_object":
+        ollama_body["format"] = "json"
     headers = {"Content-Type": "application/json"}
     if provider.api_key and provider.api_key != "local-no-key-required":
         headers["Authorization"] = "Bearer " + provider.api_key
@@ -586,8 +588,8 @@ def _request_json(provider: Provider, payload: dict[str, Any], *, timeout: float
     except urllib.error.HTTPError as exc:
         if _is_loopback_provider(provider) and exc.code in {400, 404, 422}:
             first_detail = _extract_http_error_detail(exc)
-            if "tools" in request_payload or "tool_choice" in request_payload:
-                stripped = {k: v for k, v in request_payload.items() if k not in {"tools", "tool_choice"}}
+            if "tools" in request_payload or "tool_choice" in request_payload or "response_format" in request_payload:
+                stripped = {k: v for k, v in request_payload.items() if k not in {"tools", "tool_choice", "response_format"}}
                 try:
                     return _post_raw_json(url, stripped, headers, timeout=timeout)
                 except urllib.error.HTTPError as exc2:
@@ -639,7 +641,8 @@ def _normalize_response(provider: Provider, result: dict[str, Any]) -> dict[str,
 
 def chat(messages: list[dict[str, Any]], *, tools: list[dict[str, Any]] | None = None,
          max_tokens: int = 1200, temperature: float = 0.2, target: str = "copilot",
-         timeout: float | None = None, model_override: str | None = None, local_only: bool = False) -> dict[str, Any]:
+         timeout: float | None = None, model_override: str | None = None, local_only: bool = False,
+         json_mode: bool = False) -> dict[str, Any]:
     """Call configured providers in order; fall back on quota or service failures."""
     norm_target = str(target or "copilot").strip().casefold()
     eff_timeout = float(timeout) if timeout is not None else (240.0 if norm_target in {"vlm", "vlm_strict"} else 90.0)
@@ -656,6 +659,8 @@ def chat(messages: list[dict[str, Any]], *, tools: list[dict[str, Any]] | None =
             )
         raise AIProviderError("Configure a provider key and model. Set SOLARPV_AI_PROVIDER and the matching API key/model variables.")
     payload: dict[str, Any] = {"messages": messages, "max_tokens": max_tokens, "temperature": temperature}
+    if json_mode:
+        payload["response_format"] = {"type": "json_object"}
     if tools:
         payload["tools"] = tools
         payload["tool_choice"] = "auto"

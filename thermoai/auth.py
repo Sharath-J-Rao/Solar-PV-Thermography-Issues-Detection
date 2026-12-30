@@ -250,6 +250,7 @@ def required_role_for_request(method: str, path: str) -> str:
                 "/api/v1/workspace/browse",
                 "/api/v1/settings",
                 "/api/v1/modules",
+                "/api/v1/system/deployment-profiles",
                 "/api/v1/system/integrations",
                 "/api/v1/system/torch-status",
                 "/api/v1/system/gpu-status",
@@ -295,6 +296,7 @@ def required_role_for_request(method: str, path: str) -> str:
     if (
         norm_path.endswith("/review")
         or norm_path.endswith("/bulk-review")
+        or norm_path.endswith("/review-batch")
         or norm_path.endswith("/vlm-review")
         or norm_path.endswith("/exclude")
         or norm_path.endswith("/undo")
@@ -304,10 +306,11 @@ def required_role_for_request(method: str, path: str) -> str:
         or norm_path.endswith("/import-missed-geojson")
         or norm_path.endswith("/clear-all")
         or norm_path.endswith("/reflectance-map")
-        or norm_path == "/api/v1/detect/open-manual-workspace"
+        or norm_path in {"/api/v1/detect/open-manual-workspace", "/api/v1/detect/score-exported-geojson"}
         or norm_path.endswith("/project-single-issue")
         or norm_path.endswith("/check-issue-in-raw-images")
         or norm_path.endswith("/reconcile-previous-scan")
+        or norm_path.endswith("/discover-missing-modules")
         or norm_path.endswith("/export-geojson")
         or norm_path.endswith("/export-kml")
         or norm_path.endswith("/refresh-image-zip")
@@ -315,6 +318,7 @@ def required_role_for_request(method: str, path: str) -> str:
         or norm_path.startswith("/api/v1/train/ai/review/")
         or norm_path in {
             "/api/v1/vlm/chat",
+            "/api/v1/vlm/scan-macro",
             "/api/v1/vlm/compare",
             "/api/v1/vlm/test",
             "/api/v1/vlm/actions/execute",
@@ -334,6 +338,7 @@ def required_role_for_request(method: str, path: str) -> str:
             "/api/v1/detect/batch-folder-job",
             "/api/v1/detect/batch-folder-job/clear-queue",
             "/api/v1/detect/discover-batch-pairs",
+            "/api/v1/detect/batch-feedback/reset",
             "/api/v1/detect/history/prune",
             "/api/v1/model/export-onnx",
             "/api/v1/plugin/detect",
@@ -357,7 +362,8 @@ def required_role_for_request(method: str, path: str) -> str:
         or norm_path.startswith("/api/v1/settings/preset/")
         or norm_path.startswith("/api/v1/train/")
         or norm_path.startswith("/api/v1/uploads/chunked")
-        or (norm_path.startswith("/api/v1/detect/batch-folder-job/") and norm_path.endswith("/cancel"))
+        or (norm_path.startswith("/api/v1/detect/batch-folder-job/") and (norm_path.endswith("/cancel") or norm_path.endswith("/resume")))
+        or (norm_path.startswith("/api/v1/detect/") and norm_path.endswith("/resume"))
         or (norm_path.startswith("/api/v1/detect/") and norm_path.endswith("/class-only-negative-feedback"))
         or (norm_path.startswith("/api/v1/detections/") and norm_path.endswith("/delete-all"))
     ):
@@ -513,6 +519,8 @@ def enforce_hosted_tenant_object_access(
     _SKIP_PATH_TOKENS = {
         "active", "status", "history", "summary", "metrics", "live-metrics",
         "feedback", "batch", "batch-compare", "batch-folder-job", "batch-summary",
+        "batch-feedback", "score-exported-geojson", "open-manual-workspace",
+        "discover-batch-pairs", "live-log", "classes",
         "runs", "jobs", "vlm", "ai", "scheduler", "upload",
     }
     for pat, bucket in (

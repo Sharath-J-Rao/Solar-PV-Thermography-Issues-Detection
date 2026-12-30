@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+from contextlib import closing
 import sys
 import types
 from pathlib import Path
@@ -36,7 +37,7 @@ def test_hr92_pycolmap_uses_per_image_mode_bounded_threads_and_skips_unused_supp
     def _fake_extract(db_path: str, img_dir: str, **kwargs) -> None:
         calls["extract_kwargs"] = dict(kwargs)
         calls["files_in_dir"] = sorted(p.name for p in Path(img_dir).iterdir())
-        with sqlite3.connect(db_path) as conn:
+        with closing(sqlite3.connect(db_path)) as conn, conn:
             conn.execute("CREATE TABLE images (image_id INTEGER PRIMARY KEY, name TEXT)")
             conn.execute("CREATE TABLE keypoints (image_id INTEGER PRIMARY KEY, rows INTEGER, cols INTEGER, data BLOB)")
             conn.execute("CREATE TABLE two_view_geometries (pair_id INTEGER PRIMARY KEY, rows INTEGER, cols INTEGER, data BLOB)")

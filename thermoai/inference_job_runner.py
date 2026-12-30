@@ -404,12 +404,78 @@ def _build_site_reference_callback(
     )
 
 
+def _run_optional_vlm_macro_stage(
+    store: Any,
+    *,
+    job_id: str,
+    request: Any,
+    completed_result: dict[str, Any],
+    conn_reg: Any = None,
+) -> None:
+    """Execute optional non-blocking budgeted HR-98 macro proposal stage without delaying or failing primary results."""
+    if not bool(getattr(request, "enable_vlm_macro_scan", False)):
+        completed_result["macro_recovery"] = {"status": "not_requested", "enabled": False}
+        return
+    if conn_reg is not None and hasattr(conn_reg, "is_enabled") and not conn_reg.is_enabled("vlm_macro_scanner"):
+        completed_result["macro_recovery"] = {"status": "disabled", "enabled": False}
+        return
+    req_mode = str(getattr(request, "vlm_macro_scan_mode", "fast") or "fast").strip().casefold()
+    req_budget = getattr(request, "vlm_macro_scan_budget_seconds", None)
+    try:
+        from .vlm_macro_scan import FAST_MODE_DEFAULT_BUDGET_S, DEEP_MODE_MAX_BUDGET_S, scan_job_for_macro_anomalies
+        eff_b = float(req_budget) if req_budget is not None else (
+            FAST_MODE_DEFAULT_BUDGET_S if req_mode == "fast" else DEEP_MODE_MAX_BUDGET_S
+        )
+
+        def _call_macro(cancel_event: Any = None) -> dict[str, Any]:
+            return scan_job_for_macro_anomalies(
+                store=store,
+                vlm_review_ledger=None,
+                conversation_id=f"job-macro-{job_id[:16]}",
+                job_id=job_id,
+                mode=req_mode,
+                budget_seconds=eff_b,
+                cancel_event=cancel_event,
+            )
+
+        if conn_reg is not None and hasattr(conn_reg, "invoke_sandboxed"):
+            s_res = conn_reg.invoke_sandboxed("vlm_macro_scanner", _call_macro, timeout_seconds=eff_b + 5.0)
+            if not s_res.ok or not isinstance(s_res.value, dict):
+                completed_result["macro_recovery"] = {
+                    "status": "failed",
+                    "enabled": True,
+                    "mode": req_mode,
+                    "error": str(s_res.error or "Macro stage failed"),
+                }
+                return
+            m_out = s_res.value
+        else:
+            m_out = _call_macro()
+
+        completed_result["macro_recovery"] = {
+            "status": str(m_out.get("status") or "completed"),
+            "partial": bool(m_out.get("partial", False)),
+            "enabled": True,
+            "mode": str(m_out.get("mode") or req_mode),
+            "elapsed_ms": float(m_out.get("elapsed_ms", 0.0) or 0.0),
+            "coverage_pct": float(m_out.get("coverage_pct", 0.0) or 0.0),
+            "windows_scanned": int(m_out.get("windows_scanned", 0) or 0),
+            "windows_eligible": int(m_out.get("windows_eligible", 0) or 0),
+            "proposal_count": int(m_out.get("proposal_count", 0) or 0),
+            "proposals": list(m_out.get("proposals") or []),
+        }
+    except Exception as exc:
+        logging.getLogger(__name__).warning("Optional VLM macro stage skipped for %s: %s", job_id, exc)
+        completed_result["macro_recovery"] = {"status": "failed", "enabled": True, "mode": req_mode, "error": str(exc)}
+
+
 def _run_optional_multiscan_reconciliation_stage(
     store: Any,
     *,
     job_id: str,
     request: Any,
     completed_result: dict[str, Any],
+    dispatch_owner: str | None = None,
 ) -> None:
     """Execute optional previous-scan issue-vector reconciliation across all 3 modes without raising."""
     if not bool(getattr(request, "reconcile_previous_scan", False)):
@@ -423,15 +489,28 @@ def _run_optional_multiscan_reconciliation_stage(
             previous_job_id=getattr(request, "previous_scan_job_id", None),
             previous_geojson_path=getattr(request, "previous_scan_geojson_path", None),
             persist=True,
+            result_override=completed_result,
+            dispatch_owner=dispatch_owner,
         )
         completed_result["previous_scan_reconciliation"] = rec_sum
-        fresh_job = store.get_job(job_id)
-        if isinstance(fresh_job, dict) and isinstance(fresh_job.get("result"), dict):
-            completed_result["assets"] = fresh_job["result"].get("assets", completed_result.get("assets"))
-            completed_result["detection_count"] = fresh_job["result"].get("detection_count", completed_result.get("detection_count"))
     except Exception as exc:
         logging.getLogger(__name__).warning("Optional previous-scan reconciliation skipped for %s: %s", job_id, exc)
         completed_result["previous_scan_reconciliation"] = {"applied": False, "error": str(exc)}
+
+
+def _build_calibrated_inference_geojson(
+    georef_assets: list[dict[str, Any]],
+    *,
+    app_home: Path,
+    project_id: str,
+) -> dict[str, Any]:
+    """Build reviewed GeoJSON attaching project isotonic calibration when available."""
+    from .batch_feedback import load_calibration
+    from .export import build_inference_geojson
+
+    cal = load_calibration(app_home, project_id)
+    meta = {"confidence_calibration": cal} if cal else None
+    return build_inference_geojson(georef_assets, metadata=meta, include_excluded=False)
 
 
 def _record_auto_vlm_audit_events_stage(
@@ -449,6 +528,35 @@ def _record_auto_vlm_audit_events_stage(
             completed_result["vlm_review_summary"]["review_events_recorded"] = int(vlm_events_n)
     except Exception:
         logging.getLogger(__name__).debug("Auto-VLM review_events audit write skipped", exc_info=True)
+
+
+def _record_batch_feedback_stage(
+    *,
+    app_home: Path,
+    project_id: str,
+    site_label: str,
+    tif_path: str | Path,
+    geojson_path: str | Path | None,
+    strict_metrics: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Persist per-site batch accuracy feedback & confidence calibration from worker-queued Batch Folder jobs."""
+    if not isinstance(strict_metrics, dict) or not strict_metrics.get("classes"):
+        return None
+    try:
+        from .batch_feedback import write_batch_feedback
+        return write_batch_feedback(
+            app_home,
+            project_id,
+            [{
+                "site_label": site_label,
+                "tif_path": str(tif_path),
+                "geojson_path": str(geojson_path) if geojson_path else None,
+                "metrics": strict_metrics,
+            }],
+        )
+    except Exception:
+        logging.getLogger(__name__).warning("Worker batch accuracy feedback update skipped non-fatally", exc_info=True)
+        return None
 
 
 def _collect_batch_vlm_corpus_stage(
@@ -1493,7 +1601,10 @@ class InferenceJobRunner:
                 # VLM-02: Write 1-click-undoable review_events audit rows for Gate-D Auto-VLM reclassifications & FP rejections.
                 _record_auto_vlm_audit_events_stage(store, job_id, assets, completed_result)
                 _run_optional_multiscan_reconciliation_stage(
-                    store, job_id=job_id, request=request, completed_result=completed_result
+                    store, job_id=job_id, request=request, completed_result=completed_result, dispatch_owner=dispatch_owner
+                )
+                _run_optional_vlm_macro_stage(
+                    store, job_id=job_id, request=request, completed_result=completed_result, conn_reg=_conn_reg
                 )
                 assets = list(completed_result.get("assets") or assets)
                 # VLM-03: Write standalone <site>_reviewed.geojson directly & register as a "geojson" export record.
@@ -1502,14 +1613,14 @@ class InferenceJobRunner:
                     try:
                         from .core.filesystem import atomic_write_json
                         from .core.hashing import sha256_file
-                        from .export import build_inference_geojson
-
                         gj_base_raw = Path(request.asset_path).stem if request.asset_path else f"site_{job_id[:8]}"
                         gj_safe = re.sub(r"[^A-Za-z0-9._ -]+", "_", str(gj_base_raw)).strip(" ._-")[:100] or f"site_{job_id[:8]}"
                         gj_dir = app_home / "projects" / project_id / "exports"
                         gj_dir.mkdir(parents=True, exist_ok=True)
                         gj_path = gj_dir / f"{gj_safe}_{job_id[:8]}_reviewed.geojson"
-                        gj_doc = build_inference_geojson(georef_assets_for_gj, include_excluded=False)
+                        gj_doc = _build_calibrated_inference_geojson(
+                            georef_assets_for_gj, app_home=app_home, project_id=project_id
+                        )
                         atomic_write_json(gj_path, gj_doc, indent=2, ensure_ascii=False)
                         gj_sha = sha256_file(gj_path)
                         gj_exp_id = store.register_export(
@@ -1664,6 +1775,14 @@ class InferenceJobRunner:
                             "penalized_false_positive_count": int(cmp_rep.get("penalized_false_positive_count") or 0),
                             "retired_raw_model_detections_count": int(cmp_rep.get("retired_raw_model_detections_count") or 0),
                         }
+                        completed_result["batch_feedback"] = _record_batch_feedback_stage(
+                            app_home=app_home,
+                            project_id=project_id,
+                            site_label=Path(tif_p).stem,
+                            tif_path=tif_p,
+                            geojson_path=raw_geo_p,
+                            strict_metrics=cmp_rep.get("strict_detection_metrics"),
+                        )
                         _job_update(
                             job_id,
                             status="completed",

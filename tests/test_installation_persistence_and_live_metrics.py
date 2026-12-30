@@ -28,14 +28,16 @@ def test_windows_installers_use_the_persistent_private_venv_and_pip_cache() -> N
 
 
 def test_mcp_installer_targets_the_application_venv_and_checks_the_sdk() -> None:
-    installer = (ROOT / "Install_MCP_Components.bat").read_text(encoding="utf-8")
-    assert r"%INSTALL_DIR%\venv\Scripts\python.exe" in installer
-    assert 'pip install --upgrade "%APP_DIR%[mcp]"' in installer
-    assert 'pip install -e "%APP_ROOT%[mcp]"' not in installer
+    wrapper = (ROOT / "Install_MCP_Components.bat").read_text(encoding="utf-8")
+    assert "Install_Component.ps1" in wrapper and '-Component "MCP"' in wrapper
+    installer = (ROOT / "Install_Component.ps1").read_text(encoding="utf-8")
+    assert r"venv\Scripts\python.exe" in installer
+    assert "Extra = 'mcp'" in installer
+    assert "pip install -e" not in installer
     assert "Install_Application_Source.ps1" in installer
-    assert 'set "PYTHONPATH=%APP_DIR%"' in installer
-    assert "print('MCP SDK verified:',version('mcp'))" in installer
-    assert r"%INSTALL_DIR%\logs\mcp_dependencies_install.log" in installer
+    assert "$env:PYTHONPATH = $appDir" in installer
+    assert "print('MCP SDK verified:', v)" in installer
+    assert "mcp_dependencies_install.log" in installer
 
 
 def test_metrics_csv_reader_sees_rows_appended_during_training(tmp_path: Path) -> None:
@@ -103,10 +105,10 @@ def test_mcp_integration_command_targets_persistent_app_paths(tmp_path: Path) ->
         # configures the permanent pip cache itself instead of embedding a path
         # in a cmd.exe command string.
         assert "Install_MCP_Components.bat" in mcp["install_command"]
-        installer = Path(__file__).resolve().parents[1] / "Install_MCP_Components.bat"
+        installer = Path(__file__).resolve().parents[1] / "Install_Component.ps1"
         installer_text = installer.read_text(encoding="utf-8")
-        assert 'set "PIP_CACHE_DIR=%INSTALL_DIR%\\cache\\pip"' in installer_text
-        assert '--cache-dir "%PIP_CACHE_DIR%"' in installer_text
+        assert "Join-Path $InstallDir 'cache\\pip'" in installer_text
+        assert "'--cache-dir', $pipCacheDir" in installer_text
     else:
         assert str(cache_dir) in mcp["install_command"]
 

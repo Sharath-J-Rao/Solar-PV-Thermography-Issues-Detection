@@ -8,14 +8,7 @@ from ..connectors.registry import ConnectorRegistry
 try:
     from fastapi import APIRouter, Body, HTTPException
 except ImportError:  # pragma: no cover - headless fallback
-    APIRouter = Any  # type: ignore[misc,assignment]
-    def Body(default=None, **_kw):  # type: ignore[no-redef]
-        return default
-    class HTTPException(Exception):  # type: ignore[no-redef]
-        def __init__(self, status_code: int, detail: str = "") -> None:
-            super().__init__(detail)
-            self.status_code = status_code
-            self.detail = detail
+    from ._headless import HeadlessAPIRouter as APIRouter, HeadlessHTTPException as HTTPException, headless_param as Body  # type: ignore[assignment,misc]
 
 
 

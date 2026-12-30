@@ -18,14 +18,20 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import os
+import math
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
+from .core.filesystem import atomic_write_json
+from .detection_metrics import detection_counts
+from .filesystem import is_regular_nonsymlink_file
+
 FEEDBACK_DIRNAME = "batch_feedback"
 MAX_OUTCOMES_PER_SITE = 5000
 _LOG = logging.getLogger(__name__)
+_FEEDBACK_LOCK = threading.RLock()
 
 
 def feedback_dir(app_home: str | Path, project_id: str) -> Path:
@@ -38,13 +44,7 @@ def site_key(tif_path: str, geojson_path: str | None) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
-def _counts(tp: int, fp: int, fn: int) -> dict[str, Any]:
-    return {
-        "tp": tp, "fp": fp, "fn": fn,
-        "precision": tp / (tp + fp) if tp + fp else None,
-        "recall": tp / (tp + fn) if tp + fn else None,
-        "f1": 2 * tp / (2 * tp + fp + fn) if tp + fp + fn else None,
-    }
+_counts = detection_counts
 
 
 def aggregate_class_scores(site_states: Iterable[dict[str, Any]]) -> dict[str, Any]:
@@ -121,10 +121,14 @@ def extra_repeats_for_image(extra_by_class: dict[int, int] | None, class_pairs: 
 # ---------------------------------------------------------------- calibration
 def fit_isotonic(points: Sequence[tuple[float, int]]) -> list[list[float]]:
     """Pool-adjacent-violators fit of P(hit | confidence). Returns ``[[conf_upper, p], ...]``."""
-    pts = sorted((float(c), int(h)) for c, h in points)
+    pts = sorted(
+        (float(c), 1 if int(h) else 0)
+        for c, h in points
+        if not isinstance(c, bool) and math.isfinite(float(c)) and 0.0 <= float(c) <= 1.0
+    )
     blocks: list[list[float]] = []  # [sum_hits, count, max_conf]
     for conf, hit in pts:
-        blocks.append([hit, 1, conf])
+        blocks.append([float(hit), 1.0, conf])
         while len(blocks) > 1 and blocks[-2][0] / blocks[-2][1] > blocks[-1][0] / blocks[-1][1]:
             hits, n, cmax = blocks.pop()
             blocks[-1][0] += hits
@@ -161,7 +165,15 @@ def build_calibration(outcomes: Iterable[Sequence[float]], *, min_samples: int =
     """``outcomes`` rows are ``[class_id, confidence, hit]``."""
     by_class: dict[str, list[tuple[float, int]]] = {}
     for row in outcomes:
-        by_class.setdefault(str(int(row[0])), []).append((float(row[1]), int(row[2])))
+        try:
+            cls_i = int(row[0])
+            conf_f = float(row[1])
+            hit_i = 1 if int(row[2]) else 0
+        except (TypeError, ValueError, IndexError):
+            continue
+        if not math.isfinite(conf_f) or not (0.0 <= conf_f <= 1.0):
+            continue
+        by_class.setdefault(str(cls_i), []).append((conf_f, hit_i))
     classes: dict[str, Any] = {}
     quality: dict[str, Any] = {}
     for cls, pts in sorted(by_class.items(), key=lambda kv: int(kv[0])):
@@ -170,16 +182,24 @@ def build_calibration(outcomes: Iterable[Sequence[float]], *, min_samples: int =
             continue
         curve = fit_isotonic(pts)
         classes[cls] = curve
+        cal_doc = {"classes": {cls: curve}}
+        cal_pts = [
+            (p_cal if (p_cal := apply_calibration(cal_doc, int(cls), c)) is not None else c, h)
+            for c, h in pts
+        ]
         quality[cls] = {
-            "samples": len(pts), "status": "fitted", "ece_raw": expected_calibration_error(pts),
-            "ece_calibrated": expected_calibration_error(
-                [(apply_calibration({"classes": {cls: curve}}, int(cls), c) or c, h) for c, h in pts]),
+            "samples": len(pts),
+            "status": "fitted",
+            "ece_raw": expected_calibration_error(pts),
+            "ece_calibrated": expected_calibration_error(cal_pts),
         }
     return {"min_samples": min_samples, "classes": classes, "quality": quality}
 
 
 # ------------------------------------------------------------- persistence
 def _read_json(path: Path) -> dict[str, Any] | None:
+    if not is_regular_nonsymlink_file(path):
+        return None
     try:
         doc = json.loads(path.read_text(encoding="utf-8"))
         return doc if isinstance(doc, dict) else None
@@ -188,10 +208,7 @@ def _read_json(path: Path) -> dict[str, Any] | None:
 
 
 def _write_json(path: Path, doc: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(doc, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    atomic_write_json(path, doc, indent=2, ensure_ascii=False, allow_nan=False, mode=0o600)
 
 
 def load_training_feedback(app_home: str | Path, project_id: str) -> dict[str, Any] | None:
@@ -212,43 +229,91 @@ def write_batch_feedback(
     ``strict_detection_metrics`` dict (optionally with ``outcomes`` rows ``[class, conf, hit]``).
     """
     root = feedback_dir(app_home, project_id)
-    state = _read_json(root / "scores_state.json") or {"sites": {}}
-    known: dict[str, Any] = state.setdefault("sites", {})
-    added, repeated = [], []
-    for site in sites:
-        metrics = site.get("metrics") or {}
-        if not metrics.get("classes"):
-            continue
-        key = site_key(site.get("tif_path", ""), site.get("geojson_path"))
-        if key in known:
-            repeated.append(site.get("site_label"))
-            continue
-        known[key] = {
-            "site_label": site.get("site_label"),
-            "scored_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "classes": {c: {k: int(v.get(k) or 0) for k in ("tp", "fp", "fn")} for c, v in metrics["classes"].items()},
-            "outcomes": [list(map(float, r)) for r in (metrics.get("outcomes") or [])[:MAX_OUTCOMES_PER_SITE]],
+    with _FEEDBACK_LOCK:
+        state = _read_json(root / "scores_state.json") or {"sites": {}}
+        known: dict[str, Any] = state.setdefault("sites", {})
+        added, repeated = [], []
+        for site in sites:
+            metrics = site.get("metrics") or {}
+            if not metrics.get("classes"):
+                continue
+            key = site_key(site.get("tif_path", ""), site.get("geojson_path"))
+            if key in known:
+                repeated.append(site.get("site_label"))
+                continue
+            known[key] = {
+                "site_label": site.get("site_label"),
+                "scored_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "classes": {c: {k: int(v.get(k) or 0) for k in ("tp", "fp", "fn")} for c, v in metrics["classes"].items()},
+                "outcomes": [
+                    [int(r[0]), float(r[1]), 1 if int(r[2]) else 0]
+                    for r in (metrics.get("outcomes") or [])[:MAX_OUTCOMES_PER_SITE]
+                    if isinstance(r, (list, tuple)) and len(r) >= 3
+                    and not isinstance(r[1], bool) and math.isfinite(float(r[1])) and 0.0 <= float(r[1]) <= 1.0
+                ],
+            }
+            added.append(site.get("site_label"))
+        states = list(known.values())
+        aggregate = aggregate_class_scores(states)
+        feedback = build_training_feedback(aggregate, min_support=min_support)
+        calibration = build_calibration((o for s in states for o in s.get("outcomes", [])), min_samples=min_calibration_samples)
+        stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        report = {
+            "generated_utc": stamp, "project_id": project_id, "sites_scored": len(states),
+            "sites_added_this_batch": added, "sites_already_scored_skipped": repeated,
+            "note": "Scores use detections made BEFORE the batch's manual annotations were imported. "
+                    "A site already used for training is not re-counted.",
+            **aggregate,
         }
-        added.append(site.get("site_label"))
-    states = list(known.values())
-    aggregate = aggregate_class_scores(states)
-    feedback = build_training_feedback(aggregate, min_support=min_support)
-    calibration = build_calibration((o for s in states for o in s.get("outcomes", [])), min_samples=min_calibration_samples)
-    stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    report = {
-        "generated_utc": stamp, "project_id": project_id, "sites_scored": len(states),
-        "sites_added_this_batch": added, "sites_already_scored_skipped": repeated,
-        "note": "Scores use detections made BEFORE the batch's manual annotations were imported. "
-                "A site already used for training is not re-counted.",
-        **aggregate,
-    }
-    _write_json(root / "scores_state.json", state)
-    _write_json(root / "batch_score_report.json", report)
-    _write_json(root / "training_feedback.json", {"generated_utc": stamp, **feedback})
-    _write_json(root / "confidence_calibration.json", {"generated_utc": stamp, **calibration})
+        _write_json(root / "scores_state.json", state)
+        _write_json(root / "batch_score_report.json", report)
+        _write_json(root / "training_feedback.json", {"generated_utc": stamp, **feedback})
+        _write_json(root / "confidence_calibration.json", {"generated_utc": stamp, **calibration})
     boosted = {c: r["missed_repeat_extra"] for c, r in feedback["classes"].items() if r["missed_repeat_extra"]}
     return {
         "report_dir": str(root), "sites_scored": len(states), "added": added, "skipped_repeat": repeated,
         "macro_f1": aggregate["macro_f1"], "overall": aggregate["overall"], "boosted_classes": boosted,
         "calibrated_classes": sorted(calibration["classes"], key=int),
     }
+
+
+def get_batch_feedback_snapshot(app_home: str | Path, project_id: str) -> dict[str, Any]:
+    """Return current persisted batch score report, training repeat boosts, and isotonic calibration."""
+    import os as _os
+    root = feedback_dir(app_home, project_id)
+    with _FEEDBACK_LOCK:
+        report = _read_json(root / "batch_score_report.json")
+        training_fb = _read_json(root / "training_feedback.json")
+        calibration = _read_json(root / "confidence_calibration.json")
+    boost_enabled = _os.environ.get("SOLARPV_BATCH_FEEDBACK_BOOST", "1").strip().casefold() not in {"0", "false", "no", "off"}
+    boosted_classes = class_repeat_extra(training_fb)
+    calibrated_classes = sorted((calibration or {}).get("classes", {}).keys(), key=int) if isinstance(calibration, dict) else []
+    return {
+        "project_id": project_id,
+        "report_dir": str(root),
+        "boost_enabled": boost_enabled,
+        "sites_scored": int((report or {}).get("sites_scored") or 0),
+        "macro_f1": (report or {}).get("macro_f1"),
+        "overall": (report or {}).get("overall"),
+        "boosted_classes": {str(k): v for k, v in sorted(boosted_classes.items())},
+        "calibrated_classes": calibrated_classes,
+        "score_report": report,
+        "training_feedback": training_fb,
+        "confidence_calibration": calibration,
+    }
+
+
+def reset_batch_feedback(app_home: str | Path, project_id: str) -> dict[str, Any]:
+    """Clear persisted batch accuracy feedback and calibration artifacts for a fresh model cycle."""
+    root = feedback_dir(app_home, project_id)
+    removed: list[str] = []
+    with _FEEDBACK_LOCK:
+        for fname in ("scores_state.json", "batch_score_report.json", "training_feedback.json", "confidence_calibration.json"):
+            cand = root / fname
+            if is_regular_nonsymlink_file(cand):
+                try:
+                    cand.unlink()
+                    removed.append(fname)
+                except OSError:
+                    _LOG.debug("Could not unlink %s during batch feedback reset", cand, exc_info=True)
+    return {"ok": True, "project_id": project_id, "removed_files": removed, "sites_scored": 0}

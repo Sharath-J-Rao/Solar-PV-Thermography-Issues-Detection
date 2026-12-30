@@ -756,7 +756,7 @@ class VLMTrainingManager:
                 raise VLMTrainerError("Cannot specify scope_job_id when merge_reviewed_corpus is disabled for a local YOLO dataset.")
             normalized_cfg["positive_only"] = True
 
-        eff_positive_only = bool(normalized_cfg.get("positive_only", config.get("positive_only", False)))
+        eff_positive_only = bool(normalized_cfg.get("positive_only", config.get("positive_only", True)))
         zip_path = export_vlm_sft_and_rag_package(
             store=self.store,
             app_home=self.app_home,

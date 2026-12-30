@@ -126,7 +126,11 @@ def test_human_review_only_2x_hard_negative_sync_and_undo_cleanup(tmp_path: Path
     assert NegativeSampleStore(app_home / "negative_samples" / "negative_samples.json").collect_images() == []
 
 
-def test_strict_vlm_copilot_isolation_live_email_geojson_hydration_and_grayscale_option3(tmp_path: Path) -> None:
+def test_strict_vlm_copilot_isolation_live_email_geojson_hydration_and_grayscale_option3(tmp_path: Path, monkeypatch) -> None:
+    import socket
+    monkeypatch.setattr(socket, "getaddrinfo", lambda host, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("104.18.7.192", 443))] if host == "api.openai.com" else [])
+    for env_k in ("SOLARPV_AI_PROVIDER", "SOLARPV_AI_API_KEY", "SOLARPV_AI_MODEL", "SOLARPV_AI_BASE_URL", "SOLARPV_VLM_PROVIDER", "SOLARPV_VLM_API_KEY", "SOLARPV_VLM_MODEL", "SOLARPV_VLM_BASE_URL"):
+        monkeypatch.delenv(env_k, raising=False)
     import thermoai.ai_provider as ap
     from thermoai.email_delivery import _hydrate_compacted_email_assets
     from thermoai.inference import InferenceConfig, InferenceMode, InferencePipeline

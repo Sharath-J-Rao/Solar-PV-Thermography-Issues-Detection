@@ -74,7 +74,7 @@ jobs:
           python-version: "3.11"
           cache: pip
       - name: Install the selected supported dependency profile
-        run: python -m pip install -e ".[${{ matrix.extras }}]"
+        run: python -m pip install -e ".[${{ matrix.extras }}]" "setuptools>=84.1.0"
       - name: Audit installed third-party dependency tree without modifying runtime dependencies
         run: |
           python -m pip check
@@ -110,7 +110,7 @@ jobs:
           python-version: "3.11"
           cache: pip
       - name: Install DirectML runtime profile
-        run: python -m pip install -e ".[directml]"
+        run: python -m pip install -e ".[directml]" "setuptools>=84.1.0"
       - name: Audit installed DirectML dependency tree without modifying runtime dependencies
         shell: pwsh
         run: |

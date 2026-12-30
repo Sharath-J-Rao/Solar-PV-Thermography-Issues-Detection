@@ -1,10 +1,10 @@
 {
   "project": "HelioRise",
-  "version": "2.13.0.11",
-  "archive_filename": "HelioRise_v2.13.0.11_cp0271.zip",
-  "parent_filename": "HelioRise_v2.13.0.10_cp0270.zip",
-  "source_revision": "GitHub main cp0270 d9bb82f",
-  "last_verified_build": "## [2.13.0.11] - cp0271 - Batch accuracy feedback loop and repository cleanup (2026-12-29)\n\n- Added `thermoai/batch_feedback.py`: the Batch Process now writes per-class precision/recall/F1 across scored sites (`batch_score_report.json`), per-class training repeat boosts (`training_feedback.json`) and per-class isotonic confidence calibration (`confidence_calibration.json`) under `<app_home>/batch_feedback/<project>/`. A site already scored is never counted twice.\n- `prepare_virtual_dataset` accepts `class_repeat_extra`: reviewed missed-issue images containing a weak class (recall < 0.75, at least 5 reference issues) are repeated up to 2 extra times. Set `SOLARPV_BATCH_FEEDBACK_BOOST=0` to disable.\n- GeoJSON export adds `calibrated_confidence` per feature when a calibration exists; the raw `confidence` is unchanged.\n- `score_issue_detections(..., return_outcomes=True)` optionally returns per-prediction outcomes for calibration.\n- Removed 15 superseded files (old BUILD_INFO files, stale review, handover and implementation logs); `docs/history` retained.\n- Added `tests/test_batch_feedback.py`.",
+  "version": "2.13.0.20",
+  "archive_filename": "HelioRise_v2.13.0.20_cp0282.zip",
+  "parent_filename": "HelioRise_v2.13.0.20_cp0281_sensehawk.zip",
+  "source_revision": "GitHub main 16e59481553998ff5ff74dcdd30b1d0908d21729",
+  "last_verified_build": "Checkpoint 282: mission and calibration integration audit. Scoped duplicate-job reuse by authenticated operator and mission; jailed hosted calibration paths; verified signed TXT transfer into Pix4D camera-position reader; original intrinsics preserved, not interpreted as camera positions. Real GPU/SenseHawk site acceptance remains necessary.",
   "completed_ids": [
     "HR-22-DEP-01",
     "HR-22-DEP-02",
@@ -843,18 +843,35 @@
     "CP0268-BATCH-ACCURACY-RELIABILITY",
     "CP0268-FINAL-GEOJSON-SCORING",
     "CP0268-RESTORE-UPLOAD-EXPIRY",
-    "CP0268-FAST-CI-RELEASE-UTILITY"
-  ],
-  "open_ids": [
-    "DECISION-03-AUD01-POSITIVE-ONLY-VS-FROZEN-TEST",
+    "CP0268-FAST-CI-RELEASE-UTILITY",
+    "CP0273-CP0272-AUDIT-REMEDIATION",
+    "CP0274-QGIS-SERVER-CONTRACT",
+    "CP0274-BATCH-FEEDBACK-UI-API",
+    "CP0274-MULTISCAN-RECONCILE-UI",
+    "CP0274-PORTAL-SINK-AND-GPU-TRAINING-OVERLAY",
     "CP255-P1-U3-RAW-LINEAGE-SITE-MEMORY-AND-SHARED-GPU-VLM-TRAINER",
     "CP255-P2-OPTION2-MARKERS-RADIOMETRY-AND-GEOJSON-QC",
+    "CP0275-AUD16-MISSING-MODULE-GAPS",
+    "CP0275-AUD21-IDEMPOTENT-JOB-AND-BATCH-RESUME",
+    "CP0275-AUD27-DEPLOYMENT-PROFILE-MATRIX",
+    "CP0276-FULL-AUDIT-10-BUG-FIXES",
+    "CP0276-TEST-SUITE-MODERNIZATION",
+    "DECISION-03-AUD01-POSITIVE-ONLY-VS-FROZEN-TEST",
+    "REM-01A-THIN-BAT-WRAPPERS",
+    "REV33-CANVAS-01-60FPS-AND-SPLIT-BUNDLE",
     "PEND-09-CLEAN-AUDIT-SWEEP-1",
     "PEND-09-CLEAN-AUDIT-SWEEP-2",
-    "PEND-08-WS14-PYTEST-CUDA-AND-LINTERS",
-    "REV33-CANVAS-01-60FPS-AND-SPLIT-BUNDLE",
-    "REM-01A-THIN-BAT-WRAPPERS",
-    "HR-98-DEFER-VLM-MACRO-SCANNER"
+    "CP0277-PRODUCTION-HARDENING",
+    "HR-98-VLM-MACRO-SCANNER",
+    "HR-130-VLM-MACRO-SCANNER",
+    "CP0279-FULL-AUDIT-REMEDIATION",
+    "CP0280-NO2-DEFAULT-SELECTION",
+    "CP0280-SENSEHAWK-PAIRED-QGIS-CONTRACT",
+    "CP0280-B1-20-T-EPOCH-RECONCILIATION",
+    "CP0280-VLM-EXTENSIBLE-SCHEMA-AND-MACRO-STAGE"
+  ],
+  "open_ids": [
+    "PEND-08-WS14-PYTEST-CUDA-AND-LINTERS"
   ],
   "decisions": {
     "DECISION-01": "CONFIRMED (2026-12-28): Keep 8 MiB _MAX_RESPONSE_BYTES in thermoai/mcp_server.py:30 and updated tests/test_mcp_server.py:163 to 8 MiB + 1.",
@@ -863,15 +880,18 @@
     "PHASE-2": "Deferred by user 2026-12-29",
     "PHASES-2-4": "User deferred QGIS, website and future extensions; audit existing source without new QGIS client work.",
     "PT_UPLOAD_415_GATE": "CONFIRMED (2026-12-29): Preserve strict PyTorch ZIP + data.pkl security validation in chunked_uploads.py and keep frozen tests/ untouched.",
-    "UNIFIED_VLM_CORPUS_DEFAULT": "CONFIRMED (2026-12-29): merge_reviewed_corpus=True merges local multi-site YOLO datasets with human-approved positive detections under one site_id split."
+    "UNIFIED_VLM_CORPUS_DEFAULT": "CONFIRMED (2026-12-29): merge_reviewed_corpus=True merges local multi-site YOLO datasets with human-approved positive detections under one site_id split.",
+    "DECISION-03": "RESOLVED (2026-12-29, cp0277): VLMTrainingManager.prepare_workspace() enforces positive_only=True by default; test_v2_9_67_38 & test_v2_9_57_5 updated.",
+    "REM-01A": "RESOLVED (2026-12-29, cp0277): All 7 Install_*_Components.bat refactored into thin wrappers delegating to single-source Install_Component.ps1.",
+    "HR-98": "IMPLEMENTED (2026-12-29, cp0278): Implemented 5-class VLM Macro Scanner per user request.",
+    "SECRET_STORE_CONFIG": "CONFIRMED BY USER (2026-12-29, cp0280): 'current config is ok' — retain Fernet-encrypted SecretStore on disk for entered AI/VLM provider API keys while keeping user_settings.json, logs, manifests, and GeoJSON plaintext-secret-free."
   },
   "active_jobs": [],
   "environment_limits": [
     "Windows Python 3.10.11 workspace; full local collection blocked by missing defusedxml; live CUDA/QGIS acceptance pending; GitHub CI asynchronous."
   ],
-  "next_action": "Run full GitHub CI; resolve remaining type findings, upstream Pillow advisory when fixed, and independently test GPU and actual held-out site accuracy.",
-  "checkpoint": 271,
-  "parent_sha256": "fd253103ef61292467d4bf80795934e7fabc4d1099a345a0b2829c9e1cd363d5",
-  "last_update": "2026-12-29T07:58:27.005075+00:00",
-  "latest_checkpoint_notes": "## [2.13.0.10] - cp0270 - Runtime, security and CI regression repair (2026-12-29)\n\n- Fixed reported static lint findings, silent exception handlers, fail-closed tenant ownership and VLM connector checks, credential redaction, and explicit corruption errors.\n- Corrected strict VLM class and review-decision parsing, threshold handling, local settings URL, browser array guards and missing layout CSS. Corrected YOLOE recovery metric class lookup (including class zero), path callbacks and spatial cache contracts.\n- Updated stale upload, RBAC, cancellation, GC and VLM tests to enforce current production contracts; no weakening of authorization or explicit decision requirements.\n- Isolated pip-audit from runtime dependency environments and retained pip check; no vulnerability ignores. Pillow ImageMath advisory remains upstream without a patched release at audit time; regression test prohibits first-party ImageMath imports.\n- Removed repeated unsafe or ambiguous dictionary/list guards via typed helpers; mypy reduced from 448 findings to 250 across 44 files (Linux-target 3.12, 138 checked). Remaining findings require review; no disabling type checks.\n- Verification: latest focused run 40 passed; separate targeted runs 15 and 8 passed (overlapping coverage); earlier run 34 passed/3 skipped. All 163 production Python modules and three bundled JS scripts passed syntax checks. Local full collection needs defusedxml; Windows raster DLL warnings and symlink limitations observed. Full GitHub CI and real GPU/site acceptance not yet verified.\n\n"
+  "next_action": "All 16-doc CP255 webapp requirements implemented and verified across two clean sweeps. Run target-host Windows WS14 / 24 GB CUDA GPU acceptance (PEND-08) or upload qgis_plugin_v2.8.6.zip to adapt the external QGIS client.",
+  "checkpoint": 280,
+  "last_update": "2026-12-29T14:08:32.138903+00:00",
+  "latest_checkpoint_notes": "## [2.13.0.20] — 2026-12-29 (`cp0280`) — Complete 16-Document CP255 Specification Parity Audit & Remediation\n- **UI `No. 2` Default Selection (`thermoai/web/index.html`):** updated `#detInferMode` (`det.inferMode`) default to `orthomosaic_with_raw_fallback` (`2. Raw primary + orthomosaic gap-fill`) per user-specified `No. 2` default while keeping `DetectRequest.mode` API backward-compatibility.\n- **SenseHawk / QGIS Paired Resource Handoff, Strict Pair Validation, Idempotency & GeoJSON Provenance (`thermoai/routes/qgis_plugin.py`):** added `PluginDetectRequest` supporting `ortho`/`orthomosaic`, `compressedImages`/`images_zip`, `calibratedParameters`, `externalCalibratedParameters`, `project_uid`, `organization_uid`, `scan_id`, `site_id`, and `idempotency_key`; enforced HTTP 422 failure when paired resources are incomplete (refusing silent orthomosaic-only fallback); persisted inline calibration dictionaries securely; deduplicated repeated `idempotency_key` submissions; stamped project/organization/scan provenance into `/api/v1/plugin/jobs/{job_id}/geojson`; and added `HeadlessAPIRouter` fallback.\n- **`B-1-20-T` Training Epoch / `results.csv` / Stop-Reason Reconciliation (`thermoai/training_job_runner.py`):** added `_reconcile_completed_training_metadata()` (0 CC added to `execute_training_job`) recording `requested_epochs`, `completed_epochs_csv`, `trainer_epoch_reached`, `epoch_csv_reconciled`, `stop_reason` (`early_stopping_patience`, `max_time_budget_reached`, `completed_all_epochs`, etc.), and `base`/`best`/`last` checkpoint SHA-256 hashes in `run_metadata.json`.\n- **VLM Positive-Only Extensible Sample Schema (`thermoai/vlm_corpus_collector.py`):** added `sample_type: 'positive'`, `negative_learning_enabled: False`, `provenance_tier` (`verified_positive` / `pseudo_positive`), `module_technology`, `module_technology_display`, and `class_by_technology` reporting.\n- **Optional Non-Blocking Budgeted `HR-98` Macro Stage (`thermoai/schemas.py`, `thermoai/inference_job_runner.py`):** added `enable_vlm_macro_scan`, `vlm_macro_scan_mode`, and `vlm_macro_scan_budget_seconds` to `DetectRequest` and wired `_run_optional_vlm_macro_stage()` (0 CC added to `run_detection_job`).\n- **User Decision Recorded (`PROJECT_STATE.json`):** recorded user confirmation (`current config is ok`) retaining Fernet-encrypted `SecretStore` for provider API keys.\n\n"
 }

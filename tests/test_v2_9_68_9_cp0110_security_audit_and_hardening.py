@@ -46,7 +46,9 @@ def test_hr110_rbac_closes_sensitive_get_privilege_leaks() -> None:
         assert required_role_for_request("GET", op_path) == "operator", f"Expected operator on GET {op_path}"
 
 
-def test_hr110_ai_provider_blocks_cloud_metadata_ssrf_and_hardening_guards() -> None:
+def test_hr110_ai_provider_blocks_cloud_metadata_ssrf_and_hardening_guards(monkeypatch) -> None:
+    import socket
+    monkeypatch.setattr(socket, "getaddrinfo", lambda host, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("104.18.7.192", 443))] if host == "api.openai.com" else [])
     for blocked in (
         "https://169.254.169.254/latest/meta-data",
         "https://metadata.google.internal/computeMetadata/v1",

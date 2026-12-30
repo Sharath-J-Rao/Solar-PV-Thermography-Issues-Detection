@@ -103,8 +103,8 @@ def test_f06_distributed_disk_reference_canvas_preserves_dispersed_exemplars() -
 
 def test_f04_cloud_vlm_mode_uses_cloud_fallback_model_not_local_ollama_tag(tmp_path: Path) -> None:
     st_store = settings.SettingsStore(tmp_path / "user_settings.json")
-    ai_sec = secret_store.SecretStore(tmp_path / ".ai.enc", tmp_path / ".ai.key")
-    vlm_sec = secret_store.SecretStore(tmp_path / ".vlm.enc", tmp_path / ".vlm.key")
+    ai_sec = secret_store.SecretStore(tmp_path, "ai")
+    vlm_sec = secret_store.SecretStore(tmp_path, "vlm")
     ai_sec.set("AIza-cloud-test-key-9999")
     st_store.update(
         {

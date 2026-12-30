@@ -199,7 +199,8 @@ def test_rbac_hardening_jwks_https_s3_presign_allowlist_and_settings_secret_reje
     assert ss.update({"AI_COPILOT": {"ApiKey": ""}})["AI_COPILOT"]["ApiKey"] == ""
 
     root = Path(__file__).resolve().parents[1]
-    assert 'ORT_RESTORED_EXTRA' in (root / "Install_ONNX_CUDA_Components.bat").read_text(encoding="utf-8")
-    assert 'ORT_RESTORED_EXTRA' in (root / "Install_ONNX_DirectML_Components.bat").read_text(encoding="utf-8")
+    assert 'Install_Component.ps1' in (root / "Install_ONNX_CUDA_Components.bat").read_text(encoding="utf-8")
+    assert 'Install_Component.ps1' in (root / "Install_ONNX_DirectML_Components.bat").read_text(encoding="utf-8")
+    assert 'ORT_RESTORED_EXTRA' in (root / "Install_Component.ps1").read_text(encoding="utf-8")
     dcm = (root / "docker-compose.multi.yml").read_text(encoding="utf-8")
     assert "  solarpv:" in dcm and "SOLARPV_TRAINING_DISPATCH_MODE: external" in dcm and "SOLARPV_API_TOKEN:?" in dcm

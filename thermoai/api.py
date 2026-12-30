@@ -34,6 +34,7 @@ from .training_models import TrainRequest
 
 from .schemas import (
     StandaloneVLMChatRequest,
+    VLMMacroScanRequest,
     VLMCompareModelsRequest,
     AICopilotActionRequest, AICopilotDeclineRequest, AITrainingChatRequest, AITrainingExperimentCompareRequest, AITrainingExperimentPlanRequest, AITrainingRecommendationRequest, AITrainingStartRequest,
     DetectRequest,
@@ -959,7 +960,13 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "DENY")
         response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
         response.headers.setdefault("Cache-Control", "no-store")
+        if deploy_mode == "hosted" and (
+            request.url.scheme == "https"
+            or str(request.headers.get("x-forwarded-proto") or "").split(",", 1)[0].strip().casefold() == "https"
+        ):
+            response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
         with app.state.http_metrics_lock:
             app.state.http_requests_total += 1
             app.state.http_duration_seconds_sum += elapsed_ms / 1000.0
@@ -1504,6 +1511,69 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
+    @app.post("/api/v1/vlm/scan-macro")
+    def scan_vlm_macro_anomalies_route(request: VLMMacroScanRequest) -> dict[str, Any]:
+        """HR-98 / HR-130: Two-level fast/deep 5-class VLM Macro Scanner routed through ConnectorRegistry sandbox."""
+        from .ai_provider import AIProviderError
+        from .vlm_macro_scan import (
+            DEEP_MODE_MAX_BUDGET_S,
+            FAST_MODE_DEFAULT_BUDGET_S,
+            FAST_MODE_MAX_SYNC_BUDGET_S,
+            scan_job_for_macro_anomalies,
+        )
+        from .vlm_review import VLMReviewError
+
+        conn_reg = getattr(app.state, "connector_registry", None)
+        if conn_reg is not None and not conn_reg.is_enabled("vlm_macro_scanner"):
+            raise HTTPException(status_code=403, detail="VLM Macro Scanner is disabled in Modules & Connectors.")
+        conv_id = str(request.conversation_id or uuid.uuid4())
+        req_mode = str(request.mode or "fast").strip().casefold()
+        max_b = FAST_MODE_MAX_SYNC_BUDGET_S if req_mode == "fast" else DEEP_MODE_MAX_BUDGET_S
+        eff_b = min(max_b, float(request.budget_seconds)) if request.budget_seconds is not None else (
+            FAST_MODE_DEFAULT_BUDGET_S if req_mode == "fast" else DEEP_MODE_MAX_BUDGET_S
+        )
+
+        def _invoke_scan(cancel_event: Any = None) -> dict[str, Any]:
+            return scan_job_for_macro_anomalies(
+                store=store,
+                vlm_review_ledger=vlm_review_ledger,
+                conversation_id=conv_id,
+                job_id=request.job_id,
+                asset_path=request.asset_path,
+                classes=request.classes,
+                mode=req_mode,
+                budget_seconds=eff_b,
+                top_k_windows=request.top_k_windows,
+                grid_rows=request.grid_rows,
+                grid_cols=request.grid_cols,
+                min_confidence=request.min_confidence,
+                max_proposals=request.max_proposals,
+                instruction=request.instruction,
+                hosted_data_root=hosted_data_root,
+                cancel_event=cancel_event,
+            )
+
+        if conn_reg is not None:
+            res = conn_reg.invoke_sandboxed("vlm_macro_scanner", _invoke_scan, timeout_seconds=eff_b + 5.0)
+            if res.ok and isinstance(res.value, dict):
+                return res.value
+            if res.circuit_open:
+                raise HTTPException(status_code=503, detail=res.error or "VLM Macro Scanner circuit breaker is open.")
+            err_msg = str(res.error or "VLM Macro Scan failed.")
+            if err_msg.startswith("VLMReviewError:"):
+                raise HTTPException(status_code=422, detail=err_msg.split(":", 1)[1].strip())
+            if err_msg.startswith("AIProviderError:"):
+                raise HTTPException(status_code=503, detail=err_msg.split(":", 1)[1].strip())
+            raise HTTPException(status_code=503, detail=err_msg)
+
+        try:
+            return _invoke_scan()
+        except VLMReviewError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except AIProviderError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
     @app.post("/api/v1/vlm/compare")
     def compare_vlm_models_route(request: VLMCompareModelsRequest) -> dict[str, Any]:
         from .ai_provider import AIProviderError
@@ -1722,8 +1792,9 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         return FileResponse(target, media_type="text/plain; charset=utf-8", filename=target.name, headers={"Cache-Control": "no-store"})
 
     @app.post("/api/v1/vlm/actions/execute")
-    def execute_standalone_vlm_action_route(request: AICopilotActionRequest) -> dict[str, Any]:
+    def execute_standalone_vlm_action_route(request: AICopilotActionRequest, http_request: Request) -> dict[str, Any]:
         """Execute an operator-approved VLM Review action from the dedicated VLM ledger."""
+        from .auth import enforce_hosted_tenant_object_access
         from .vlm_review import VLMReviewError
         from .vlm_service import (
             append_vlm_conversation_message,
@@ -1740,6 +1811,17 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         if pending is None:
             raise HTTPException(status_code=404, detail="VLM action expired or was already applied.")
         tool_name_vlm, arguments_vlm = pending
+        t_ok, t_err = enforce_hosted_tenant_object_access(
+            store=store,
+            principal=getattr(http_request.state, "principal", None),
+            path=http_request.url.path,
+            body_json=arguments_vlm,
+        )
+        if not t_ok:
+            release_vlm_pending_action(
+                vlm_review_ledger.path, token=request.action_token, conversation_id=request.conversation_id
+            )
+            raise HTTPException(status_code=403, detail=t_err or "Cross-tenant VLM action execution denied.")
         try:
             result = execute_vlm_approved_action(
                 name=tool_name_vlm,
@@ -2913,8 +2995,9 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @app.post("/api/v1/train/ai/actions/execute")
-    def execute_copilot_action_route(request: AICopilotActionRequest) -> dict[str, Any]:
+    def execute_copilot_action_route(request: AICopilotActionRequest, http_request: Request) -> dict[str, Any]:
         from .ai_copilot import consume_pending_action, finalize_pending_action, release_pending_action
+        from .auth import enforce_hosted_tenant_object_access
         if request.confirmed is not True:
             raise HTTPException(status_code=400, detail="Explicit approval is required.")
         pending = consume_pending_action(request.action_token, ledger=ai_action_ledger,
@@ -2922,6 +3005,15 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         if pending is None:
             raise HTTPException(status_code=404, detail="Action expired or was already used. Ask AI Advisor again.")
         name, arguments = pending
+        t_ok_c, t_err_c = enforce_hosted_tenant_object_access(
+            store=store,
+            principal=getattr(http_request.state, "principal", None),
+            path=http_request.url.path,
+            body_json=arguments,
+        )
+        if not t_ok_c:
+            release_pending_action(request.action_token, ledger=ai_action_ledger, conversation_id=request.conversation_id)
+            raise HTTPException(status_code=403, detail=t_err_c or "Cross-tenant AI action execution denied.")
         try:
             result = execute_copilot_action(name, arguments, conversation_id=request.conversation_id)
             finalize_pending_action(request.action_token, ledger=ai_action_ledger, conversation_id=request.conversation_id)

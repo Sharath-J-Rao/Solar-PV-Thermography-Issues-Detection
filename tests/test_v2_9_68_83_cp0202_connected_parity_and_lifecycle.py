@@ -79,8 +79,8 @@ def test_sim05_yoloe_in_memory_vs_disk_path_gate_c_parity(tmp_path: Path) -> Non
 
 def test_sim06_vlm_backend_mode_full_four_mode_contract(tmp_path: Path) -> None:
     st_store = settings.SettingsStore(tmp_path / "user_settings.json")
-    ai_sec = secret_store.SecretStore(tmp_path / ".ai.enc", tmp_path / ".ai.key")
-    vlm_sec = secret_store.SecretStore(tmp_path / ".vlm.enc", tmp_path / ".vlm.key")
+    ai_sec = secret_store.SecretStore(tmp_path, "ai")
+    vlm_sec = secret_store.SecretStore(tmp_path, "vlm")
     ai_sec.set("AIza-copilot-key-12345")
     vlm_sec.set("sk-vlm-cloud-key-67890")
 

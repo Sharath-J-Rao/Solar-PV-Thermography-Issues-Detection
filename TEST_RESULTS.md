@@ -1,3 +1,61 @@
+## [2.13.0.20] — 2026-12-29 (`cp0280`) — Complete 16-Doc CP255 Parity & Two Consecutive Clean Audit Sweeps
+- **Clean Sweep 1 (Targeted Functional, `test_cp0280_cp255_spec_parity.py`, `test_cp0279_audit_resolutions.py`, `HR-98`, UI crash-guards, doc-sync, launchers, security, and all 6 whole-repo static/mypy/docstring/interprocedural/symtable gates):** PASS (`0` failures).
+- **Clean Sweep 2 (Independent Whole-Repo AST, `symtable`, undefined globals, `0` AST duplicates across 167 production modules, `0` invalid `SQLiteStore` calls, `0` missing CSS classes, `7/7` CI CC ceilings, `run_preflight(skip_pip_check=True)`, ZIP CRC & 913/913 manifest SHA-256 verification):** PASS (`0` findings).
+- **Not run in Linux cloud sandbox:** tests requiring absent optional runtime packages (`fastapi`, `rasterio`, `pyyaml`, `affine`, `torch`, `ultralytics`, `onnxruntime`, `pyjwt`), live 24 GB CUDA GPU inference/training, GitHub Windows CI, and external QGIS Desktop client (`qgis_plugin_v2.8.6.zip`).
+
+## [2.13.0.19] — 2026-12-29 (`cp0279`) — Full Pure-Python Repo Sweep & Static Gate Verification
+- **Full Pure-Python Repository Test Sweep (580+ tests across all sandbox-runnable suites including parametrized cases + `test_cp0279_audit_resolutions.py` + `test_v2_9_67_38` + `test_v2_9_57_4` + `test_ai_training_experiments` + `test_storage_guard` + `test_ai_provider_security`):** PASS (`0` failures).
+- **Whole-Repo Static, Security, Store, Route, RBAC, CSS, Launcher, Docker, Workflow & Manifest Gates:** PASS (`0` AST/symtable/undefined errors across 452 `.py` files, `0` AST duplicates across 167 production modules, `0` invalid `SQLiteStore` calls, `0` missing CSS classes, `7/7` CI CC ceilings, `run_preflight(skip_pip_check=True)` PASS).
+- **Not run in Linux cloud sandbox:** tests requiring absent optional packages (`fastapi`, `rasterio`, `pyyaml`, `affine`, `ultralytics`, `onnxruntime`, `pyjwt`), live 24 GB CUDA GPU inference/training, GitHub Windows CI, and external QGIS Desktop client (`qgis_plugin_v2.8.6.zip`).
+
+## [2.13.0.18] — 2026-12-29 (`cp0278`) — `HR-98` / `HR-130` VLM Macro Scanner Verification
+- **Sweep 1 (Targeted Functional, `HR-98`/`HR-130` End-to-End, UI/CSS & Security Regression Suites):** PASS (`0` failures).
+- **Sweep 2 (Whole-Repo AST, `symtable`, undefined globals, `0` AST duplicates across 166 production modules, `0` invalid `SQLiteStore` calls, `7/7` CI CC ceilings, `12/12` `.bat` & `7/7` `.ps1` checks, YAML tab checks, `run_preflight(skip_pip_check=True)`, ZIP CRC & manifest SHA-256 verification):** PASS.
+- **Not run in Linux cloud sandbox:** tests requiring absent optional runtime packages (`fastapi`, `rasterio`, `pyyaml`, `affine`, `torch`, `ultralytics`, `onnxruntime`, `pyjwt`), live 24 GB CUDA GPU inference/training, GitHub Windows CI, and live QGIS Desktop client.
+
+## [2.13.0.17] — 2026-12-29 (`cp0277`) — Production-Readiness Verification (Clean Sweeps 1 & 2)
+- **Sweep 1 (34 Comprehensive Test Suites — All New, Hardened, Installer, VLM, Security, UI & Whole-Repo Gate Suites):** PASS (`0` failures).
+- **Sweep 2 (Independent Whole-Repo Static, Security, Store, Route, RBAC, CSS, Launcher, Docker, Workflow & Manifest Audit):** PASS (`0` AST/symtable/undefined errors across 449 `.py` files, `0` AST duplicates across 165 production modules, `0` invalid `SQLiteStore` methods/kwargs, `0` missing CSS classes, `0` `(x || [])` hazards, `7/7` CI CC ceilings, `12/12` balanced `.bat` scripts, `7/7` balanced `.ps1` scripts, `0` YAML tabs or missing workflow test refs, `run_preflight(skip_pip_check=True)` PASS).
+- **Not run in Linux cloud sandbox:** tests requiring absent optional runtime packages (`fastapi`, `rasterio`, `pyyaml`, `affine`, `torch`, `ultralytics`, `onnxruntime`, `pyjwt`), live 24 GB CUDA GPU inference/training, GitHub Windows CI, and live QGIS Desktop client.
+
+## [2.13.0.16] — 2026-12-29 (`cp0276`) — Full-ZIP Verification & Regression Matrix
+- **All 14 whole-repo static, security, lint, doc-sync, CSS, UI crash-guard, launcher, and interprocedural gates:** PASS (`0` errors, `0` AST duplicates across 165 production modules, `0` missing CSS classes, `0` `(x || [])` hazards, `0` invalid `store.*` kwargs/methods, `7/7` CI CC ceilings met).
+- **Pure-Python test execution (including all 5 new suites + 490+ existing pure-Python tests):** PASS (`0` unexpected failures).
+- **Not run in cloud sandbox:** tests requiring packages absent from the Linux sandbox (`fastapi`, `rasterio`, `pyyaml`, `affine`, `torch`, `ultralytics`, `onnxruntime`, `pyjwt`), live 24 GB CUDA GPU inference/training, and live QGIS Desktop client.
+
+## [2.13.0.15] — 2026-12-29 (`cp0275`) — Permitted Verification Matrix (`tests/` Frozen)
+- **Python 3.10 AST + `symtable` + undefined-symbol check:** PASS across all 444 `.py` files.
+- **AST structural duplicate scan (>=6 lines across all 165 production `.py` files):** PASS (`0` duplicates).
+- **Interprocedural call-signature verification:** PASS (`0` mismatches).
+- **CI Release Doc-Sync Gate, CI Cyclomatic Complexity Gate (7/7 hotspots), Zero-Omission Route/MCP Contract Parity, `HR-98` Deferral Guard, and `index.html` CSS Class-Token Gate:** PASS.
+- **Isolated non-suite synthetic quicktests:** PASS — verified `AUD-16` `discover_missing_module_gaps()` on a synthetic 6-module georeferenced GeoTIFF (detects the 1 dark/empty missing module with `class_index=19`, `review_status='needs_review'`, `detection_source='layout_gap_discovery'`, skips healthy modules and already-detected modules), `AUD-27` `get_deployment_profile_matrix()` across all 4 profiles (`files_present=True` on all Compose profiles), RBAC on all new routes, and `run_preflight(skip_pip_check=True)`.
+- **Not run:** repository `pytest` suite (`277` files untouched), live 24 GB CUDA GPU training/inference, live QGIS Desktop client, and GitHub Windows CI.
+
+## [2.13.0.14] — 2026-12-29 (`cp0274`) — Permitted Verification Matrix (`tests/` Frozen)
+- **Python 3.10 AST + `symtable` + undefined-symbol check:** PASS across all 444 `.py` files.
+- **AST structural duplicate scan (>=6 lines across all 165 production `.py` files):** PASS (`0` duplicates).
+- **Interprocedural call-signature verification:** PASS (`0` mismatches).
+- **CI Release Doc-Sync Gate, CI Cyclomatic Complexity Gate (7/7 hotspots), Zero-Omission Route/MCP Contract Parity, and `index.html` CSS Class-Token Gate:** PASS.
+- **Isolated non-suite synthetic quicktests:** PASS — verified `get_batch_feedback_snapshot`/`reset_batch_feedback`, `CompanyWebsiteExportSink` healthcheck + SSRF rejection + secret-redacted `dry_run` + HMAC-SHA256 signing, `ConnectorRegistry` `company_website_sink` default-OFF toggle, RBAC on new routes (`review-batch` -> `reviewer`, `batch-feedback/reset` -> `operator`), and `run_preflight(skip_pip_check=True)`.
+- **Not run:** repository `pytest` suite (`277` files untouched), live 24 GB CUDA GPU training/inference, live QGIS Desktop client, and GitHub Windows CI.
+
+## [2.13.0.13] — 2026-12-29 (`cp0273`) — Permitted Verification Matrix (`tests/` Frozen)
+- **Python 3.10 AST + `symtable` + undefined-symbol check:** PASS across all 443 `.py` files.
+- **AST structural duplicate scan (>=6 lines across all 164 production `.py` files):** PASS (`0` duplicates — resolved `batch_feedback._counts` vs `detection_metrics.detection_counts`).
+- **Interprocedural call-signature check:** PASS (`0` mismatches).
+- **CI Release Doc-Sync Gate (`test_v2_9_67_45` / `test_v2_9_67_94` / `ci.yml`):** PASS.
+- **CI Cyclomatic Complexity Gate across all 7 tracked hotspots:** PASS (`execute_training_job=555/556`, `prepare_virtual_dataset=405/407`, `run_detection_job=324/328`).
+- **Zero-omission route/MCP parity & CSS class-token gate (`index.html`):** PASS (`0` dropped routes/tools, `0` missing CSS tokens).
+- **Isolated non-suite synthetic quicktests:** PASS — verified `batch_feedback` exact `0.0` calibrated probability ECE calculation (no `0.0 or c` fallback!), NaN/Inf filtering, atomic symlink-safe persistence, idempotent site deduplication, `_record_batch_feedback_stage` worker persistence, `_load_batch_feedback_class_repeat_extra` env toggle, `_append_reviewed_missed_repeats`, compact GeoJSON calibration metadata stripping, and `run_preflight(skip_pip_check=True)`.
+- **Not run:** repository `pytest` suite (`277` files untouched), live CUDA GPU training/inference, and GitHub Windows CI.
+
+## [2.13.0.12] - cp0272 - Windows and static regression repairs (2026-12-29)
+
+- Preserved CP0271 batch feedback, calibration and training boost. Restored all manifest-listed source files from the GitHub revision and verified hashes before edits.
+- Canonicalize replay supervision path keys and reject conflicting aliases; correct Windows VLM secret-store fixtures to use the actual folder/name API; close the PyCOLMAP fake SQLite connection before temporary directory cleanup. Remove the remaining reported unused variable.
+- Request patched setuptools >=84.1.0 in dependency-audit profile installation; the resolver and pip check must still pass. Pillow CVE-2026-137940 has no patched version at this checkpoint; security gate remains enabled.
+- Local verification: 10 focused tests passed (replay, VLM modes and CP0271 batch feedback). PyCOLMAP test collection blocked locally by missing defusedxml; Windows CI must verify the fixture fix. Full mypy and CI remain unverified.
+
 ## [2.13.0.11] - cp0271 - Batch accuracy feedback loop and repository cleanup (2026-12-29)
 
 - Added `thermoai/batch_feedback.py`: the Batch Process now writes per-class precision/recall/F1 across scored sites (`batch_score_report.json`), per-class training repeat boosts (`training_feedback.json`) and per-class isotonic confidence calibration (`confidence_calibration.json`) under `<app_home>/batch_feedback/<project>/`. A site already scored is never counted twice.

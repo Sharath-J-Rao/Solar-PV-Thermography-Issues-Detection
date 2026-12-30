@@ -142,6 +142,7 @@ def test_vlm_workspace_full_sft_clean_yaml_generated_scripts_and_fp_curriculum(t
     }
     store.persist_inference_result(jid, {"module_type": "crystalline_silicon", "assets": [asset_doc]})
     store.update_job(jid, status="completed", phase="completed", result={"module_type": "crystalline_silicon", "assets": [asset_doc]})
+    store.review_detection("d-pos-1", {"status": "confirmed", "notes": "Human verified diode"})
 
     mgr = VLMTrainingManager(store=store, app_home=app_home)
     staged_full = mgr.prepare_workspace({
@@ -165,7 +166,14 @@ def test_vlm_workspace_full_sft_clean_yaml_generated_scripts_and_fp_curriculum(t
     assert "with Image.open(" in unsloth_src
     assert '"./adapter_output"' in lf_py_src
 
+    # DECISION-03 (AUD-01): prepare_workspace() defaults to positive_only=True (human-approved positives only)
+    assert staged_full["sample_count"] == 1
+    sft_lines = [ln for ln in (ws / "qwen3_vl_sharegpt_sft.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(sft_lines) == 1 and "Sun glare on junction glass" not in sft_lines[0]
+
     insights = mgr.get_learning_insights(project_id=pid)
     by_cls = {row["class_name"]: row for row in insights["class_breakdown"]}
     assert "diode_failure" in by_cls
-    assert by_cls["diode_failure"]["confirm"] == 1 and by_cls["diode_failure"]["reject_fp"] == 1
+    assert by_cls["diode_failure"]["confirm"] == 1 and by_cls["diode_failure"]["reject_fp"] == 0
+    status_ready = mgr.get_status(project_id=pid)["readiness"]
+    assert status_ready["confirmed_positive_crops"] == 1 and status_ready["rejected_false_positive_crops"] == 1

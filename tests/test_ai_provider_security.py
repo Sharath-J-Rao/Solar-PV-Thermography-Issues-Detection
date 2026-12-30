@@ -12,7 +12,13 @@ from thermoai.ai_provider import _RejectProviderRedirectHandler, _validated_prov
     ("http://127.0.0.1:8080/v1", "http://127.0.0.1:8080/v1"),
     ("http://[::1]:8080/v1", "http://[::1]:8080/v1"),
 ])
-def test_provider_base_url_accepts_https_and_loopback_http(value, expected):
+def test_provider_base_url_accepts_https_and_loopback_http(value, expected, monkeypatch):
+    import socket
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("104.18.7.192", 443))] if host == "api.openai.com" else [],
+    )
     assert _validated_provider_base_url(value) == expected
 
 
