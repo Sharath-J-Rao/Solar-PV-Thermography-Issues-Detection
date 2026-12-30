@@ -1,5 +1,9 @@
 # Changelog
 
+## [2.13.0.30] - cp0292 managed VLM evaluation
+
+- Managed local Qwen LoRA held-out evaluation: confirmation-gated MCP and API, private loopback BF16 runtime, durable accelerator reservation, live progress, cancellation and cleanup without replacing production VLM settings.
+
 ## [2.13.0.29] - cp0291 CI and release corrections
 
 - v2.13.0.29 cp0291: synchronized release markers, corrected shared-installer regression assertions, scanner lint/type coverage, QGIS cache error logging, and security-test ASGI lifecycle cleanup. Pillow upstream CVE-2026-137940 remains disclosed; no affected ImageMath call sites found in application source; no vulnerability suppression applied.

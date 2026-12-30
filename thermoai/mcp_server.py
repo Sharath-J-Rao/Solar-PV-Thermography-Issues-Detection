@@ -1684,6 +1684,18 @@ class SolarPVMCPService:
         payload = self.client.request("GET", "/api/v1/train/vlm/status", tool="get_vlm_training_status")
         return _sanitize_mcp_value(payload) if isinstance(payload, dict) else {}
 
+    def start_vlm_candidate_evaluation(self, workspace_name: str, min_accuracy: float, *, confirmed: bool) -> dict[str, Any]:
+        """Start supervised held-out evaluation, without modifying production VLM settings."""
+        if confirmed is not True:
+            raise PermissionError("Candidate evaluation requires confirmation.")
+        payload = self.client.request("POST", "/api/v1/train/vlm/evaluate-managed", payload={"workspace_name": workspace_name, "min_accuracy": min_accuracy}, tool="start_vlm_candidate_evaluation", sensitive=True)
+        return _sanitize_mcp_value(payload) if isinstance(payload, dict) else {}
+
+    def get_vlm_candidate_evaluation(self, job_id: str) -> dict[str, Any]:
+        """Return the durable managed evaluation report or current sample progress."""
+        payload = self.client.request("GET", f"/api/v1/train/vlm/evaluate-managed/{_safe_id(job_id, 'job_id')}", tool="get_vlm_candidate_evaluation")
+        return _sanitize_mcp_value(payload) if isinstance(payload, dict) else {}
+
     def get_vlm_learning_insights(self) -> dict[str, Any]:
         """Execute get vlm learning insights on ``SolarPVMCPService``."""
         payload = self.client.request("GET", "/api/v1/train/vlm/learning-insights", tool="get_vlm_learning_insights")
@@ -3308,6 +3320,23 @@ def create_mcp_server(
             _record_declined("prepare_vlm_dataset")
             return {"status": "cancelled"}
         return await asyncio.to_thread(service.prepare_vlm_training, cfg_fb, confirmed=True)
+
+    @server.tool()
+    async def solarpv_start_vlm_candidate_evaluation(ctx: Context, workspace_name: str, min_accuracy: float = 0.75) -> dict[str, Any]:
+        """Serve a saved Qwen LoRA locally, evaluate all held-out sites in a background job and release the GPU. Poll job or VLM status; use stop_training(kind='vlm') to cancel."""
+        name = _safe_id(workspace_name, "workspace_name")
+        gate = float(min_accuracy)
+        if not 0.5 <= gate <= 1.0:
+            raise ValueError("min_accuracy must be 0.50–1.00")
+        if not await _approved(ctx, f"Run the full held-out VLM evaluation for {name}?", tool="start_vlm_candidate_evaluation", resource_id=name):
+            _record_declined("start_vlm_candidate_evaluation", name)
+            return {"status": "cancelled"}
+        return await asyncio.to_thread(service.start_vlm_candidate_evaluation, name, gate, confirmed=True)
+
+    @server.tool()
+    async def solarpv_get_vlm_candidate_evaluation(job_id: str) -> dict[str, Any]:
+        """Poll a managed evaluation and retrieve real per-class and unseen-site metrics once finished."""
+        return await asyncio.to_thread(service.get_vlm_candidate_evaluation, _safe_id(job_id, "job_id"))
 
     @server.tool()
     async def solarpv_get_training_status(kind: str = "auto", job_id: str | None = None) -> dict[str, Any]:

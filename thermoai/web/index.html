@@ -29903,6 +29903,17 @@ function VlmDeployView({ activeJobId, scopeJobOnly, vlmStatus, onRefresh, notify
 	const [ftOut, setFtOut] = import_react.useState(null);
 	const depInfo = vlmStatus?.deployment || {};
 
+	async function handleManagedEvaluation() {
+		setFtBusy(true);
+		try {
+			const res = await post("/api/v1/train/vlm/evaluate-managed", { min_accuracy: Math.max(0.5, Math.min(1, Number(minEvalAcc) || 0.75)) });
+			setFtOut(res);
+			notify(`Candidate evaluation started (${res.sample_count} held-out samples). Follow LoRA / QLoRA Run for progress.`, "ok");
+			void onRefresh();
+		} catch (err) { notify(err instanceof Error ? err.message : "Candidate evaluation failed to start.", "err"); }
+		finally { setFtBusy(false); }
+	}
+
 	async function handleEvaluateHeldout() {
 		setFtBusy(true);
 		try {
@@ -30031,7 +30042,7 @@ function VlmDeployView({ activeJobId, scopeJobOnly, vlmStatus, onRefresh, notify
 						jsxs("div", {
 							className: "flex flex-wrap items-center gap-2",
 							children: [
-								h(Button, { variant: "outline", size: "sm", disabled: ftBusy, onClick: () => void handleEvaluateHeldout(), title: "Serve the actual candidate locally, set its exact model name and endpoint in Settings > VLM, and enter the same name here. Full independent site evaluation is required.", children: "Evaluate Held-Out Sites" }),
+								h(Button, { variant: "outline", size: "sm", disabled: ftBusy, onClick: () => void (runtimeModelName.trim() ? handleEvaluateHeldout() : handleManagedEvaluation()), title: "Leave model name blank for managed evaluation; otherwise serve the actual candidate locally, set its exact model name and endpoint in Settings > VLM, and enter the same name here. Full independent site evaluation is required.", children: "Evaluate Held-Out Sites" }),
 								jsxs(Button, { variant: "primary", size: "sm", disabled: ftBusy, onClick: () => void handlePromoteFineTuned(), children: [h(Play, { className: "h-3.5 w-3.5" }), "Promote & Activate Fine-Tuned VLM"] }),
 								h(Button, { variant: "secondary", size: "sm", disabled: ftBusy || !depInfo.rollback_available, onClick: () => void handleRollbackPrevious(), children: "LOAD PREVIOUS MODEL (Rollback)" })
 							]

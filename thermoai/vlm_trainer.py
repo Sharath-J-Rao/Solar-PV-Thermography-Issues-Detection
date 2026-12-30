@@ -482,6 +482,7 @@ class VLMTrainingManager:
             "finished_at": None,
             "return_code": None,
             "ollama_model_name": None,
+            "evaluation_progress": None,
         }
         self._logs: deque[str] = deque(maxlen=200)
         self._state_file = self.app_home / "models" / "vlm_lora" / "vlm_trainer_state.json"
@@ -2016,7 +2017,7 @@ class VLMTrainingManager:
             result[p.relative_to(ws_dir).as_posix()] = sha256_file(p)
         return result
 
-    def evaluate_heldout_workspace(self, request_cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    def evaluate_heldout_workspace(self, request_cfg: dict[str, Any] | None = None, *, _candidate_chat=None, _on_progress=None) -> dict[str, Any]:
         """Evaluate a VLM candidate on held-out sites with honest positive-only technology & unseen-site metrics."""
         import base64
         from .core.filesystem import atomic_write_json
@@ -2112,13 +2113,16 @@ class VLMTrainingManager:
                 img_p = meta["image_path"]
                 if img_p is None or not is_regular_nonsymlink_file(img_p):
                     raise VLMTrainerError(f"Held-out evaluation crop is missing on disk: {img_p}")
+                if _candidate_chat is not None:
+                    reject_linked_path_components(ws_dir, img_p, label="held-out crop")
+                    resolve_within_root(ws_dir, img_p, label="held-out crop", must_exist=True)
                 b64_uri = "data:image/jpeg;base64," + base64.b64encode(img_p.read_bytes()).decode("ascii")
                 msgs: list[dict[str, Any]] = [
                     {"role": "system", "content": "Classify solar PV thermography anomalies using the canonical 41-class SolarPV taxonomy in JSON."},
                     {"role": "user", "content": [{"type": "text", "text": meta["prompt"]}, {"type": "image_url", "image_url": {"url": b64_uri}}]},
                 ]
                 try:
-                    resp = ai_provider.chat(msgs, max_tokens=400, temperature=0.0, target="vlm_strict", model_override=model_evaluated, local_only=True)
+                    resp = (_candidate_chat or ai_provider.chat)(msgs, max_tokens=400, temperature=0.0, target="vlm_strict", model_override=model_evaluated, local_only=True)
                 except ai_provider.AIProviderError as exc:
                     raise VLMTrainerError(f"Live VLM held-out evaluation failed: {exc}") from exc
                 if resp.get("latency_ms") is not None:
@@ -2129,6 +2133,8 @@ class VLMTrainingManager:
                     raise VLMTrainerError("The inference server did not identify the requested candidate model; evaluation cannot qualify for promotion.")
                 pred_cls = self._parse_predicted_class_name(str(resp.get("content") or ""), strict=True)
                 predictions.append({"sample_id": sid, "class_name": pred_cls})
+                if _on_progress is not None:
+                    _on_progress(len(predictions), max_eval)
             ground_truth = ground_truth[:len(predictions)]
 
         base_metrics = evaluate_model_predictions(
@@ -2517,7 +2523,7 @@ class VLMTrainingManager:
         with self._lock:
             proc = self._proc
             if proc is None or proc.poll() is not None:
-                if self._state.get("status") in {"queued", "running"} and self._state.get("kind") == "vlm_lora_sft":
+                if self._state.get("status") in {"queued", "running"} and self._state.get("kind") in {"vlm_lora_sft", "vlm_candidate_eval"}:
                     self._cancel_requested = True
                     self._state["message"] = "Cancellation requested before the next VLM subprocess starts."
                     return {**dict(self._state), "cancelled": True}

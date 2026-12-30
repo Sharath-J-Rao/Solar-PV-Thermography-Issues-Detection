@@ -96,6 +96,31 @@ def build_vlm_training_router(manager: VLMTrainingManager) -> APIRouter:
             peak_vram_mb=doc.get("peak_vram_mb"),
         )
 
+    @router.post("/api/v1/train/vlm/evaluate-managed")
+    def start_managed_evaluation(payload: dict[str, Any]) -> dict[str, Any]:
+        """Launch a private local candidate evaluator, returning its durable job ID immediately."""
+        from ..vlm_candidate_runtime import start_candidate_evaluation
+        try:
+            name = str(payload.get("workspace_name") or "")
+            if not name:
+                name = manager._resolve_target_vlm_workspace().name
+            return start_candidate_evaluation(manager, name, float(payload.get("min_accuracy", 0.75)))
+        except (VLMTrainerError, ValueError, OSError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.get("/api/v1/train/vlm/evaluate-managed/{job_id}")
+    def managed_evaluation_status(job_id: str) -> dict[str, Any]:
+        """Return progress and the durable report for an actual managed evaluation."""
+        import re
+        if manager.hosted_mode or not re.fullmatch(r"vlm-eval-[0-9a-f]{10}", job_id):
+            raise HTTPException(status_code=404, detail="Candidate evaluation not found.")
+        job = manager.store.get_job(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Candidate evaluation not found.")
+        with manager._lock:
+            progress = manager._state.get("evaluation_progress") if manager._state.get("job_id") == job_id else None
+        return {"job_id": job_id, "status": job.get("status"), "message": job.get("message"), "progress": progress, "result": job.get("result")}
+
     @router.get("/api/v1/train/vlm/registry")
     def get_vlm_model_registry() -> dict[str, Any]:
         return manager.get_deployment_registry()
