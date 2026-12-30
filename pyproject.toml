@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "drone-thermoai-engine"
-version = "2.13.0.28"
+version = "2.13.0.29"
 description = "HelioRise — Solar PV Thermography Workstation with full QC taxonomy"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -198,6 +198,7 @@ files = [
   "thermoai/training_worker_services.py",
   "thermoai/ui.py",
   "thermoai/ui_state.py",
+  "thermoai/vlm_micro_scan.py",
   "thermoai/vlm_review.py",
   "thermoai/vlm_service.py",
   "thermoai/vlm_trainer.py",

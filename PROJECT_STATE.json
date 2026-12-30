@@ -1,10 +1,10 @@
 {
   "project": "HelioRise",
-  "version": "2.13.0.28",
-  "archive_filename": "HelioRise_v2.13.0.28_cp0290.zip",
-  "parent_filename": "HelioRise_v2.13.0.27_cp0289.zip",
-  "source_revision": "Derived from GitHub main 4e97e02a63e588d81dc0f020784bc74f43b131dd",
-  "last_verified_build": "Checkpoint 290: native-resolution VLM Micro Scanner with bounded thermal screening, asset-scoped spatial index, tenant/training guard, approval and GeoJSON persistence, repeat approval protection, web review control; 8 end-to-end tests with simulated provider. Live model inference/restart remains pending.",
+  "version": "2.13.0.29",
+  "archive_filename": "HelioRise_v2.13.0.29_cp0291.zip",
+  "parent_filename": "HelioRise_v2.13.0.28_cp0290.zip",
+  "source_revision": "Derived from main b712e4af648bfa0932ca780ce17f4a6d1a112edb",
+  "last_verified_build": "v2.13.0.29 cp0291: synchronized release markers, corrected shared-installer regression assertions, scanner lint/type coverage, QGIS cache error logging, and security-test ASGI lifecycle cleanup. Pillow upstream CVE-2026-137940 remains disclosed; no affected ImageMath call sites found in application source; no vulnerability suppression applied.",
   "completed_ids": [
     "HR-22-DEP-01",
     "HR-22-DEP-02",
@@ -891,8 +891,8 @@
   "environment_limits": [
     "Windows Python 3.10.11 workspace; full local collection blocked by missing defusedxml; live CUDA/QGIS acceptance pending; GitHub CI asynchronous."
   ],
-  "next_action": "After active VLM training completes, restart safely and validate live Micro Scanner against unseen sites.",
-  "checkpoint": 290,
-  "last_update": "2026-12-30T13:47:28.216566+00:00",
+  "next_action": "Verify CI, upstream Pillow advisory, and activate Micro Scanner after VLM training.",
+  "checkpoint": 291,
+  "last_update": "2026-12-30T14:51:39.612660+00:00",
   "latest_checkpoint_notes": "Checkpoint 290: native-resolution VLM Micro Scanner with bounded thermal screening, asset-scoped spatial index, tenant/training guard, approval and GeoJSON persistence, repeat approval protection, web review control; 8 end-to-end tests with simulated provider. Live model inference/restart remains pending."
 }

@@ -169,11 +169,13 @@ def scan_job_for_micro_anomalies(*, store, vlm_review_ledger, conversation_id, j
             import rasterio
             source = stack.enter_context(rasterio.open(path))
             w, h = source.width, source.height
-            crop = lambda bounds: _raster_crop(source, bounds)
+            def crop(bounds):
+                return _raster_crop(source, bounds)
         else:
             source = stack.enter_context(Image.open(path))
             w, h = source.size
-            crop = lambda bounds: source.crop(bounds).convert("RGB")
+            def crop(bounds):
+                return source.crop(bounds).convert("RGB")
         if target["width"] not in (0, w) or target["height"] not in (0, h):
             raise VLMReviewError("Source dimensions differ from inference coordinates.")
         windows = _windows(w, h)
@@ -197,16 +199,16 @@ def scan_job_for_micro_anomalies(*, store, vlm_review_ledger, conversation_id, j
         selected = [idx for _,idx in coarse[:max(1,sample_count*3//4)]]
         selected += np.linspace(0,len(windows)-1,max(1,sample_count-len(selected)),dtype=int).tolist()
         indices = list(dict.fromkeys(selected))
-        ranked = []
+        ranked: list[tuple[float, tuple[int, int, int, int]]] = []
         for idx in indices:
             if expired() or (ranked and clock_fn()-start > budget * .40):
                 break
             bounds = windows[int(idx)]
             tile = crop(bounds)
             if tile is not None:
-                score = score_macro_window_thermal_activity(tile)
-                if score["valid_ratio"] >= 0.2:
-                    ranked.append((score["proposal_score"], bounds))
+                activity = score_macro_window_thermal_activity(tile)
+                if activity["valid_ratio"] >= 0.2:
+                    ranked.append((activity["proposal_score"], bounds))
         ranked.sort(key=lambda item: item[0], reverse=True)
         cap = min(16, max(1, int(top_k_windows))) if mode == "fast" else 32
         if hasattr(store,"connect"):
@@ -240,7 +242,7 @@ def scan_job_for_micro_anomalies(*, store, vlm_review_ledger, conversation_id, j
                 if cancel_event is not None and cancel_event.is_set():
                     break
                 parsed = _parse_macro_json_response(str(reply.get("content") or ""))
-            except (ai_provider.AIProviderError, VLMReviewError, TimeoutError) as exc:
+            except (ai_provider.AIProviderError, VLMReviewError, TimeoutError):
                 if scanned == 0:
                     raise
                 warning = "Scan ended early after a provider or response error."

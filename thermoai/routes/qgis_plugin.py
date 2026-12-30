@@ -121,7 +121,7 @@ def _download_plugin_remote_https_source(url: str, *, label: str, dest_root: Pat
             try:
                 os.utime(candidate, None)
             except OSError:
-                pass
+                logging.getLogger(__name__).debug("Could not refresh cached file timestamp", exc_info=True)
             logging.getLogger(__name__).info("Reusing cached remote %s (%s)", label, candidate.name)
             return str(candidate)
 
@@ -732,7 +732,7 @@ def build_qgis_plugin_router(
                 shutil.rmtree(target_dir, ignore_errors=True)
 
     @router.post("/detect", status_code=202)
-    def plugin_start_detect(request: PluginDetectRequest, http_request: Request = None) -> dict[str, Any]:
+    def plugin_start_detect(request: PluginDetectRequest, http_request: Request) -> dict[str, Any]:
         """Start an inference job from QGIS (supports standard DetectRequest and paired SenseHawk ortho + compressedImages)."""
         base_req, sh_ctx, reused = _resolve_and_validate_qgis_detect_request(
             request, app_home=app_home, store=store, allowed_root=hosted_data_root,
@@ -1248,3 +1248,4 @@ def build_qgis_plugin_router(
         }
 
     return router
+

@@ -1,5 +1,9 @@
 # Changelog
 
+## [2.13.0.29] - cp0291 CI and release corrections
+
+- v2.13.0.29 cp0291: synchronized release markers, corrected shared-installer regression assertions, scanner lint/type coverage, QGIS cache error logging, and security-test ASGI lifecycle cleanup. Pillow upstream CVE-2026-137940 remains disclosed; no affected ImageMath call sites found in application source; no vulnerability suppression applied.
+
 ## v2.13.0.28 (cp0290) - VLM Micro Scanner
 
 - Checkpoint 290: native-resolution VLM Micro Scanner with bounded thermal screening, asset-scoped spatial index, tenant/training guard, approval and GeoJSON persistence, repeat approval protection, web review control; 8 end-to-end tests with simulated provider. Live model inference/restart remains pending.

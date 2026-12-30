@@ -1,12 +1,12 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
 chcp 65001 >nul
-title Build HelioRise Windows EXE v2.13.0.27
+title Build HelioRise Windows EXE v2.13.0.29
 for %%I in ("%~dp0.") do set "APP_ROOT=%%~fI"
 cd /d "%APP_ROOT%"
 
 echo ============================================================
-echo   HelioRise Detection App v2.13.0.27 - EXE Builder
+echo   HelioRise Detection App v2.13.0.29 - EXE Builder
 echo ============================================================
 echo.
 

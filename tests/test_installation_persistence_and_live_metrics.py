@@ -17,8 +17,12 @@ def test_windows_installers_use_the_persistent_private_venv_and_pip_cache() -> N
 
     for installer in ROOT.glob("Install_*.bat"):
         contents = installer.read_text(encoding="utf-8")
-        assert r"%INSTALL_DIR%\venv\Scripts\python.exe" in contents, installer.name
-        assert r"%INSTALL_DIR%\cache\pip" in contents, installer.name
+        assert "Install_Component.ps1" in contents, installer.name
+        assert "-Component " in contents, installer.name
+    shared = (ROOT / "Install_Component.ps1").read_text(encoding="utf-8")
+    assert r"Join-Path $InstallDir 'venv\Scripts\python.exe'" in shared
+    assert r"Join-Path $InstallDir 'cache\pip'" in shared
+    assert "$env:PIP_CACHE_DIR = $pipCacheDir" in shared
 
     directory_setup = (ROOT / "Ensure_Application_Directories.ps1").read_text(encoding="utf-8")
     assert r"cache\pip" in directory_setup

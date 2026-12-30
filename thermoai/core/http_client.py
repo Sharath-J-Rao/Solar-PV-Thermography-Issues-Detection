@@ -92,7 +92,7 @@ def _probe_https_range(opener: urllib.request.OpenerDirector, url: str, timeout_
 
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "HelioRise/2.13.0.27", "Range": "bytes=0-0"},
+        headers={"User-Agent": "HelioRise/2.13.0.29", "Range": "bytes=0-0"},
     )
     try:
         with opener.open(req, timeout=min(30.0, float(timeout_seconds))) as resp:
@@ -174,7 +174,7 @@ def download_https_binary_atomic(
                     for attempt in range(3):
                         seg_req = urllib.request.Request(
                             final_url,
-                            headers={"User-Agent": "HelioRise/2.13.0.27", "Range": f"bytes={start}-{end}"},
+                            headers={"User-Agent": "HelioRise/2.13.0.29", "Range": f"bytes={start}-{end}"},
                         )
                         written = 0
                         try:
@@ -211,7 +211,7 @@ def download_https_binary_atomic(
                 return atomic_replace_with_retry(tmp, dest)
 
         # Fallback: single-stream validated download (for small files or non-Range origins).
-        req = urllib.request.Request(safe_url, headers={"User-Agent": "HelioRise/2.13.0.27"})
+        req = urllib.request.Request(safe_url, headers={"User-Agent": "HelioRise/2.13.0.29"})
         written = 0
         with opener.open(req, timeout=float(timeout_seconds)) as resp:
             fd = os.open(str(tmp), flags, 0o600)

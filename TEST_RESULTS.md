@@ -1,3 +1,7 @@
+## v2.13.0.29 cp0291
+
+v2.13.0.29 cp0291: synchronized release markers, corrected shared-installer regression assertions, scanner lint/type coverage, QGIS cache error logging, and security-test ASGI lifecycle cleanup. Pillow upstream CVE-2026-137940 remains disclosed; no affected ImageMath call sites found in application source; no vulnerability suppression applied.
+
 ## [2.13.0.20] — 2026-12-29 (`cp0280`) — Complete 16-Doc CP255 Parity & Two Consecutive Clean Audit Sweeps
 - **Clean Sweep 1 (Targeted Functional, `test_cp0280_cp255_spec_parity.py`, `test_cp0279_audit_resolutions.py`, `HR-98`, UI crash-guards, doc-sync, launchers, security, and all 6 whole-repo static/mypy/docstring/interprocedural/symtable gates):** PASS (`0` failures).
 - **Clean Sweep 2 (Independent Whole-Repo AST, `symtable`, undefined globals, `0` AST duplicates across 167 production modules, `0` invalid `SQLiteStore` calls, `0` missing CSS classes, `7/7` CI CC ceilings, `run_preflight(skip_pip_check=True)`, ZIP CRC & 913/913 manifest SHA-256 verification):** PASS (`0` findings).

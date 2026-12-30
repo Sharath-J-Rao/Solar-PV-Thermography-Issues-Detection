@@ -1,3 +1,7 @@
+## v2.13.0.29 cp0291
+
+v2.13.0.29 cp0291: synchronized release markers, corrected shared-installer regression assertions, scanner lint/type coverage, QGIS cache error logging, and security-test ASGI lifecycle cleanup. Pillow upstream CVE-2026-137940 remains disclosed; no affected ImageMath call sites found in application source; no vulnerability suppression applied.
+
 # Checkpoint 280 - HelioRise v2.13.0.20 (2026-12-29)
 
 Closed all 5 CP255 16-doc specification parity gaps (`No. 2` UI default, SenseHawk paired handoff + strict pair check + idempotency + GeoJSON provenance, `B-1-20-T` epoch/CSV/stop-reason reconciliation, VLM extensible positive-only schema, and optional non-blocking `HR-98` macro stage) with `tests/test_cp0280_cp255_spec_parity.py`.

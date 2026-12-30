@@ -1,3 +1,7 @@
+## Release `2.13.0.29` - cp0291
+
+v2.13.0.29 cp0291: synchronized release markers, corrected shared-installer regression assertions, scanner lint/type coverage, QGIS cache error logging, and security-test ASGI lifecycle cleanup. Pillow upstream CVE-2026-137940 remains disclosed; no affected ImageMath call sites found in application source; no vulnerability suppression applied.
+
 ## Release `2.13.0.20` — 2026-12-29 (`cp0280`)
 
 ## [2.13.0.20] — 2026-12-29 (`cp0280`) — Complete 16-Document CP255 Specification Parity Audit & Remediation

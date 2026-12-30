@@ -12,8 +12,9 @@ GOOD = "0 0.1 0.1 0.5 0.1 0.5 0.4 0.1 0.4"
 
 
 @pytest.fixture()
-def client(tmp_path: Path) -> TestClient:
-    return TestClient(create_app(tmp_path / "t.sqlite"))
+def client(tmp_path: Path):
+    with TestClient(create_app(tmp_path / "t.sqlite", recover_jobs=False)) as test_client:
+        yield test_client
 
 
 def test_settings_roundtrip_and_validation(client: TestClient) -> None:
@@ -68,8 +69,8 @@ def test_unwired_legacy_settings_are_no_longer_exposed() -> None:
 
 def test_corrupt_settings_file_falls_back(tmp_path: Path) -> None:
     (tmp_path / "user_settings.json").write_text('{"TRAINING": {"Epochs": "zzz"}, "x": 1}', encoding="utf-8")
-    c = TestClient(create_app(tmp_path / "t.sqlite"))
-    assert c.get("/api/v1/settings").json()["TRAINING"]["Epochs"] == 100
+    with TestClient(create_app(tmp_path / "t.sqlite", recover_jobs=False)) as c:
+        assert c.get("/api/v1/settings").json()["TRAINING"]["Epochs"] == 100
 
 
 def test_parse_label_text() -> None:
