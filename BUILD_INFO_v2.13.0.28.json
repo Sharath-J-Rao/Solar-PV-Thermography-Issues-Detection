@@ -1,0 +1,9 @@
+{
+  "version": "2.13.0.28",
+  "checkpoint": "cp0290-vlm-micro-scanner",
+  "display_name": "HelioRise \u2014 Solar PV Thermography Workstation",
+  "package_scope": "Checkpoint 290: native-resolution VLM Micro Scanner with bounded thermal screening, asset-scoped spatial index, tenant/training guard, approval and GeoJSON persistence, repeat approval protection, web review control; 8 end-to-end tests with simulated provider. Live model inference/restart remains pending.",
+  "built_utc": "2026-12-30T13:47:28.216566+00:00",
+  "parent_archive": "HelioRise_v2.13.0.27_cp0289.zip",
+  "parent_sha256": "28f766eee332d41a972d417a11fc037386f9a38a84398bd7b3e98975c7d91dab"
+}

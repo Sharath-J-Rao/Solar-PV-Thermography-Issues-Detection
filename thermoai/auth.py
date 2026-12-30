@@ -319,6 +319,7 @@ def required_role_for_request(method: str, path: str) -> str:
         or norm_path in {
             "/api/v1/vlm/chat",
             "/api/v1/vlm/scan-macro",
+            "/api/v1/vlm/scan-micro",
             "/api/v1/vlm/compare",
             "/api/v1/vlm/test",
             "/api/v1/vlm/actions/execute",

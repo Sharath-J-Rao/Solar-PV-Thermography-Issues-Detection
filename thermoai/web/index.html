@@ -15371,7 +15371,7 @@ function AiVlmSidebar({ open, onClose, activeTab, onNavigate, selectedBox, activ
 			setCopilotBusy(false);
 		}
 	}
-	async function runVlmMacroScan(scanMode = "fast") {
+	async function runVlmMacroScan(scanMode = "fast", micro = false) {
 		if (!activeJobId) {
 			notify("Open a completed detection run first to run VLM Macro Scan.", "warn");
 			return;
@@ -15382,12 +15382,12 @@ function AiVlmSidebar({ open, onClose, activeTab, onNavigate, selectedBox, activ
 		setVlmMsgs((prev) => [...prev, {
 			id: `u-${Date.now()}`,
 			role: "user",
-			content: instr ? `Scan Macro (${effMode}): ${instr}` : `Scan Macro (${effMode} · String / Tracker / Combiner Box Offline)`,
+			content: micro ? `Recover Missed Issues (${effMode})${instr ? ": " + instr : ""}` : instr ? `Scan Macro (${effMode}): ${instr}` : `Scan Macro (${effMode} · String / Tracker / Combiner Box Offline)`,
 			timestamp: (/* @__PURE__ */ new Date()).toLocaleTimeString()
 		}]);
 		setVlmBusy(true);
 		try {
-			const res = await post("/api/v1/vlm/scan-macro", {
+			const res = await post(micro ? "/api/v1/vlm/scan-micro" : "/api/v1/vlm/scan-macro", {
 				conversation_id: ensureUuid("vlm.sidebarConvId"),
 				job_id: activeJobId,
 				mode: effMode,
@@ -15399,12 +15399,12 @@ function AiVlmSidebar({ open, onClose, activeTab, onNavigate, selectedBox, activ
 			setVlmMsgs((prev) => [...prev, {
 				id: `a-${Date.now()}`,
 				role: "assistant",
-				content: res?.reply || "Macro scan completed.",
+				content: res?.reply || (micro ? "Missed-issue scan completed." : "Macro scan completed."),
 				pending: rawActs,
 				timestamp: (/* @__PURE__ */ new Date()).toLocaleTimeString()
 			}]);
 			const stTag = res?.partial ? ` (${res?.status || "partial"} · ${Math.round(Number(res?.coverage_pct || 0))}% coverage)` : "";
-			notify(rawActs.length ? `VLM Macro Scanner proposed ${res?.proposal_count || 0} anomaly box(es)${stTag}.` : `VLM Macro Scanner found 0 new macro anomalies${stTag}.`, rawActs.length ? "ok" : (res?.partial ? "warn" : "info"));
+			notify(rawActs.length ? `${micro ? "VLM Micro Scanner" : "VLM Macro Scanner"} proposed ${res?.proposal_count || 0} anomaly box(es)${stTag}.` : `${micro ? "VLM Micro Scanner" : "VLM Macro Scanner"} found 0 new anomalies${stTag}.`, rawActs.length ? "ok" : (res?.partial ? "warn" : "info"));
 		} catch (err) {
 			const msg = err instanceof Error ? err.message : "VLM Macro Scan failed.";
 			setVlmMsgs((prev) => [...prev, { id: `e-${Date.now()}`, role: "system", content: msg, timestamp: (/* @__PURE__ */ new Date()).toLocaleTimeString() }]);
@@ -15842,7 +15842,12 @@ function AiVlmSidebar({ open, onClose, activeTab, onNavigate, selectedBox, activ
 											title: "HR-98/HR-130: Fast macro scan (Shift+Click for Deep 2x2 grid scan) for String Hot/Short, Tracker Malfunction, Table Disorientation & Combiner Box Offline",
 											onClick: (ev) => void runVlmMacroScan(ev?.shiftKey ? "deep" : "fast"),
 											children: [import_jsx_runtime.jsx(ScanSearch, { className: "h-3 w-3" }), " Scan Macro"]
-										}), import_jsx_runtime.jsx(Button, { variant: "outline", size: "xs", disabled: vlmBusy || !activeJobId || !vlmInput.trim(), onClick: () => void sendVlm(vlmInput.trim(), "pattern_review"), children: "Review keep/reject pattern (16 at a time)", title: "Type a pattern rule (keep clear cell hotspots; reject reflection bands). Click again for next page. Approve only verified proposals; uncertain detections remain unchanged." })
+                                        }), import_jsx_runtime.jsx(Button, {
+                                            variant: "outline", size: "xs", disabled: vlmBusy || !activeJobId,
+                                            title: "Scan native-resolution thermal tiles for missed module issues (Shift+Click for Deep). Enable VLM Micro Scanner in Modules & Connectors first.",
+                                            onClick: (ev) => void runVlmMacroScan(ev?.shiftKey ? "deep" : "fast", true),
+                                            children: "Recover Missed Issues"
+                                        }), import_jsx_runtime.jsx(Button, { variant: "outline", size: "xs", disabled: vlmBusy || !activeJobId || !vlmInput.trim(), onClick: () => void sendVlm(vlmInput.trim(), "pattern_review"), children: "Review keep/reject pattern (16 at a time)", title: "Type a pattern rule (keep clear cell hotspots; reject reflection bands). Click again for next page. Approve only verified proposals; uncertain detections remain unchanged." })
 									]
 								}),
 								selectedBox && import_jsx_runtime.jsxs("div", {

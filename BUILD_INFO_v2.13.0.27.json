@@ -1,9 +1,0 @@
-{
-  "version": "2.13.0.27",
-  "checkpoint": "cp0289-vlm-mcp-cuda-training",
-  "display_name": "HelioRise \u2014 Solar PV Thermography Workstation",
-  "package_scope": "Checkpoint 289: expose authenticated VLM preparation/start/learning insights via MCP; explicit local annotation path and positive-only, no reviewed merge by default; select matching Qwen template; CUDA driver API fallback and complete isolated torch/vision dependencies; preserve .26 security and QGIS changes. Live Qwen2.5-VL run initiated on original labels; no deployment or subtype accuracy claim.",
-  "built_utc": "2026-12-30T10:21:55.526297+00:00",
-  "parent_archive": "HelioRise_v2.13.0.26_cp0288.zip",
-  "parent_sha256": "6d708bc740312c0f31cc981904cef77b3fbdd1c44187a4cc842bcbcbbe40ee10"
-}

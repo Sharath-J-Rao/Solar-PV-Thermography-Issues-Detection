@@ -1,3 +1,9 @@
+# Changelog
+
+## v2.13.0.28 (cp0290) - VLM Micro Scanner
+
+- Checkpoint 290: native-resolution VLM Micro Scanner with bounded thermal screening, asset-scoped spatial index, tenant/training guard, approval and GeoJSON persistence, repeat approval protection, web review control; 8 end-to-end tests with simulated provider. Live model inference/restart remains pending.
+- QGIS v2.9.11 distributed independently; no plugin source included in this webapp commit.
 
 ## v2.13.0.27 (cp0289) — VLM training and MCP
 

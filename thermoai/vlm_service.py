@@ -803,7 +803,7 @@ def execute_vlm_approved_action(
                 logging.getLogger(__name__).debug("Non-fatal fallback path at line 557", exc_info=True)
         return saved_pat
 
-    if name == "add_vlm_macro_detections":
+    if name in {"add_vlm_macro_detections", "add_vlm_micro_detections"}:
         import math as _math
         from .vlm_macro_scan import resolve_allowed_macro_classes
 
@@ -816,7 +816,12 @@ def execute_vlm_approved_action(
         if not job or job.get("kind") != "inference" or job.get("status") != "completed" or not job.get("run_id"):
             raise VLMReviewError("Completed inference job not found.")
         norm_mt_m, _excl_m = _job_excluded_classes(job)
-        allowed_m = resolve_allowed_macro_classes(class_map=cmap, module_type=norm_mt_m)
+        is_micro = name == "add_vlm_micro_detections"
+        if is_micro:
+            from .vlm_micro_scan import resolve_allowed_micro_classes
+            allowed_m = resolve_allowed_micro_classes(class_map=cmap, module_type=norm_mt_m)
+        else:
+            allowed_m = resolve_allowed_macro_classes(class_map=cmap, module_type=norm_mt_m)
         validated: list[dict[str, Any]] = []
         for item in raw_dets[:100]:
             if not isinstance(item, dict):
@@ -852,6 +857,7 @@ def execute_vlm_approved_action(
         if not validated:
             raise VLMReviewError("No valid macro detections remained after validation.")
         recorded = store.record_vlm_macro_detections(
+            source="vlm_micro_scanner" if is_micro else "vlm_macro_scanner",
             job_id=job_id,
             asset_id=asset_id,
             detections=validated,

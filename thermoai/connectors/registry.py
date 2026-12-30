@@ -730,6 +730,16 @@ def build_default_connector_registry(*, app_home: Path | None = None) -> Connect
             healthcheck=lambda: __import__("thermoai.vlm_macro_scan", fromlist=["VLMMacroScannerConnector"]).VLMMacroScannerConnector.healthcheck(),
         ),
         ModuleDescriptor(
+            module_id="vlm_micro_scanner",
+            display_name="VLM Micro Scanner (Recover Missed Issues)",
+            category="verifier",
+            connector_slot="VerifierConnector",
+            enabled_by_default=True,
+            description="Native-resolution single-module candidate recovery with bounded scan budgets and operator approval.",
+            lazy_load=lambda: __import__("thermoai.vlm_micro_scan", fromlist=["VLMMicroScannerConnector"]).VLMMicroScannerConnector(),
+            healthcheck=lambda: __import__("thermoai.vlm_micro_scan", fromlist=["VLMMicroScannerConnector"]).VLMMicroScannerConnector.healthcheck(),
+        ),
+        ModuleDescriptor(
             module_id="vlm_auto_review",
             display_name="Automated VLM Review (Gate D)",
             category="verification",

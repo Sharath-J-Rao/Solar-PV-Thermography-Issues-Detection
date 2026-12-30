@@ -1592,6 +1592,80 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
+    @app.post("/api/v1/vlm/scan-micro")
+    def scan_vlm_micro_anomalies_route(request: VLMMacroScanRequest, http_request: Request) -> dict[str, Any]:
+        """Native-resolution single-module VLM Micro Scanner routed through ConnectorRegistry sandbox."""
+        from .ai_provider import AIProviderError
+        from .vlm_macro_scan import (
+            DEEP_MODE_MAX_BUDGET_S,
+            FAST_MODE_DEFAULT_BUDGET_S,
+            FAST_MODE_MAX_SYNC_BUDGET_S,
+        )
+        from .vlm_micro_scan import scan_job_for_micro_anomalies
+        from .vlm_review import VLMReviewError
+        from .auth import enforce_hosted_tenant_object_access
+
+        allowed, denial = enforce_hosted_tenant_object_access(
+            store=store, principal=getattr(http_request.state, "principal", None),
+            path=http_request.url.path, body_json={"job_id": request.job_id},
+        )
+        if not allowed:
+            raise HTTPException(status_code=403, detail=denial or "Cross-tenant scan denied.")
+
+        conn_reg = getattr(app.state, "connector_registry", None)
+        if conn_reg is not None and not conn_reg.is_enabled("vlm_micro_scanner"):
+            raise HTTPException(status_code=403, detail="VLM Micro Scanner is disabled in Modules & Connectors.")
+        # Do not compete with a queued or running training job for the accelerator.
+        if any(store.get_latest_active_job_status(kind) for kind in ("vlm_training", "training")):
+            raise HTTPException(status_code=409, detail="Training is active; wait until it completes before recovering missed issues.")
+        conv_id = str(request.conversation_id or uuid.uuid4())
+        req_mode = str(request.mode or "fast").strip().casefold()
+        max_b = FAST_MODE_MAX_SYNC_BUDGET_S if req_mode == "fast" else DEEP_MODE_MAX_BUDGET_S
+        eff_b = min(max_b, float(request.budget_seconds)) if request.budget_seconds is not None else (
+            FAST_MODE_DEFAULT_BUDGET_S if req_mode == "fast" else DEEP_MODE_MAX_BUDGET_S
+        )
+
+        def _invoke_scan(cancel_event: Any = None) -> dict[str, Any]:
+            return scan_job_for_micro_anomalies(
+                store=store,
+                vlm_review_ledger=vlm_review_ledger,
+                conversation_id=conv_id,
+                job_id=request.job_id,
+                asset_path=request.asset_path,
+                classes=request.classes,
+                mode=req_mode,
+                budget_seconds=eff_b,
+                top_k_windows=request.top_k_windows,
+                grid_rows=request.grid_rows,
+                grid_cols=request.grid_cols,
+                min_confidence=request.min_confidence,
+                max_proposals=request.max_proposals,
+                instruction=request.instruction,
+                hosted_data_root=hosted_data_root,
+                cancel_event=cancel_event,
+            )
+
+        if conn_reg is not None:
+            res = conn_reg.invoke_sandboxed("vlm_micro_scanner", _invoke_scan, timeout_seconds=eff_b + 5.0)
+            if res.ok and isinstance(res.value, dict):
+                return res.value
+            if res.circuit_open:
+                raise HTTPException(status_code=503, detail=res.error or "VLM Micro Scanner circuit breaker is open.")
+            err_msg = str(res.error or "VLM Micro Scan failed.")
+            if err_msg.startswith("VLMReviewError:"):
+                raise HTTPException(status_code=422, detail=err_msg.split(":", 1)[1].strip())
+            if err_msg.startswith("AIProviderError:"):
+                raise HTTPException(status_code=503, detail=err_msg.split(":", 1)[1].strip())
+            raise HTTPException(status_code=503, detail=err_msg)
+
+        try:
+            return _invoke_scan()
+        except VLMReviewError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except AIProviderError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
     @app.post("/api/v1/vlm/compare")
     def compare_vlm_models_route(request: VLMCompareModelsRequest) -> dict[str, Any]:
         from .ai_provider import AIProviderError

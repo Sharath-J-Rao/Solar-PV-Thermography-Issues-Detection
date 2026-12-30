@@ -4076,8 +4076,11 @@ class SQLiteStore:
         asset_id: str,
         detections: list[dict[str, Any]],
         notes: str = "",
+        source: str = "vlm_macro_scanner",
     ) -> dict[str, Any]:
-        """Atomically persist operator-approved VLM Macro Scanner detections into SQLite & job result."""
+        """Atomically persist operator-approved scanner detections into SQLite & job result."""
+        if source not in {"vlm_macro_scanner", "vlm_micro_scanner"}:
+            raise StoreError("Invalid scanner source")
         if not isinstance(detections, list) or not detections:
             return {"job_id": job_id, "inserted_count": 0, "detection_ids": []}
         now = _now()
@@ -4138,6 +4141,11 @@ class SQLiteStore:
                 if det_list_ref is not None else {}
             )
 
+            micro_index = None
+            if source == "vlm_micro_scanner":
+                from .vlm_micro_scan import active_defect_index
+                micro_index = active_defect_index(conn, run_id, eff_asset_id)
+
             for item in detections:
                 model_index = int(item["model_index"])
                 class_id = int(item["class_id"])
@@ -4147,7 +4155,15 @@ class SQLiteStore:
                 if not 0 <= model_index <= 40:
                     raise StoreError(f"Macro detection class index {model_index} is outside the canonical 41-class range")
                 if len(polygon) != 4:
-                    raise StoreError("Macro detection polygon must have 4 vertices")
+                    raise StoreError("Scanner detection polygon must have 4 vertices")
+                if micro_index is not None:
+                    if nat_w <= 0 or nat_h <= 0 or any(
+                        not math.isfinite(x) or not math.isfinite(y) or not (0 <= x <= nat_w and 0 <= y <= nat_h)
+                        for x,y in polygon
+                    ):
+                        raise StoreError("Micro detection polygon lies outside the source asset")
+                    if micro_index.overlaps(polygon):
+                        continue
                 conf_raw = float(item.get("confidence", 0.70))
                 if not math.isfinite(conf_raw):
                     raise StoreError("Macro detection confidence must be finite")
@@ -4156,16 +4172,18 @@ class SQLiteStore:
                 rationale = str(item.get("rationale") or notes or "Approved VLM Macro Scanner detection")[:1000]
                 vlm_model = str(item.get("vlm_model") or "")
                 rev_st = str(item.get("review_status") or "needs_review").strip().lower()
-                if rev_st not in {"confirmed", "needs_review", "rejected", "unclassified"}:
+                if micro_index is not None or rev_st not in {"confirmed", "needs_review", "rejected", "unclassified"}:
                     rev_st = "needs_review"
 
                 prev_det = conn.execute("SELECT run_id FROM detections WHERE id=?", (det_id,)).fetchone()
+                if micro_index is not None and prev_det is not None:
+                    continue
                 if prev_det is not None and str(prev_det["run_id"]) != run_id:
                     det_id = f"vlm-macro-{uuid.uuid4().hex[:12]}"
 
                 geometry = {"polygon": polygon, "coordinate_space": coord_space, "width": nat_w, "height": nat_h}
                 measurement = {
-                    "detection_source": "vlm_macro_scanner",
+                    "detection_source": source,
                     "proposal_score": float(item.get("proposal_score", 0.0) or 0.0),
                     "macro_scan_mode": str(item.get("macro_scan_mode") or "fast"),
                     "macro_scan_status": str(item.get("macro_scan_status") or "completed"),
@@ -4173,7 +4191,7 @@ class SQLiteStore:
                     "macro_scan_elapsed_ms": float(item.get("macro_scan_elapsed_ms", 0.0) or 0.0),
                     "vlm_reviewed": True,
                     "vlm_changed": False,
-                    "vlm_action": "macro_detected",
+                    "vlm_action": "micro_detected" if source == "vlm_micro_scanner" else "macro_detected",
                     "vlm_confidence": conf,
                     "vlm_model": vlm_model,
                     "vlm_rationale": rationale,
@@ -4193,7 +4211,7 @@ class SQLiteStore:
                     (
                         str(uuid.uuid4()),
                         det_id,
-                        "add_vlm_macro_detection",
+                        "add_vlm_micro_detection" if source == "vlm_micro_scanner" else "add_vlm_macro_detection",
                         None,
                         _json({"model_index": model_index, "class_id": class_id, "class_name": class_name, "polygon": polygon, "confidence": conf, "rationale": rationale}),
                         now,
@@ -4210,11 +4228,11 @@ class SQLiteStore:
                         "polygon": polygon,
                         "review_status": rev_st,
                         "notes": rationale,
-                        "detection_source": "vlm_macro_scanner",
+                        "detection_source": source,
                         "source_image": Path(target_path).name,
                         "vlm_reviewed": True,
                         "vlm_changed": False,
-                        "vlm_action": "macro_detected",
+                        "vlm_action": "micro_detected" if source == "vlm_micro_scanner" else "macro_detected",
                         "vlm_confidence": conf,
                         "vlm_model": vlm_model,
                         "vlm_rationale": rationale,
@@ -4226,6 +4244,8 @@ class SQLiteStore:
                     else:
                         det_list_ref[prev_i] = det_payload
                 inserted_ids.append(det_id)
+                if micro_index is not None:
+                    micro_index.add(polygon)
 
             active_total = int(
                 conn.execute(
