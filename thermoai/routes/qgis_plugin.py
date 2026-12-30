@@ -150,6 +150,10 @@ def _resolve_and_validate_qgis_detect_request(
         cal_bytes = json.dumps(cal_inline_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         if len(cal_bytes) > 16 * 1024 * 1024:
             raise HTTPException(status_code=413, detail="Inline calibration exceeds 16 MiB.")
+        try:
+            reject_linked_path_components(allowed_root or app_home, cal_dir, label="Plugin calibration")
+        except PathBoundaryError as exc:
+            raise HTTPException(status_code=403, detail="Unsafe calibration directory.") from exc
         cal_dir.mkdir(parents=True, exist_ok=True)
         cal_hash = _hashlib.sha256(cal_bytes).hexdigest()[:16]
         # Preserve actual Pix4D pose files under names the registration loader recognizes.
@@ -160,6 +164,10 @@ def _resolve_and_validate_qgis_detect_request(
         if text_payloads:
             from ..core.filesystem import atomic_write_text
             cal_folder = cal_dir / f"sensehawk_calibration_{cal_hash}"
+            try:
+                reject_linked_path_components(allowed_root or app_home, cal_folder, label="Plugin calibration")
+            except PathBoundaryError as exc:
+                raise HTTPException(status_code=403, detail="Unsafe calibration directory.") from exc
             cal_folder.mkdir(parents=True, exist_ok=True)
             names = {
                 "calibratedParameters": "calibrated_camera_parameters.txt",
@@ -401,6 +409,9 @@ def build_qgis_plugin_router(
                 "detect": "/api/v1/plugin/detect",
                 "job_status": "/api/v1/plugin/jobs/{job_id}",
                 "job_geojson": "/api/v1/plugin/jobs/{job_id}/geojson",
+                "chunked_upload": "/api/v1/uploads/chunked",
+                "review_page": "/api/v1/runs/{run_id}/detections/page",
+                "vlm_chat": "/api/v1/vlm/chat",
                 "job_image_zip": "/api/v1/plugin/jobs/{job_id}/image-zip",
                 "asset_image": "/api/v1/plugin/jobs/{job_id}/assets/{asset_index}/image",
                 "detection_crop": "/api/v1/detect/{job_id}/detections/{detection_id}/crop",
@@ -422,6 +433,8 @@ def build_qgis_plugin_router(
             "capabilities": {
                 "geojson_quality_engine": True,
                 "option2_gps_nearest_markers": True,
+                "max_raw_image_markers": 4,
+                "geojson_formats": ["heliorise", "sensehawk"],
                 "sensehawk_paired_handoff": True,
                 "idempotent_submission": True,
                 "vlm_macro_scanner": True,

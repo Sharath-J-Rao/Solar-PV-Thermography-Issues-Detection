@@ -203,3 +203,49 @@ def test_qgis_txt_calibration_reaches_pose_reader(tmp_path):
     poses, summary = load_camera_pose_index(folder, target_crs="EPSG:32643")
     assert poses and summary["pose_records"] == 1
     assert ctx["calibration_attached"]
+
+
+def test_option2_complete_pix4d_and_four_markers_stress(tmp_path):
+    """A synthetic 1,000-camera dataset in the supplied Pix4D exporter format."""
+    from thermoai.plugins.raw_frame_registration import load_camera_pose_index
+    from thermoai.inference import project_ortho_box_to_nearest_raw_frames
+    from thermoai.export import build_inference_geojson, build_sensehawk_platform_geojson
+    from thermoai.config import load_class_map
+    import time
+
+    root = tmp_path / "cal"
+    root.mkdir()
+    full = root / "calibrated_camera_parameters.txt"
+    external = root / "calibrated_external_camera_parameters.txt"
+    # Internal positions are local offsets, while external coordinates use the map CRS.
+    block = "600 0 320\n0 600 256\n0 0 1\n0.01 -0.001 0\n0 0\n0 0 10\n1 0 0\n0 1 0\n0 0 1\n"
+    full.write_text("fileName imageWidth imageHeight\ncamera matrix K [3x3]\n" +
+        "".join(f"frame{i:04d}.jpg 640 512\n{block}" for i in range(1000)))
+    external.write_text("Image Name X Y Z Omega Phi Kappa\n" +
+        "".join(f"frame{i:04d}.jpg {500000+i} 1400000 110 0 0 0\n" for i in range(1000)))
+    t0 = time.monotonic()
+    poses, summary = load_camera_pose_index(root, target_crs="EPSG:32643")
+    assert summary["pose_records"] == 1000
+    assert summary["complete_camera_records"] == 1000
+    assert summary["invalid_complete_camera_blocks"] == 0
+    assert summary["complete_camera_dimensions"]["frame0000.jpg"] == (640, 512)
+    assert poses["frame0000.jpg"].x == 500000
+    frames = [{"image_path": f"frame{i:04d}.jpg", "width": 640, "height": 512,
+               "homography": [[1,0,i],[0,1,0],[0,0,1]], "absolute_anchor_verified": True}
+              for i in range(5)]
+    poly = [[100,100],[120,100],[120,120],[100,120]]
+    paths, markers = project_ortho_box_to_nearest_raw_frames(poly, frames, top_k=4)
+    assert len(paths) == len(markers) == 4
+    assert all(m["inside_frame"] and len(m["marker_px"]) == 2 for m in markers)
+    asset = {"asset_path": "ortho.tif", "coordinate_space": "georeferenced",
+             "crs": "EPSG:4326", "transform": [0.00001,0,77,0,-0.00001,13],
+             "detections": [{"id":"four","class_index":1,"confidence":0.9,
+                 "polygon":poly,"nearest_raw_images":paths,"raw_image_markers":markers}]}
+    rich = build_inference_geojson([asset], class_map=load_class_map())
+    p = rich["features"][0]["properties"]
+    assert len(p["raw_image_markers"]) == len(p["nearest_raw_images"]) == 4
+    strict = build_sensehawk_platform_geojson(rich, project_uid="mission", group_uid="group")
+    assert len(strict["features"][0]["properties"]["raw_images"]) == 4
+    p["raw_image_markers"][0]["marker_px"] = None
+    assert len(build_sensehawk_platform_geojson(rich, project_uid="mission")["features"][0]["properties"]["raw_images"]) == 3
+    print(f"1000 camera pair validation + four marker export: {time.monotonic()-t0:.2f}s")

@@ -855,7 +855,7 @@ def build_router(*, store: SQLiteStore, app_home: Path, state: Any) -> APIRouter
 
     @router.get("/api/v1/detect/{job_id}/detections/{detection_id}/issue-raw-image/{slot}")
     def get_single_issue_marked_raw_image(job_id: str, detection_id: str, slot: int):
-        """Render ONLY the requested detection onto its 1st or 2nd nearest raw image."""
+        """Render ONLY the requested detection onto its requested registered raw image."""
         from fastapi.responses import Response
         from ..config import load_class_map
         from ..export import render_single_issue_marked_jpeg

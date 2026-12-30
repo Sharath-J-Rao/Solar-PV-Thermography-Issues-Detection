@@ -1,3 +1,7 @@
+## 2.13.0.21 - 2026-12-30 (cp0283)
+
+Checkpoint 283: four genuine mapped image markers and strict SenseHawk payload, Pix4D full camera block validation, expanded API manifest and evidence exports. QGIS 2.9.3 separately provides parallel mission loading, native API safeguards, review filters and guarded native submission. Synthetic and mocked acceptance only; live GPU/site and authenticated SenseHawk persistence remain unverified.
+
 # Checkpoint 280 - HelioRise v2.13.0.20 (2026-12-29) — Complete 16-Document CP255 Specification Parity Resolved
 
 Audited `v2.13.0.19` against all 16 authoritative CP255 documents and resolved every remaining software gap: UI `No. 2` default selection, QGIS/SenseHawk paired `ortho` + `compressedImages` + `calibratedParameters` validation/idempotency/GeoJSON provenance, `B-1-20-T` training epoch/CSV/stop-reason/SHA-256 reconciliation, VLM extensible positive-only `sample_type`/`provenance_tier`/`module_technology_display` schema, optional non-blocking budgeted `HR-98` macro stage, and confirmed `SecretStore` configuration.

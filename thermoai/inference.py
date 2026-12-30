@@ -301,7 +301,7 @@ def project_ortho_box_to_nearest_raw_frames(
         if raw_anchor is None or raw_pts is None:
             continue
         rcx, rcy = float(raw_anchor[0, 0]), float(raw_anchor[0, 1])
-        inside_bounds = (0.0 <= rcx <= float(w)) and (0.0 <= rcy <= float(h))
+        inside_bounds = (0.0 <= rcx < float(w)) and (0.0 <= rcy < float(h))
         if not inside_bounds:
             continue
 

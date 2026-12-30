@@ -414,6 +414,52 @@ def _xml_poses(path: Path, default_crs: str, override_crs: str | None) -> list[C
     return poses
 
 
+def load_pix4d_camera_blocks(path: Path) -> tuple[dict[str, tuple[int, int]], int]:
+    """Validate Pix4D/Metashape-compatible K, distortion, local t and rotation blocks.
+
+    Local camera positions are intentionally not geographic coordinates. External
+    camera XYZ still guides map registration; these records validate frame dimensions
+    and camera calibration availability without changing the original pixel geometry.
+    """
+    lines = [line.strip() for line in _read_text(path).splitlines()
+             if line.strip() and not line.lstrip().startswith(("#", "//"))]
+    sizes: dict[str, tuple[int, int]] = {}
+    bad = 0
+    i = 0
+    while i < len(lines):
+        tokens = lines[i].rsplit(None, 2)
+        try:
+            width, height = int(tokens[-2]), int(tokens[-1])
+            name = tokens[0].strip('"')
+            if width <= 0 or height <= 0 or not Path(name).suffix:
+                raise ValueError
+        except (ValueError, IndexError):
+            i += 1
+            continue
+        try:
+            rows = [[float(v) for v in line.split()] for line in lines[i + 1:i + 10]]
+            if len(rows) != 9 or [len(r) for r in rows] != [3, 3, 3, 3, 2, 3, 3, 3, 3]:
+                raise ValueError("Invalid calibration block")
+            if not all(math.isfinite(v) for row in rows for v in row):
+                raise ValueError("Non-finite calibration")
+            k = np.asarray(rows[:3])
+            rotation = np.asarray(rows[6:9])
+            if k[0, 0] <= 0 or k[1, 1] <= 0 or not np.allclose(k[2], (0, 0, 1), atol=1e-5):
+                raise ValueError("Invalid camera matrix")
+            if not np.allclose(rotation @ rotation.T, np.eye(3), atol=0.01) or abs(np.linalg.det(rotation) - 1) > 0.02:
+                raise ValueError("Invalid camera rotation")
+            for key in _image_keys(name):
+                if key in sizes and sizes[key] != (width, height):
+                    sizes[key] = (0, 0)  # Ambiguous duplicate names cannot be trusted.
+                else:
+                    sizes[key] = (width, height)
+            i += 10
+        except (TypeError, ValueError, IndexError, np.linalg.LinAlgError):
+            bad += 1
+            i += 1
+    return sizes, bad
+
+
 def load_camera_pose_index(
     source_path: str | Path | None,
     *,
@@ -467,15 +513,34 @@ def load_camera_pose_index(
                     continue
                 if candidate.suffix.casefold() in supported and candidate.is_file():
                     files.append(candidate)
-    # Pix4D intrinsics are retained for provenance, not misread as camera positions.
-    files = [p for p in files if p.suffix.casefold() in supported
-             and p.name.casefold() != "calibrated_camera_parameters.txt"]
+    # Full Pix4D blocks use a local camera coordinate system, not the map CRS.
+    files = [p for p in files if p.suffix.casefold() in supported]
+    complete_files = [p for p in files if p.name.casefold().endswith("calibrated_camera_parameters.txt")]
+    files = [p for p in files if p not in complete_files]
     if len(files) > 5000:
         raise ValueError("The calibration input contains more than 5,000 candidate files; select the relevant export folder.")
     index: dict[str, CameraPose | None] = {}
     formats: set[str] = set()
     warnings: list[str] = []
     record_count = 0
+    complete_sizes = {}
+    invalid_complete = 0
+    for path in complete_files:
+        try:
+            if path.stat().st_size > 100 * 1024 * 1024:
+                raise ValueError("Calibration file exceeds size limit")
+            sizes, invalid = load_pix4d_camera_blocks(path)
+            invalid_complete += invalid
+            for key, size in sizes.items():
+                complete_sizes[key] = size if complete_sizes.get(key, size) == size else (0, 0)
+            if sizes:
+                formats.add("PIX4D complete camera parameters (validated)")
+            else:
+                warnings.append(f"No valid complete camera blocks in {path.name}.")
+        except Exception as exc:
+            warnings.append(f"Could not validate {path.name}: {exc}")
+    if invalid_complete:
+        warnings.append(f"Invalid complete camera blocks: {invalid_complete}.")
     if skipped_symlinks:
         warnings.append(f"Skipped {skipped_symlinks} symbolic-link calibration entries.")
     if not files:
@@ -532,7 +597,10 @@ def load_camera_pose_index(
                   "indexed_pose_records": len({id(pose) for pose in index.values() if pose is not None}),
                   "ambiguous_image_keys": sum(1 for pose in index.values() if pose is None),
                   "warnings": warnings[:50], "formats": sorted(formats),
-                  "target_crs": destination_crs.to_string(), "skipped_symlinks": skipped_symlinks})
+                  "target_crs": destination_crs.to_string(), "skipped_symlinks": skipped_symlinks,
+                  "complete_camera_records": len({Path(k).name for k in complete_sizes if Path(k).suffix and complete_sizes[k] != (0, 0)}),
+                  "invalid_complete_camera_blocks": invalid_complete,
+                  "complete_camera_dimensions": complete_sizes})
     return index, empty
 
 
@@ -1635,7 +1703,10 @@ class OrthomosaicRegistrar:
             self.support_image_paths = tuple(Path(item) for item in (support_image_paths or ()))
             self.pose_index, self.pose_summary = load_camera_pose_index(
                 calibration_path, target_crs=target_crs, override_crs=calibration_crs)
+            self.complete_camera_dimensions = self.pose_summary.pop("complete_camera_dimensions", {})
             self.pose_summary["matched_pose_records"] = 0
+            self.pose_summary["matched_complete_camera_records"] = 0
+            self.pose_summary["camera_dimension_mismatches"] = 0
         except Exception:
             self.ds.close()
             raise

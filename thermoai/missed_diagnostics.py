@@ -854,8 +854,8 @@ def check_issue_in_raw_images(
             + ") — likely transient reflection or orthomosaic stitching artifact."
         )
 
-    top2_markers = list(near_markers[:2])
-    top2_paths = [str(m["image_path"]) for m in top2_markers if m.get("image_path")]
+    top4_markers = list(near_markers[:4])
+    top4_paths = [str(m["image_path"]) for m in top4_markers if m.get("image_path")]
     reconciled_tm = reconcile_multiframe_glare_temperatures(valid_tm_views) if valid_tm_views else {}
 
     raw_summary = {
@@ -866,8 +866,8 @@ def check_issue_in_raw_images(
         "max_raw_delta_t_c": round(max_dt, 2) if max_dt is not None else None,
         "max_raw_detector_conf": round(max_det_conf, 4) if max_det_conf is not None else None,
         "frame_checks": frame_checks,
-        "nearest_raw_images": top2_paths,
-        "raw_image_markers": top2_markers,
+        "nearest_raw_images": top4_paths,
+        "raw_image_markers": top4_markers,
         "verdict_summary": verdict_summary,
         **reconciled_tm,
     }
@@ -876,7 +876,7 @@ def check_issue_in_raw_images(
         app_home=app_home, store=store, job_id=job_id,
         detection_id=str(detection_id or "adhoc-check"),
         asset_path=ortho_p, polygon=polygon, class_index=class_index,
-        origin="raw_image_verification", near_markers=top2_markers,
+        origin="raw_image_verification", near_markers=top4_markers,
         raw_image_check=raw_summary, probe_model=probe_model,
     )
 
@@ -938,8 +938,8 @@ def check_issue_in_raw_images(
                 "verdict_summary": verdict_summary,
                 "frame_checks": frame_checks,
             },
-            "nearest_raw_images": top2_paths,
-            "raw_image_markers": top2_markers,
+            "nearest_raw_images": top4_paths,
+            "raw_image_markers": top4_markers,
             **reconciled_tm,
         }
         store.update_detection_diagnostics(job_id, detection_id, persist_payload)

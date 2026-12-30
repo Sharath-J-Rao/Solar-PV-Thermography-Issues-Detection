@@ -1,3 +1,7 @@
+## 2.13.0.21 - 2026-12-30 (cp0283)
+
+Checkpoint 283: four genuine mapped image markers and strict SenseHawk payload, Pix4D full camera block validation, expanded API manifest and evidence exports. QGIS 2.9.3 separately provides parallel mission loading, native API safeguards, review filters and guarded native submission. Synthetic and mocked acceptance only; live GPU/site and authenticated SenseHawk persistence remain unverified.
+
 ## [2.13.0.20] - 2026-12-30 (cp0282)
 
 - Checkpoint 282: mission and calibration integration audit. Scoped duplicate-job reuse by authenticated operator and mission; jailed hosted calibration paths; verified signed TXT transfer into Pix4D camera-position reader; original intrinsics preserved, not interpreted as camera positions. Real GPU/SenseHawk site acceptance remains necessary.

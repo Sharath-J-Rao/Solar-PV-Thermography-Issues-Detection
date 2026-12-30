@@ -489,7 +489,7 @@ def build_inference_geojson(
                     "consensus_frame_count": int(detection.get("consensus_frame_count") or 0),
                     "consensus_promoted": bool(detection.get("consensus_promoted", False)),
                     "nearest_raw_images": [
-                        Path(str(p)).name for p in (detection.get("nearest_raw_images") or [])[:2] if p
+                        Path(str(p)).name for p in (detection.get("nearest_raw_images") or [])[:4] if p
                     ],
                     "nearest_raw_image_1": (
                         Path(str((detection.get("nearest_raw_images") or [None])[0])).name
@@ -507,6 +507,15 @@ def build_inference_geojson(
                         (detection.get("raw_image_markers") or [{}, {}])[1].get("marker_px")
                         if len(detection.get("raw_image_markers") or []) >= 2 else None
                     ),
+                    **{
+                        f"nearest_raw_image_{slot + 1}": Path(str((detection.get("nearest_raw_images") or [])[slot])).name
+                        for slot in (2, 3) if len(detection.get("nearest_raw_images") or []) > slot
+                    },
+                    **{
+                        f"raw_image_{slot + 1}_marker_px": (detection.get("raw_image_markers") or [])[slot].get("marker_px")
+                        for slot in (2, 3) if len(detection.get("raw_image_markers") or []) > slot
+                        and isinstance((detection.get("raw_image_markers") or [])[slot], dict)
+                    },
                     "raw_image_markers": [
                         {
                             "image_name": m.get("image_name"),
@@ -517,7 +526,7 @@ def build_inference_geojson(
                             "inside_frame": m.get("inside_frame"),
                             **({"issue_marked_image": m.get("issue_marked_image")} if m.get("issue_marked_image") else {}),
                         }
-                        for m in (detection.get("raw_image_markers") or [])[:2]
+                        for m in (detection.get("raw_image_markers") or [])[:4]
                         if isinstance(m, dict)
                     ],
                     "issue_crop_image": detection.get("issue_crop_image"),
@@ -1937,10 +1946,10 @@ def create_orthomosaic_detection_zip(
                                     raw_markers_det = det.get("raw_image_markers") or meas.get("raw_image_markers") or []
                                     if not raw_markers_det:
                                         raw_paths_fallback = det.get("nearest_raw_images") or meas.get("nearest_raw_images") or []
-                                        raw_markers_det = [{"image_path": str(rp)} for rp in raw_paths_fallback[:2] if rp]
+                                        raw_markers_det = [{"image_path": str(rp)} for rp in raw_paths_fallback[:4] if rp]
                                     in_frame_markers = [m for m in raw_markers_det if isinstance(m, dict) and m.get("inside_frame") is not False]
                                     ordered_markers = in_frame_markers if in_frame_markers else [m for m in raw_markers_det if isinstance(m, dict)]
-                                    for r_slot, rm in enumerate(ordered_markers[:2], start=1):
+                                    for r_slot, rm in enumerate(ordered_markers[:4], start=1):
                                         if not isinstance(rm, dict):
                                             continue
                                         rm_path = Path(str(rm.get("image_path") or "")).expanduser()
@@ -2131,46 +2140,40 @@ def _sensehawk_raw_images_from_props(
     refs: list[tuple[str, list[float]]] = []
     seen: set[str] = set()
 
+    def add_marker(raw_name, px, image_size=None, inside=True):
+        if not raw_name or inside is False or not isinstance(px, (list, tuple)) or len(px) < 2:
+            return
+        try:
+            loc = [float(px[0]), float(px[1])]
+            if not all(math.isfinite(v) and v >= 0 for v in loc):
+                return
+            if isinstance(image_size, (list, tuple)) and len(image_size) >= 2:
+                if not (loc[0] < float(image_size[0]) and loc[1] < float(image_size[1])):
+                    return
+        except (TypeError, ValueError, OverflowError):
+            return
+        leaf = Path(str(raw_name).replace("\\", "/")).name
+        key = leaf.casefold()
+        if key and key not in seen:
+            refs.append((leaf, loc))
+            seen.add(key)
+
+    declared = set()
     for item in (props.get("raw_image_markers") or []):
-        if not isinstance(item, dict):
-            continue
-        raw_name = str(item.get("image_name") or item.get("filename") or "").strip()
-        if not raw_name:
-            continue
-        leaf = Path(raw_name).name
-        key = leaf.casefold()
-        if key in seen:
-            continue
-        px = item.get("marker_px")
-        loc = [float(px[0]), float(px[1])] if isinstance(px, (list, tuple)) and len(px) >= 2 else [0.0, 0.0]
-        refs.append((leaf, loc))
-        seen.add(key)
+        if isinstance(item, dict):
+            name = item.get("image_name") or item.get("filename")
+            if name:
+                declared.add(Path(str(name).replace("\\", "/")).name.casefold())
+            add_marker(name, item.get("marker_px"), item.get("image_size"), item.get("inside_frame"))
 
-    for slot in (1, 2):
-        raw_name = props.get(f"nearest_raw_image_{slot}")
-        if not raw_name:
-            continue
-        leaf = Path(str(raw_name)).name
-        key = leaf.casefold()
-        if key in seen:
-            continue
-        px = props.get(f"raw_image_{slot}_marker_px")
-        loc = [float(px[0]), float(px[1])] if isinstance(px, (list, tuple)) and len(px) >= 2 else [0.0, 0.0]
-        refs.append((leaf, loc))
-        seen.add(key)
-
-    for raw_name in (props.get("nearest_raw_images") or []):
-        if not raw_name:
-            continue
-        leaf = Path(str(raw_name)).name
-        key = leaf.casefold()
-        if key in seen:
-            continue
-        refs.append((leaf, [0.0, 0.0]))
-        seen.add(key)
+    # Legacy markers are accepted only when the authoritative array has no entry for that image.
+    for slot in (1, 2, 3, 4):
+        name = props.get(f"nearest_raw_image_{slot}")
+        if name and Path(str(name).replace("\\", "/")).name.casefold() not in declared:
+            add_marker(name, props.get(f"raw_image_{slot}_marker_px"))
 
     entries: list[dict[str, Any]] = []
-    for idx, (leaf, loc) in enumerate(refs):
+    for idx, (leaf, loc) in enumerate(refs[:4]):
         basename = Path(leaf).stem + ".jpg" if Path(leaf).suffix.casefold() in (".tif", ".tiff") else leaf
         entries.append({
             "location": loc,

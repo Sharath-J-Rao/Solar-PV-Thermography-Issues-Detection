@@ -1,10 +1,10 @@
 {
   "project": "HelioRise",
-  "version": "2.13.0.20",
-  "archive_filename": "HelioRise_v2.13.0.20_cp0282.zip",
-  "parent_filename": "HelioRise_v2.13.0.20_cp0281_sensehawk.zip",
-  "source_revision": "GitHub main 16e59481553998ff5ff74dcdd30b1d0908d21729",
-  "last_verified_build": "Checkpoint 282: mission and calibration integration audit. Scoped duplicate-job reuse by authenticated operator and mission; jailed hosted calibration paths; verified signed TXT transfer into Pix4D camera-position reader; original intrinsics preserved, not interpreted as camera positions. Real GPU/SenseHawk site acceptance remains necessary.",
+  "version": "2.13.0.21",
+  "archive_filename": "HelioRise_v2.13.0.21_cp0283.zip",
+  "parent_filename": "HelioRise_v2.13.0.20_cp0282.zip",
+  "source_revision": "Derived from GitHub main 0d8290ad9da75f5add35cc29a42f42a42e2cacab",
+  "last_verified_build": "Checkpoint 283: four genuine mapped image markers and strict SenseHawk payload, Pix4D full camera block validation, expanded API manifest and evidence exports. QGIS 2.9.3 separately provides parallel mission loading, native API safeguards, review filters and guarded native submission. Synthetic and mocked acceptance only; live GPU/site and authenticated SenseHawk persistence remain unverified.",
   "completed_ids": [
     "HR-22-DEP-01",
     "HR-22-DEP-02",
@@ -890,8 +890,8 @@
   "environment_limits": [
     "Windows Python 3.10.11 workspace; full local collection blocked by missing defusedxml; live CUDA/QGIS acceptance pending; GitHub CI asynchronous."
   ],
-  "next_action": "All 16-doc CP255 webapp requirements implemented and verified across two clean sweeps. Run target-host Windows WS14 / 24 GB CUDA GPU acceptance (PEND-08) or upload qgis_plugin_v2.8.6.zip to adapt the external QGIS client.",
-  "checkpoint": 280,
-  "last_update": "2026-12-29T14:08:32.138903+00:00",
-  "latest_checkpoint_notes": "## [2.13.0.20] — 2026-12-29 (`cp0280`) — Complete 16-Document CP255 Specification Parity Audit & Remediation\n- **UI `No. 2` Default Selection (`thermoai/web/index.html`):** updated `#detInferMode` (`det.inferMode`) default to `orthomosaic_with_raw_fallback` (`2. Raw primary + orthomosaic gap-fill`) per user-specified `No. 2` default while keeping `DetectRequest.mode` API backward-compatibility.\n- **SenseHawk / QGIS Paired Resource Handoff, Strict Pair Validation, Idempotency & GeoJSON Provenance (`thermoai/routes/qgis_plugin.py`):** added `PluginDetectRequest` supporting `ortho`/`orthomosaic`, `compressedImages`/`images_zip`, `calibratedParameters`, `externalCalibratedParameters`, `project_uid`, `organization_uid`, `scan_id`, `site_id`, and `idempotency_key`; enforced HTTP 422 failure when paired resources are incomplete (refusing silent orthomosaic-only fallback); persisted inline calibration dictionaries securely; deduplicated repeated `idempotency_key` submissions; stamped project/organization/scan provenance into `/api/v1/plugin/jobs/{job_id}/geojson`; and added `HeadlessAPIRouter` fallback.\n- **`B-1-20-T` Training Epoch / `results.csv` / Stop-Reason Reconciliation (`thermoai/training_job_runner.py`):** added `_reconcile_completed_training_metadata()` (0 CC added to `execute_training_job`) recording `requested_epochs`, `completed_epochs_csv`, `trainer_epoch_reached`, `epoch_csv_reconciled`, `stop_reason` (`early_stopping_patience`, `max_time_budget_reached`, `completed_all_epochs`, etc.), and `base`/`best`/`last` checkpoint SHA-256 hashes in `run_metadata.json`.\n- **VLM Positive-Only Extensible Sample Schema (`thermoai/vlm_corpus_collector.py`):** added `sample_type: 'positive'`, `negative_learning_enabled: False`, `provenance_tier` (`verified_positive` / `pseudo_positive`), `module_technology`, `module_technology_display`, and `class_by_technology` reporting.\n- **Optional Non-Blocking Budgeted `HR-98` Macro Stage (`thermoai/schemas.py`, `thermoai/inference_job_runner.py`):** added `enable_vlm_macro_scan`, `vlm_macro_scan_mode`, and `vlm_macro_scan_budget_seconds` to `DetectRequest` and wired `_run_optional_vlm_macro_stage()` (0 CC added to `run_detection_job`).\n- **User Decision Recorded (`PROJECT_STATE.json`):** recorded user confirmation (`current config is ok`) retaining Fernet-encrypted `SecretStore` for provider API keys.\n\n"
+  "next_action": "Target-host GPU, real mission evidence accuracy and authorized SenseHawk end-to-end acceptance; CI runs on new commit.",
+  "checkpoint": 283,
+  "last_update": "2026-12-30T03:07:52.148478+00:00",
+  "latest_checkpoint_notes": "Checkpoint 283: four genuine mapped image markers and strict SenseHawk payload, Pix4D full camera block validation, expanded API manifest and evidence exports. QGIS 2.9.3 separately provides parallel mission loading, native API safeguards, review filters and guarded native submission. Synthetic and mocked acceptance only; live GPU/site and authenticated SenseHawk persistence remain unverified."
 }
