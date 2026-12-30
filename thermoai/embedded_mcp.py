@@ -14,6 +14,7 @@ REMOTE_TOOLS = frozenset({
     'solarpv_read_data_metadata_file', 'solarpv_write_data_file', 'solarpv_delete_data_file',
     'solarpv_get_gpu_status', 'solarpv_inspect_dataset',
     'solarpv_start_make_data', 'solarpv_start_batch_make_data', 'solarpv_train_from_make_data_job',
+    'solarpv_prepare_vlm_training', 'solarpv_start_vlm_training', 'solarpv_get_vlm_learning_insights',
     'solarpv_get_training_status', 'solarpv_start_training', 'solarpv_stop_training', 'solarpv_resume_training',
     'solarpv_start_inference', 'solarpv_start_batch_folder_detection', 'solarpv_get_inference_summary', 'solarpv_list_detections',
     'solarpv_pause_job', 'solarpv_resume_job', 'solarpv_cancel_job',

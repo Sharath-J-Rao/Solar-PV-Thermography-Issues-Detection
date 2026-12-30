@@ -379,9 +379,9 @@ class ModuleDimensionSet(BaseModel):
 class DetectRequest(BaseModel):
     """Validated request/response schema for detect request."""
     mode: str = Field(default="orthomosaic_only")
-    asset_path: str | None = Field(default=None, max_length=2048)
+    asset_path: str | None = Field(default=None, max_length=4096)
     reflectance_map_path: str | None = Field(default=None, max_length=2048)
-    raw_folder_path: str | None = Field(default=None, max_length=2048)
+    raw_folder_path: str | None = Field(default=None, max_length=4096)
     calibration_path: str | None = Field(default=None, max_length=2048)
     calibration_crs: str | None = Field(default=None, max_length=128)
     weights_path: str | None = Field(default=None, max_length=2048)

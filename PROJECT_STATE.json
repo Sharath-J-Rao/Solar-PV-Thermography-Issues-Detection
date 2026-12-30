@@ -1,10 +1,10 @@
 {
   "project": "HelioRise",
-  "version": "2.13.0.21",
-  "archive_filename": "HelioRise_v2.13.0.21_cp0283.zip",
-  "parent_filename": "HelioRise_v2.13.0.20_cp0282.zip",
+  "version": "2.13.0.27",
+  "archive_filename": "HelioRise_v2.13.0.27_cp0289.zip",
+  "parent_filename": "HelioRise_v2.13.0.26_cp0288.zip",
   "source_revision": "Derived from GitHub main 0d8290ad9da75f5add35cc29a42f42a42e2cacab",
-  "last_verified_build": "Checkpoint 283: four genuine mapped image markers and strict SenseHawk payload, Pix4D full camera block validation, expanded API manifest and evidence exports. QGIS 2.9.3 separately provides parallel mission loading, native API safeguards, review filters and guarded native submission. Synthetic and mocked acceptance only; live GPU/site and authenticated SenseHawk persistence remain unverified.",
+  "last_verified_build": "Checkpoint 289: expose authenticated VLM preparation/start/learning insights via MCP; explicit local annotation path and positive-only, no reviewed merge by default; select matching Qwen template; CUDA driver API fallback and complete isolated torch/vision dependencies; preserve .26 security and QGIS changes. Live Qwen2.5-VL run initiated on original labels; no deployment or subtype accuracy claim.",
   "completed_ids": [
     "HR-22-DEP-01",
     "HR-22-DEP-02",
@@ -884,14 +884,15 @@
     "DECISION-03": "RESOLVED (2026-12-29, cp0277): VLMTrainingManager.prepare_workspace() enforces positive_only=True by default; test_v2_9_67_38 & test_v2_9_57_5 updated.",
     "REM-01A": "RESOLVED (2026-12-29, cp0277): All 7 Install_*_Components.bat refactored into thin wrappers delegating to single-source Install_Component.ps1.",
     "HR-98": "IMPLEMENTED (2026-12-29, cp0278): Implemented 5-class VLM Macro Scanner per user request.",
-    "SECRET_STORE_CONFIG": "CONFIRMED BY USER (2026-12-29, cp0280): 'current config is ok' — retain Fernet-encrypted SecretStore on disk for entered AI/VLM provider API keys while keeping user_settings.json, logs, manifests, and GeoJSON plaintext-secret-free."
+    "SECRET_STORE_CONFIG": "CONFIRMED BY USER (2026-12-29, cp0280): 'current config is ok' \u2014 retain Fernet-encrypted SecretStore on disk for entered AI/VLM provider API keys while keeping user_settings.json, logs, manifests, and GeoJSON plaintext-secret-free.",
+    "VLM_MCP_ORIGINAL_LABELS": "MCP defaults to positive-only, local labels without reviewed corpus merge; subtype distinction requires held-out validation."
   },
   "active_jobs": [],
   "environment_limits": [
     "Windows Python 3.10.11 workspace; full local collection blocked by missing defusedxml; live CUDA/QGIS acceptance pending; GitHub CI asynchronous."
   ],
-  "next_action": "Target-host GPU, real mission evidence accuracy and authorized SenseHawk end-to-end acceptance; CI runs on new commit.",
-  "checkpoint": 283,
-  "last_update": "2026-12-30T03:07:52.148478+00:00",
-  "latest_checkpoint_notes": "Checkpoint 283: four genuine mapped image markers and strict SenseHawk payload, Pix4D full camera block validation, expanded API manifest and evidence exports. QGIS 2.9.3 separately provides parallel mission loading, native API safeguards, review filters and guarded native submission. Synthetic and mocked acceptance only; live GPU/site and authenticated SenseHawk persistence remain unverified."
+  "next_action": "Confirm first gradient updates and validate original class/subtype accuracy; activate new MCP tools only after current run ends; complete live acceptance.",
+  "checkpoint": 289,
+  "last_update": "2026-12-30T10:21:55.526297+00:00",
+  "latest_checkpoint_notes": "Checkpoint 289: expose authenticated VLM preparation/start/learning insights via MCP; explicit local annotation path and positive-only, no reviewed merge by default; select matching Qwen template; CUDA driver API fallback and complete isolated torch/vision dependencies; preserve .26 security and QGIS changes. Live Qwen2.5-VL run initiated on original labels; no deployment or subtype accuracy claim."
 }

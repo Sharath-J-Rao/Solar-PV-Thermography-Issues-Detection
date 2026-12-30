@@ -2,7 +2,7 @@
 
 # HelioRise — Solar PV Thermography Workstation
 
-![Release](https://img.shields.io/badge/release-v2.13.0.21-orange?style=for-the-badge)
+![Release](https://img.shields.io/badge/release-v2.13.0.27-orange?style=for-the-badge)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/Backend-FastAPI-009688?style=for-the-badge&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
 ![Detector](https://img.shields.io/badge/Detector-YOLO26--OBB-FF5722?style=for-the-badge)
@@ -202,7 +202,7 @@ The CI build bundles inference, raster, image, vector and MCP support; YOLO trai
 
 <div align="center">
 
-**Built with ☀️ by [Sharath J Rao](https://github.com/Sharath-J-Rao)** · v2.13.0.21
+**Built with ☀️ by [Sharath J Rao](https://github.com/Sharath-J-Rao)** · v2.13.0.27
 
 </div>
 

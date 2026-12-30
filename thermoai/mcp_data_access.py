@@ -881,6 +881,7 @@ _MCP_PATH_FIELD_NAMES: frozenset[str] = frozenset({
     "prepared_dataset_dir",
     "replay_source_dir",
     "yolo_dataset_path",
+    "local_yolo_dataset_path",
     "folder",
     "folder_path",
     "directory",

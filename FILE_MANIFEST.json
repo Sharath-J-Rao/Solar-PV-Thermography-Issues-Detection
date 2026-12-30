@@ -1,12 +1,12 @@
 {
   "project": "HelioRise",
-  "version": "2.13.0.21",
-  "checkpoint": 283,
+  "version": "2.13.0.27",
+  "checkpoint": 289,
   "algorithm": "SHA-256",
   "excluded": [
     "FILE_MANIFEST.json"
   ],
-  "generated_utc": "2026-12-30T03:07:52.148478+00:00",
+  "generated_utc": "2026-12-30T10:23:02.973792+00:00",
   "files": [
     {
       "path": ".dockerignore",
@@ -49,19 +49,19 @@
       "sha256": "5ea76bcfc23bd933c4b724a846fd9ded8a5d1851c77a9ad1cb225bb77758490f"
     },
     {
-      "path": "BUILD_INFO_v2.13.0.21.json",
-      "size": 778,
-      "sha256": "c4b35c95b2a5a6c685d43f2f5875873805a48ba88e2677306e7afa9fdea4c93c"
+      "path": "BUILD_INFO_v2.13.0.27.json",
+      "size": 775,
+      "sha256": "0b594d90c09a445217caae253fcf048620527872764cd97a640b124a9caeecbf"
     },
     {
       "path": "Build_Windows_EXE.bat",
       "size": 2920,
-      "sha256": "d88c24b876a8768bea7a924b73bd213e7d0c2c985364cc5dc35a673f91850dc9"
+      "sha256": "76cac0285e46831cec56059fb9bfd4f072fbcced4353f5e8f970c29154251612"
     },
     {
       "path": "CHANGELOG.md",
-      "size": 483000,
-      "sha256": "316d45ce4e943e7a0858edfe8ac2749b026ec63c35406b10d5e7c0017398d5f3"
+      "size": 483453,
+      "sha256": "af6888e9106a9d1d10a731f84af2ac352161d686ef8f3a2266a57c10594b6a66"
     },
     {
       "path": "Check_Real_Directory.ps1",
@@ -101,7 +101,7 @@
     {
       "path": "Install_Advanced_Localization_Components.bat",
       "size": 831,
-      "sha256": "499d1e3e53d2d82b98b9a5e4fa24416090f0007c114097b58e88889819bf4c7e"
+      "sha256": "63bc86da0ae3629f4b4b3d86860e1d997f353ea2b5effd9cb9a9540a1e653f11"
     },
     {
       "path": "Install_Application_Source.ps1",
@@ -111,42 +111,42 @@
     {
       "path": "Install_Component.ps1",
       "size": 15867,
-      "sha256": "9d3816c2a7e9b0cace8e796a97b390801aa6c2f386022d0b31f4f3e7d55927cf"
+      "sha256": "02d1c1e985fb2a0b5ba823d23757ce83df8ccae32ba344d2c91b3b18c79a390a"
     },
     {
       "path": "Install_MCP_Components.bat",
       "size": 796,
-      "sha256": "7832a467e7111abd5c03d6ae67e8d92af3a33500275f336b099169a58549f7e7"
+      "sha256": "3083c9bcaa76f6092fd799cdb0c00f657e39f9bf4eb7aff120cbc4fb17b24aa9"
     },
     {
       "path": "Install_Module_Vector_Components.bat",
       "size": 815,
-      "sha256": "8a7e258a9487980f3034abca67989a3e8a4f7e6171676c81035fcf022d02a7f7"
+      "sha256": "c6cbe94f8a6a48cf983a95cce1591ff5b02a22edb43a3222796dadde7866d2f8"
     },
     {
       "path": "Install_ONNX_CUDA_Components.bat",
       "size": 807,
-      "sha256": "645e019e2ce8ae680f0a2bc8167dac6f01bc23c4cc27613fe409010b7208ac78"
+      "sha256": "07e47599ce87f9a137eae8b1dfb3365a66ec398f54ab357a93c60cb0b9465f09"
     },
     {
       "path": "Install_ONNX_DirectML_Components.bat",
       "size": 815,
-      "sha256": "1b8b3dc65a6d171bf054a1b2f53a9bd1d3d9346b12e4bb3c55e0dc8dd3c8e7f8"
+      "sha256": "4ec2a92a34b92ad6704ecf5ef7376bdbbb8fe6a4ea94af8962055fcd9277c5bf"
     },
     {
       "path": "Install_Training_Components.bat",
       "size": 806,
-      "sha256": "691e86748b5e53816e956491e2a8ebb8f38c5e84c484f441178d194d6611a3fe"
+      "sha256": "16977c1f18e16e6a8061ccd5f1d632a3c956113f67ff10028e56f2c0e385a481"
     },
     {
       "path": "Install_VLM_LoRA_Components.bat",
       "size": 805,
-      "sha256": "0cec9db17955169f20654a404df1522f3702a086b7cedc5caed8dcbfacace2eb"
+      "sha256": "274a0e2d9ffcdb40c3503b439134b8303513ad97d511089709089912a0a9a808"
     },
     {
       "path": "Launch_Solar_PV_Thermography_Detection_App.bat",
       "size": 20569,
-      "sha256": "de3fdca88fb6c2bd32d3bf310e46c0118d177d95927a003c6ad35fc9442617a4"
+      "sha256": "9c03f9dd998d0408f792c2c68d861fa0051107d20bfa4dfbbc320544366359c0"
     },
     {
       "path": "PENDING_TASKS.md",
@@ -160,13 +160,13 @@
     },
     {
       "path": "PROJECT_STATE.json",
-      "size": 35988,
-      "sha256": "b94dff8c9b02d62e61f7fda020ba4ffd782487ccb7a40ffc5dd2dc231cfd2b8a"
+      "size": 36197,
+      "sha256": "2e6d6a04db614cc72c59fa1899d5a65fa85b1fc77b1e3871f969b2aef092c82a"
     },
     {
       "path": "README.md",
       "size": 13995,
-      "sha256": "dde5c4090d83885cea40591045db9cf1c4bddced3886a334332c6ad71542296d"
+      "sha256": "2572d4dbb455dbf4b4f30ae912b494c49c91f37a1e8a76675b45206bc9e65a66"
     },
     {
       "path": "REGRESSION_REGISTER.md",
@@ -221,7 +221,7 @@
     {
       "path": "Update_Hosted_Docker.bat",
       "size": 1892,
-      "sha256": "c11298d7ab316869be0f0244763eb0c386cc4917aae19633712e624af12e6eeb"
+      "sha256": "9cf220c3f905236fd8979eb536adbb422aa5e6b473102ca63c231e2eee4aab7c"
     },
     {
       "path": "config/classes.json",
@@ -315,8 +315,8 @@
     },
     {
       "path": "docs/AUDIT_HANDOVER.md",
-      "size": 426469,
-      "sha256": "1ad96ae4c7aec584806368f0d5f9d0e6e04c17de84330e37a1a27dcd040c590d"
+      "size": 426922,
+      "sha256": "9d6a267d0c5ea7dc683038ed51cb62fccfe624d4e25db62e5571d5dc5e7352eb"
     },
     {
       "path": "docs/CANONICAL_DOCS_INDEX.md",
@@ -2135,8 +2135,8 @@
     },
     {
       "path": "install_torch.py",
-      "size": 8886,
-      "sha256": "e676659005ec9c3d84630d0a3767ccc5dcca38582fdd7d73aa1f2feda46eca86"
+      "size": 9708,
+      "sha256": "4fbc3d0da472e9308653c475215b1f94cf4352702b9d4a1c65efdaf02c9ed402"
     },
     {
       "path": "onnx_provider_parity.py",
@@ -2146,7 +2146,7 @@
     {
       "path": "pyproject.toml",
       "size": 7288,
-      "sha256": "fe76c7f7b26db1cb12e399dc98d100bf91cad0e55825adf7f995daa8f6652879"
+      "sha256": "64f3b32f7df821fdbe66144e18eb6e90506c0150a54f1abca3f2c6591ae32860"
     },
     {
       "path": "reference/README.md",
@@ -2357,6 +2357,11 @@
       "path": "tests/test_cp0280_cp255_spec_parity.py",
       "size": 12475,
       "sha256": "5831b3be3a224c670639b2be577a561b3dca760bf139741442455348cebb2c43"
+    },
+    {
+      "path": "tests/test_cp0289_vlm_mcp_cuda.py",
+      "size": 2051,
+      "sha256": "e52a09002ee1d32f84930523a7612504a7b36fcce9f7236b44505e5d9421902f"
     },
     {
       "path": "tests/test_dataset_index.py",
@@ -3606,7 +3611,7 @@
     {
       "path": "thermoai/__init__.py",
       "size": 93,
-      "sha256": "aeccf7a10d1509b906bbf8aa86128719d1915dace725f87956423e85dab9bf3c"
+      "sha256": "71d0e7c636a5674d324ad48b324c934ed2ae3c99bffbbe53086a56c79e24a493"
     },
     {
       "path": "thermoai/ai_attachments.py",
@@ -3635,8 +3640,8 @@
     },
     {
       "path": "thermoai/api.py",
-      "size": 352645,
-      "sha256": "16fb895aed97e14ca6fc03e9c25d5c7ff8ed13f916de80bfe8cfa40a331df834"
+      "size": 353587,
+      "sha256": "29078f0e665b3bc97a1b4f1a32ea608d64b2a91fc639e76fdc912b36c473119c"
     },
     {
       "path": "thermoai/auth.py",
@@ -3686,7 +3691,7 @@
     {
       "path": "thermoai/connectors/company_website_sink.py",
       "size": 4976,
-      "sha256": "4dd7b7f160403ef723c0d5eaf27fcd4eb69209ed473c3db0399d21974f19aae7"
+      "sha256": "c0b4a60785dcb118f684df942830f3a74159829f39621cad7bb4bd1c65cf3ab5"
     },
     {
       "path": "thermoai/connectors/contracts.py",
@@ -3720,8 +3725,8 @@
     },
     {
       "path": "thermoai/core/http_client.py",
-      "size": 6387,
-      "sha256": "17d76c5407b013fbcc93d6b910090745535ee7f737e2df32e197302721a89ece"
+      "size": 11699,
+      "sha256": "46a2285d99ff5f03b83e466c42bd0309dc0f9bb1193db2fbac76956467b52344"
     },
     {
       "path": "thermoai/core/sqlite.py",
@@ -3741,7 +3746,7 @@
     {
       "path": "thermoai/dataset_builder.py",
       "size": 126502,
-      "sha256": "e0fe530ec8490fbe2cf708b459b65fafe76d5cefcc1c931095cac11234577441"
+      "sha256": "d7198739dac7abcbdf379e090fac6e42ed27a714fad178a450a1f8afcebc9e72"
     },
     {
       "path": "thermoai/dataset_control.py",
@@ -3940,8 +3945,8 @@
     },
     {
       "path": "thermoai/embedded_mcp.py",
-      "size": 5751,
-      "sha256": "4952c7be5bd64b8a04d2f3e856c1b21f11014e430572609ab569ff8e5d525089"
+      "size": 5854,
+      "sha256": "94c0171d1ad4bb0739b3392c8e89ca3d55952c56ccfc144b3dc28c0a697dca30"
     },
     {
       "path": "thermoai/export.py",
@@ -4085,13 +4090,13 @@
     },
     {
       "path": "thermoai/mcp_data_access.py",
-      "size": 50413,
-      "sha256": "3643543a73eceff010d1e31f0636786dbc8c130362ade37967b8ea4ad07c4703"
+      "size": 50444,
+      "sha256": "76cb57e96830b428c6624f20e9d1a75c5739f6ec1252b71b8005d48f8a2c6c88"
     },
     {
       "path": "thermoai/mcp_server.py",
-      "size": 217388,
-      "sha256": "0cb2a7e5d33bee2c2abb017e91d1959032c3f0b0026e03babe63624e500c4e87"
+      "size": 218504,
+      "sha256": "705b3b68d681394e9c78fa072bbd549eb49df97a10d8fc3425ce62e4aa2e595f"
     },
     {
       "path": "thermoai/mcp_vlm_eval.py",
@@ -4310,8 +4315,8 @@
     },
     {
       "path": "thermoai/routes/qgis_plugin.py",
-      "size": 62930,
-      "sha256": "18582e6e70d1bb13a2d57bd9cf16b6044f52262d8c3c6678d4f818b005cab461"
+      "size": 68012,
+      "sha256": "f4f4bc35ae0279cf7efa62562f489757d9a5eb5847dcc4ca762f37c9e4ced348"
     },
     {
       "path": "thermoai/routes/raster_preview.py",
@@ -4366,7 +4371,7 @@
     {
       "path": "thermoai/schemas.py",
       "size": 26317,
-      "sha256": "c49c2fc2c42e26dbf7f4f35320f06caee87776f2c038d80214023415c4ce88d9"
+      "sha256": "d38fe0925a3450d8b1a9b4f9bcfe5d4e84d6d28849c74cfc54540c166e3f509b"
     },
     {
       "path": "thermoai/secret_store.py",
@@ -4573,6 +4578,5 @@
       "size": 1740,
       "sha256": "baf31331d47039d1a625207809f64e134fa2844cd903d14af3276c485d3683c6"
     }
-  ],
-  "file_count": 913
+  ]
 }

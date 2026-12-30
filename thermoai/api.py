@@ -537,6 +537,13 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 peer_ip = (request.client.host if request.client else "") or ""
                 has_cf_edge_hdr = bool(request.headers.get("cf-ray") or request.headers.get("cf-connecting-ip") or request.headers.get("cf-visitor"))
                 is_trycf_domain = bool(req_host_cf and req_host_cf.endswith(".trycloudflare.com") and len(req_host_cf) > len(".trycloudflare.com"))
+                is_ngrok_domain = bool(
+                    req_host_cf
+                    and any(
+                        req_host_cf.endswith(sfx) and len(req_host_cf) > len(sfx)
+                        for sfx in (".ngrok-free.dev", ".ngrok-free.app", ".ngrok.app", ".ngrok.dev")
+                    )
+                )
                 with app.state.local_tunnel_lock:
                     gate = app.state.local_tunnel_gate
                     gate_hosts = set(gate.get("hosts", set()))
@@ -560,6 +567,17 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                         # tunneling to loopback while strictly enforcing the local_tunnel_config.json Bearer token!
                         via_local_tunnel = True
                         lt_require_token = True if is_trycf_domain and not gate.get("active") else gate_req_tok
+                        lt_token = gate_tok
+                        lt_hosts = gate_hosts | {req_host_cf}
+                    elif (
+                        peer_ip in {"127.0.0.1", "::1", "::ffff:127.0.0.1"}
+                        and is_ngrok_domain
+                        and bool(gate_tok)
+                    ):
+                        # Permit user-launched local ngrok agent tunneling to loopback while strictly
+                        # enforcing the local_tunnel_config.json Bearer token (never passwordless).
+                        via_local_tunnel = True
+                        lt_require_token = True
                         lt_token = gate_tok
                         lt_hosts = gate_hosts | {req_host_cf}
                 if not via_local_tunnel:

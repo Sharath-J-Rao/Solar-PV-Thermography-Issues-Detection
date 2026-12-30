@@ -59,14 +59,114 @@ class PluginDetectRequest(DetectRequest):
     organization_uid: str | None = Field(default=None, max_length=128)
     scan_id: str | None = Field(default=None, max_length=128)
     site_id: str | None = Field(default=None, max_length=128)
-    ortho: str | None = Field(default=None, max_length=2048)
-    orthomosaic: str | None = Field(default=None, max_length=2048)
-    compressedImages: str | None = Field(default=None, max_length=2048)
-    images_zip: str | None = Field(default=None, max_length=2048)
+    ortho: str | None = Field(default=None, max_length=4096)
+    orthomosaic: str | None = Field(default=None, max_length=4096)
+    compressedImages: str | None = Field(default=None, max_length=4096)
+    images_zip: str | None = Field(default=None, max_length=4096)
     calibratedParameters: str | dict[str, Any] | None = None
     externalCalibratedParameters: str | dict[str, Any] | None = None
     idempotency_key: str | None = Field(default=None, max_length=256)
     require_paired_inputs: bool | None = None
+
+
+def _plugin_remote_allowed_hosts() -> tuple[str, ...] | None:
+    raw = str(os.getenv("HELIORISE_PLUGIN_REMOTE_ALLOWED_HOSTS") or "").strip()
+    if not raw:
+        return None
+    hosts = tuple(part.strip().lower() for part in raw.split(",") if part.strip())
+    return hosts or None
+
+
+def _download_plugin_remote_https_source(url: str, *, label: str, dest_root: Path) -> str:
+    """Safely download (or reuse cached) HTTPS presigned mission asset inside plugin_remote uploads."""
+    import hashlib
+    from urllib.parse import urlsplit
+    from ..core.http_client import download_https_binary_atomic
+
+    clean_url = str(url or "").strip()
+    parts = urlsplit(clean_url)
+    redacted = f"{parts.scheme}://{parts.netloc}{parts.path}" if parts.netloc else "<invalid-url>"
+    remote_dir = dest_root / "uploads" / "plugin_remote"
+    try:
+        reject_linked_path_components(dest_root, remote_dir, label=f"Plugin {label}")
+    except PathBoundaryError as exc:
+        raise HTTPException(status_code=403, detail=f"Unsafe remote {label} directory.") from exc
+    remote_dir.mkdir(parents=True, exist_ok=True)
+
+    raw_name = _sanitize_filename(Path(unquote(parts.path)).name if parts.path else "")
+    default_ext = ".tif" if label == "orthomosaic" else ".zip"
+    if Path(raw_name).suffix.lower() not in {".tif", ".tiff", ".btf", ".zip"}:
+        raw_name = ("mission_ortho" if label == "orthomosaic" else "mission_images") + default_ext
+
+    # Cache key strips transient presigned query strings so the same mission asset
+    # is downloaded once and reused across repeat detections.
+    canonical = f"{parts.scheme.lower()}://{parts.netloc.lower()}{parts.path}"
+    cache_key = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:20]
+    dest = remote_dir / f"{cache_key}_{raw_name}"
+
+    def _valid_cached(path: Path) -> bool:
+        try:
+            if is_link_or_reparse_point(path) or not path.is_file() or path.stat().st_size <= 0:
+                return False
+            with path.open("rb") as fp:
+                magic = fp.read(4)
+            if label == "orthomosaic":
+                return magic in (b"II*\x00", b"MM\x00*", b"II+\x00", b"MM\x00+") or magic[:2] == b"PK"
+            return magic[:2] == b"PK"
+        except OSError:
+            return False
+
+    for candidate in (dest, dest.with_suffix(".zip") if label == "orthomosaic" else dest):
+        if _valid_cached(candidate):
+            try:
+                os.utime(candidate, None)
+            except OSError:
+                pass
+            logging.getLogger(__name__).info("Reusing cached remote %s (%s)", label, candidate.name)
+            return str(candidate)
+
+    try:
+        max_bytes = max(1024 * 1024, int(os.getenv("HELIORISE_PLUGIN_REMOTE_MAX_BYTES", str(_DEFAULT_MAX_UPLOAD_BYTES))))
+    except ValueError:
+        max_bytes = _DEFAULT_MAX_UPLOAD_BYTES
+
+    try:
+        downloaded = download_https_binary_atomic(
+            clean_url,
+            dest,
+            allowed_hosts=_plugin_remote_allowed_hosts(),
+            timeout_seconds=600.0,
+            max_bytes=max_bytes,
+            resolve_dns=True,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=f"Rejected remote {label} URL ({redacted}): {exc}") from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=f"Unsafe remote {label} target.") from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Could not download remote {label} from {redacted}: {type(exc).__name__}",
+        ) from exc
+
+    if not downloaded.exists() or downloaded.stat().st_size == 0:
+        downloaded.unlink(missing_ok=True)
+        raise HTTPException(status_code=422, detail=f"Downloaded remote {label} file is empty.")
+    with downloaded.open("rb") as fp:
+        magic = fp.read(4)
+    if label == "orthomosaic":
+        if magic not in (b"II*\x00", b"MM\x00*", b"II+\x00", b"MM\x00+"):
+            if magic[:2] == b"PK":
+                renamed = downloaded.with_suffix(".zip")
+                downloaded.rename(renamed)
+                downloaded = renamed
+            else:
+                downloaded.unlink(missing_ok=True)
+                raise HTTPException(status_code=422, detail="Remote orthomosaic is not a TIFF or ZIP.")
+    elif magic[:2] != b"PK":
+        downloaded.unlink(missing_ok=True)
+        raise HTTPException(status_code=422, detail="Remote images archive is not a ZIP.")
+    return str(downloaded)
 
 
 def _resolve_and_validate_qgis_detect_request(
@@ -107,6 +207,17 @@ def _resolve_and_validate_qgis_detect_request(
 
     for label_res, val_res in (("orthomosaic", eff_ortho), ("images_zip", eff_raw)):
         if not val_res:
+            continue
+        if val_res.lower().startswith("https://"):
+            downloaded_local = _download_plugin_remote_https_source(
+                val_res,
+                label=label_res,
+                dest_root=(allowed_root or app_home),
+            )
+            if label_res == "orthomosaic":
+                eff_ortho = downloaded_local
+            else:
+                eff_raw = downloaded_local
             continue
         from ..object_storage import ObjectStorageError, parse_object_uri
         from ..auth import tenant_allows_storage_uri
@@ -436,6 +547,7 @@ def build_qgis_plugin_router(
                 "max_raw_image_markers": 4,
                 "geojson_formats": ["heliorise", "sensehawk"],
                 "sensehawk_paired_handoff": True,
+                "direct_https_sources": True,
                 "idempotent_submission": True,
                 "vlm_macro_scanner": True,
                 "calibrated_confidence": True,

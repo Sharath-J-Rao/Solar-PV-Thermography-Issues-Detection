@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import os
 import re
@@ -29,12 +30,26 @@ def choose_index(nvidia_smi_output: str | None) -> tuple[str, str]:
     return "cpu", f"NVIDIA driver CUDA {driver[0]}.{driver[1]} is too old for supported PyTorch {TORCH_VERSION} CUDA wheels; CUDA installation unavailable."
 
 
+def _driver_api_version() -> str | None:
+    # Query the installed CUDA driver when nvidia-smi omits its CUDA version.
+    try:
+        library = ctypes.WinDLL("nvcuda.dll") if os.name == "nt" else ctypes.CDLL("libcuda.so.1")
+        version = ctypes.c_int()
+        if library.cuInit(0) != 0 or library.cuDriverGetVersion(ctypes.byref(version)) != 0 or version.value <= 0:
+            return None
+        return f"CUDA Version: {version.value // 1000}.{(version.value % 1000) // 10}"
+    except (OSError, AttributeError):
+        return None
+
+
 def detect_driver() -> str | None:
     try:
         result = subprocess.run(["nvidia-smi"], capture_output=True, text=True, timeout=15, check=False)
     except (OSError, subprocess.TimeoutExpired):
-        return None
-    return result.stdout if result.returncode == 0 else None
+        return _driver_api_version()
+    if result.returncode == 0 and re.search(r'CUDA Version:\s*\d+\.\d+', result.stdout, re.IGNORECASE):
+        return result.stdout
+    return _driver_api_version()
 
 
 def install(channel: str, log_path: Path, *, vision_only: bool = False, allow_cpu: bool = False) -> int:
@@ -69,6 +84,7 @@ def install(channel: str, log_path: Path, *, vision_only: bool = False, allow_cp
         "filelock>=4.3,<5; python_version >= '3.11'",
         "sympy>=1.13.3", "setuptools>=77.0.3", "fsspec>=0.8.5",
         "jinja2>=3.1.6", "networkx>=2.5.1", "typing-extensions>=4.10.0",
+        "numpy<3", "Pillow",
         *(["--cache-dir", cache_dir] if cache_dir else []),
         "--index-url", "https://pypi.org/simple", "--no-input", "--log", str(log_path),
     ]
@@ -78,7 +94,7 @@ def install(channel: str, log_path: Path, *, vision_only: bool = False, allow_cp
     except ValueError:
         pip_timeout = 3600
     try:
-        code = 0 if vision_only else subprocess.run(dependencies, check=False, timeout=pip_timeout).returncode
+        code = subprocess.run(dependencies, check=False, timeout=pip_timeout).returncode
         return code or subprocess.run(command, check=False, timeout=pip_timeout).returncode
     except subprocess.TimeoutExpired as exc:
         print(f"PyTorch pip installation timed out after {pip_timeout}s: {exc}", file=sys.stderr)
@@ -113,6 +129,8 @@ def verify(channel: str) -> bool:
             raise ValueError("Invalid PyTorch probe response")
     except (OSError, subprocess.SubprocessError, ValueError, IndexError, KeyError, TypeError, AttributeError) as exc:
         print(f"PyTorch verification failed: {exc}", file=sys.stderr)
+        if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:
+            print(str(exc.stderr)[-4000:], file=sys.stderr)
         return False
     print(f"PyTorch {info['version']}; CUDA runtime={info['cuda']}; CUDA available={info['available']}")
     if info.get("vision", "").split("+", 1)[0] != VISION_VERSION:

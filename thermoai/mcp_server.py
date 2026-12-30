@@ -3129,6 +3129,9 @@ def create_mcp_server(
         include_needs_review: bool = False,
         project_id: str | None = None,
         scope_job_id: str | None = None,
+        local_yolo_dataset_path: str | None = None,
+        merge_reviewed_corpus: bool = False,
+        template: str | None = None,
     ) -> dict[str, Any]:
         """Prepare the VLM SFT dataset (3-panel strips + ShareGPT JSONL + LLaMA-Factory/Unsloth configs) for LoRA fine-tuning."""
         cfg = {
@@ -3138,6 +3141,10 @@ def create_mcp_server(
             "learning_rate": float(learning_rate),
             "quantization_bit": (str(quantization_bit).strip().lower() if str(quantization_bit).strip().lower() in {"none", "4", "8"} else "4"),
             "include_needs_review": bool(include_needs_review),
+            "positive_only": True,
+            "merge_reviewed_corpus": bool(merge_reviewed_corpus),
+            "template": _bounded_text(template, "template", maximum=64) if template else ("qwen2_vl" if "qwen2.5-vl" in str(base_model).lower() else "qwen3_vl"),
+            **({"local_yolo_dataset_path": _bounded_text(local_yolo_dataset_path, "local_yolo_dataset_path", maximum=4096)} if local_yolo_dataset_path else {}),
             **({"project_id": _safe_id(project_id, "project_id")} if project_id else {}),
             **({"scope_job_id": _safe_id(scope_job_id, "scope_job_id")} if scope_job_id else {}),
         }
@@ -3167,6 +3174,9 @@ def create_mcp_server(
         include_needs_review: bool = False,
         project_id: str | None = None,
         scope_job_id: str | None = None,
+        local_yolo_dataset_path: str | None = None,
+        merge_reviewed_corpus: bool = False,
+        template: str | None = None,
     ) -> dict[str, Any]:
         """Prepare SFT data and launch persistent Stage-2 Qwen3-VL LoRA/QLoRA fine-tuning with full hyperparameter & checkpoint-resume control."""
         q_str = str(quantization_bit or "4").strip().lower()
@@ -3188,6 +3198,10 @@ def create_mcp_server(
             "gradient_accumulation_steps": max(1, min(128, int(gradient_accumulation_steps))),
             "auto_merge_lora": bool(auto_merge_lora),
             "include_needs_review": bool(include_needs_review),
+            "positive_only": True,
+            "merge_reviewed_corpus": bool(merge_reviewed_corpus),
+            "template": _bounded_text(template, "template", maximum=64) if template else ("qwen2_vl" if "qwen2.5-vl" in str(base_model).lower() else "qwen3_vl"),
+            **({"local_yolo_dataset_path": _bounded_text(local_yolo_dataset_path, "local_yolo_dataset_path", maximum=4096)} if local_yolo_dataset_path else {}),
             **({"resume_from_checkpoint": _bounded_text(resume_from_checkpoint, "resume_from_checkpoint", maximum=1024)} if resume_from_checkpoint else {}),
             **({"project_id": _safe_id(project_id, "project_id")} if project_id else {}),
             **({"scope_job_id": _safe_id(scope_job_id, "scope_job_id")} if scope_job_id else {}),

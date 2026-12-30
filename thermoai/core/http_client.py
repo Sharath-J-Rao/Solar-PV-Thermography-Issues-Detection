@@ -86,16 +86,46 @@ class _AuditedHTTPSRedirectHandler(urllib.request.HTTPRedirectHandler):
         return redirected
 
 
+def _probe_https_range(opener: urllib.request.OpenerDirector, url: str, timeout_seconds: float) -> tuple[str, int, bool]:
+    """Probe Range support with a 1-byte GET (works on S3/GCS presigned GET URLs where HEAD may return 403)."""
+    import re
+
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "HelioRise/2.13.0.27", "Range": "bytes=0-0"},
+    )
+    try:
+        with opener.open(req, timeout=min(30.0, float(timeout_seconds))) as resp:
+            final_url = resp.geturl() or url
+            code = getattr(resp, "status", None) or resp.getcode()
+            if code == 206:
+                cr = str(resp.headers.get("Content-Range") or "")
+                m = re.search(r"bytes\s+\d+-\d+/(\d+)", cr, re.IGNORECASE)
+                if m:
+                    return final_url, int(m.group(1)), True
+            if code == 200:
+                cl = resp.headers.get("Content-Length")
+                total = int(cl) if cl and str(cl).isdigit() else 0
+                accepts = "bytes" in str(resp.headers.get("Accept-Ranges") or "").lower()
+                return final_url, total, accepts
+    except Exception:
+        logging.getLogger(__name__).debug("HTTPS Range probe failed; falling back to single stream.", exc_info=True)
+    return url, 0, False
+
+
 def download_https_binary_atomic(
     url: str,
     destination: Path,
     *,
-    allowed_hosts: Iterable[str],
+    allowed_hosts: Iterable[str] | None = None,
     timeout_seconds: float = 120.0,
     max_bytes: int = 256 * 1024 * 1024,
     resolve_dns: bool = True,
+    max_workers: int | None = None,
 ) -> Path:
-    """Download an HTTPS binary safely with redirect validation, byte ceiling, and atomic replace."""
+    """Download an HTTPS binary safely using parallel Range streams when supported, with redirect validation and atomic replace."""
+    from concurrent.futures import ThreadPoolExecutor
+    import time
     from ..filesystem import is_link_or_reparse_point
     from .filesystem import atomic_replace_with_retry
 
@@ -108,11 +138,81 @@ def download_https_binary_atomic(
     opener = urllib.request.build_opener(
         _AuditedHTTPSRedirectHandler(allowed_hosts=allowed_hosts, resolve_dns=resolve_dns)
     )
-    req = urllib.request.Request(safe_url, headers={"User-Agent": "HelioRise/2.13.0.21"})
+    if max_workers is None:
+        try:
+            max_workers = int(os.getenv("HELIORISE_REMOTE_DOWNLOAD_WORKERS", "16"))
+        except ValueError:
+            max_workers = 16
+    workers = max(1, min(48, int(max_workers)))
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-    written = 0
     try:
-        # F-07: Open the remote response first so network errors never create or leak a local file descriptor.
+        # Probe Range support so large S3/GCS presigned files download in parallel streams.
+        if workers > 1:
+            final_url, total_size, accepts_ranges = _probe_https_range(opener, safe_url, timeout_seconds)
+            if accepts_ranges and total_size >= 4 * 1024 * 1024:
+                if total_size > int(max_bytes):
+                    raise ValueError(f"Download exceeded safety ceiling ({max_bytes} bytes).")
+                validate_external_https_url(final_url, allowed_hosts=allowed_hosts, resolve_dns=resolve_dns)
+                seg_size = min(8 * 1024 * 1024, max(2 * 1024 * 1024, total_size // (workers * 2)))
+                ranges = [(start, min(start + seg_size - 1, total_size - 1)) for start in range(0, total_size, seg_size)]
+                active_workers = min(workers, len(ranges))
+                fd = os.open(str(tmp), flags, 0o600)
+                try:
+                    with os.fdopen(fd, "wb") as prealloc:
+                        prealloc.truncate(total_size)
+                except Exception:
+                    tmp.unlink(missing_ok=True)
+                    raise
+
+                def _fetch_segment(seg: tuple[int, int]) -> None:
+                    start, end = seg
+                    expected = end - start + 1
+                    seg_opener = urllib.request.build_opener(
+                        _AuditedHTTPSRedirectHandler(allowed_hosts=allowed_hosts, resolve_dns=resolve_dns)
+                    )
+                    last_err: Exception | None = None
+                    for attempt in range(3):
+                        seg_req = urllib.request.Request(
+                            final_url,
+                            headers={"User-Agent": "HelioRise/2.13.0.27", "Range": f"bytes={start}-{end}"},
+                        )
+                        written = 0
+                        try:
+                            with seg_opener.open(seg_req, timeout=float(timeout_seconds)) as resp:
+                                code = getattr(resp, "status", None) or resp.getcode()
+                                if code != 206:
+                                    raise RuntimeError(f"Range download returned HTTP {code}")
+                                with tmp.open("r+b") as out:
+                                    out.seek(start)
+                                    while True:
+                                        chunk = resp.read(256 * 1024)
+                                        if not chunk:
+                                            break
+                                        written += len(chunk)
+                                        if written > expected:
+                                            raise ValueError("Server returned more bytes than requested range.")
+                                        out.write(chunk)
+                                if written != expected:
+                                    raise RuntimeError(f"Short range read ({written}/{expected} bytes)")
+                                last_err = None
+                                return
+                        except Exception as exc:
+                            last_err = exc
+                            if attempt < 2:
+                                time.sleep(0.5 * (attempt + 1))
+                    if last_err is not None:
+                        raise last_err
+
+                if active_workers > 1:
+                    with ThreadPoolExecutor(max_workers=active_workers) as pool:
+                        list(pool.map(_fetch_segment, ranges))
+                else:
+                    _fetch_segment(ranges[0])
+                return atomic_replace_with_retry(tmp, dest)
+
+        # Fallback: single-stream validated download (for small files or non-Range origins).
+        req = urllib.request.Request(safe_url, headers={"User-Agent": "HelioRise/2.13.0.27"})
+        written = 0
         with opener.open(req, timeout=float(timeout_seconds)) as resp:
             fd = os.open(str(tmp), flags, 0o600)
             try:

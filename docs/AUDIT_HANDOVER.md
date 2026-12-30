@@ -1,3 +1,8 @@
+
+## v2.13.0.27 (cp0289) — VLM training and MCP
+
+Checkpoint 289: expose authenticated VLM preparation/start/learning insights via MCP; explicit local annotation path and positive-only, no reviewed merge by default; select matching Qwen template; CUDA driver API fallback and complete isolated torch/vision dependencies; preserve .26 security and QGIS changes. Live Qwen2.5-VL run initiated on original labels; no deployment or subtype accuracy claim.
+
 ## 2.13.0.21 - 2026-12-30 (cp0283)
 
 Checkpoint 283: four genuine mapped image markers and strict SenseHawk payload, Pix4D full camera block validation, expanded API manifest and evidence exports. QGIS 2.9.3 separately provides parallel mission loading, native API safeguards, review filters and guarded native submission. Synthetic and mocked acceptance only; live GPU/site and authenticated SenseHawk persistence remain unverified.

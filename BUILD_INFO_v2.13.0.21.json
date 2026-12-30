@@ -1,9 +1,0 @@
-{
-  "version": "2.13.0.21",
-  "checkpoint": "cp0283-qgis-contract-and-calibration",
-  "display_name": "HelioRise \u2014 Solar PV Thermography Workstation",
-  "package_scope": "Checkpoint 283: four genuine mapped image markers and strict SenseHawk payload, Pix4D full camera block validation, expanded API manifest and evidence exports. QGIS 2.9.3 separately provides parallel mission loading, native API safeguards, review filters and guarded native submission. Synthetic and mocked acceptance only; live GPU/site and authenticated SenseHawk persistence remain unverified.",
-  "built_utc": "2026-12-30T03:07:52.148478+00:00",
-  "parent_archive": "HelioRise_v2.13.0.20_cp0282.zip",
-  "parent_sha256": "f0fbbebb150bdc2951167d27409ee7add105a86e475698a80c5e9c7f0df6f222"
-}
