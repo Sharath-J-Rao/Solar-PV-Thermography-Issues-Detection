@@ -68,6 +68,9 @@ A FastAPI backend, a browser UI (**HelioRise**), isolated inference and training
 - Filter by status, class, confidence or text; confirm, reject, reclassify and rotate boxes; inspect native-resolution tiles.
 - **Module association** shows which physical panel failed.
 - **Linked VLM review** inspects a 20%-padded crop of the selected issue (e.g. Qwen3-VL via Ollama) with optional IEC TS 62446-3 and site-rule context, and only suggests.
+- **VLM pattern review:** type a keep/reject rule, review detections 16 at a time and approve only verified exclusions. Excluded boxes stay recoverable and are not used as training negatives.
+- **Multi-scan reconciliation:** compare a run with a previous scan's vectors, with a choice of retention policy (off by default).
+- **Calibrated confidence:** scored batches produce per-class accuracy reports, training repeat boosts and a calibrated confidence in GeoJSON exports.
 
 </td>
 <td width="50%" valign="top">
@@ -77,6 +80,8 @@ A FastAPI backend, a browser UI (**HelioRise**), isolated inference and training
 - **Hybrid missed-defect pipeline:** high-confidence pass, low-confidence pass with radiometric delta-T and row-profile scanning (string hot, short circuit, tracker, combiner box).
 - **3-2-1 multi-frame triangulation:** 3+ overlapping frames confirm a defect, 2 flag it for QA, single sightings are re-examined rather than dropped.
 - **Missed-detection diagnostics** explain why a defect was missed and whether it is visible in the raw frame.
+- **VLM Macro Scanner:** a time-budgeted search for string, tracker, table and combiner-box faults.
+- **VLM Micro Scanner:** screens native-resolution tiles for missed module-level issues. Enable it in Modules & Connectors; it will not run while training is queued or active, and every proposal needs approval.
 - **Optional YOLOE-26 Pass 2:** a full-orthomosaic sweep with thermal **visual prompts** (never text prompts), selected from delta-T-aware exemplars and filtered by layout-agnostic false-positive gates. It is lazy-loaded, so it uses no RAM or VRAM when disabled.
 - **Raw-class provenance:** the detector's original class is recorded before consolidation, so reviewers and the VLM can see what YOLO actually predicted.
 
@@ -86,6 +91,8 @@ A FastAPI backend, a browser UI (**HelioRise**), isolated inference and training
 - **Plug-and-play connectors:** a lazy-loaded registry with circuit-breaker isolation, persistence and webhooks lets optional modules be switched on without touching the core pipeline.
 - **Project maintenance:** authenticated, project-root-only file operations shared by the REST API and MCP.
 - **Exports:** GeoJSON, KML, annotated image ZIPs and project JSON/CSV reports.
+- **QGIS / plugin API:** manifest, upload, detect, review hand-back and GeoJSON endpoints under `/api/v1/plugin/`, with SenseHawk-format handoff. The QGIS plugin itself is distributed separately.
+- **Resume interrupted runs:** re-queue interrupted, failed or cancelled jobs; batch folders skip completed sites.
 
 </td>
 </tr>
@@ -182,6 +189,7 @@ The CI build bundles inference, raster, image, vector and MCP support; YOLO trai
 | [TRAINING_PERFORMANCE_DIAGNOSTICS.md](TRAINING_PERFORMANCE_DIAGNOSTICS.md) | GPU/CPU tuning and diagnostics |
 | [docs/MCP_COPILOT.md](docs/MCP_COPILOT.md) | MCP server and Co-Pilot setup |
 | [docs/VLM_REVIEW.md](docs/VLM_REVIEW.md) | Linked VLM pattern review workflow |
+| [docs/CP0290_VLM_MICRO_VALIDATION.md](docs/CP0290_VLM_MICRO_VALIDATION.md) | Micro Scanner test coverage and pending checks |
 | [docs/CLOUD_HOSTING_QUICKSTART.md](docs/CLOUD_HOSTING_QUICKSTART.md) | Cloud hosting quickstart |
 | [docs/DETACHED_INFERENCE_DEPLOYMENT.md](docs/DETACHED_INFERENCE_DEPLOYMENT.md) | Detached inference worker deployment |
 | [docs/MULTIBAND_ONNX.md](docs/MULTIBAND_ONNX.md) | Multi-band ONNX raster input |
@@ -196,6 +204,8 @@ The CI build bundles inference, raster, image, vector and MCP support; YOLO trai
 - Historical audits and per-increment logs under `docs/history/` are kept for traceability and are superseded by the current source and top-level docs.
 
 > [!NOTE]
+> The VLM Micro Scanner is tested with a simulated provider; live model inference is still pending.
+>
 > This is an audit build. See [validation status](STATUS.md) and the [audit handover](docs/AUDIT_HANDOVER.md) for verification coverage and remaining hardware checks.
 
 ---
@@ -205,7 +215,3 @@ The CI build bundles inference, raster, image, vector and MCP support; YOLO trai
 **Built with ☀️ by [Sharath J Rao](https://github.com/Sharath-J-Rao)** · v2.13.0.28
 
 </div>
-
-
-### VLM pattern review (cp0270)
-Open a completed run in Review, open VLM Review, type your keep/reject rule, click Review keep/reject pattern (16 at a time), and approve only verified exclusions. Repeat for subsequent pages. Excluded detections remain recoverable; pattern filtering does not label false positives for training. Serve and configure the actual fine-tuned candidate locally before full held-out evaluation and promotion.
