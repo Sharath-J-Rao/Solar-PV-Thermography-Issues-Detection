@@ -394,6 +394,7 @@ def run_preflight(app_root: str | Path, app_home: str | Path, *, create_director
     imports = {
         "fastapi": "fastapi", "uvicorn": "uvicorn", "yaml": "PyYAML",
         "numpy": "numpy", "shapely": "shapely", "pyproj": "pyproj",
+        "defusedxml.ElementTree": "defusedxml",  # XMP and calibration must use the hardened XML parser.
         "rasterio": "rasterio", "PIL": "Pillow", "cv2": "opencv-python-headless",
         "onnxruntime": "onnxruntime",
     }

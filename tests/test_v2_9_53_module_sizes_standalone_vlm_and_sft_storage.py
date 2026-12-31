@@ -133,6 +133,7 @@ def test_persistent_vlm_sft_packages_folder_and_folder_map_entry(tmp_path: Path)
 
 
 def test_standalone_vlm_separation_ollama_400_fallback_and_memory_teaching(tmp_path: Path, monkeypatch) -> None:
+    import socket
     import thermoai.ai_provider as ap
     from thermoai.auth import required_role_for_request
     from thermoai.hybrid_pipeline import HybridRAGStore
@@ -162,6 +163,8 @@ def test_standalone_vlm_separation_ollama_400_fallback_and_memory_teaching(tmp_p
         def __init__(self, val: str = ""): self.val = val
         def get(self) -> str: return self.val
 
+    # Give the mocked public provider a public address without depending on external DNS.
+    monkeypatch.setattr(socket, "getaddrinfo", lambda host, *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("104.18.7.192", 443))] if host == "api.openai.com" else [])
     # 1. Configure ONLY AI Co-Pilot -> VLM Review MUST remain unconfigured (strict separation!)
     settings.update({"AI_COPILOT": {"Provider": "openai", "Model": "gpt-4o-mini"}})
     ap.configure_fallback(settings, _MemSecret("sk-copilot-only"), _MemSecret(""))

@@ -384,6 +384,7 @@ COPILOT_ACTIONS = {
     "resume_job", "reclassify_detection", "batch_reclassify_detections",
     "review_detection", "batch_review_detections",
     "save_visual_pattern", "remove_detection", "add_detection",
+    "start_vlm_candidate_evaluation",
 }
 
 
@@ -1695,6 +1696,15 @@ class SolarPVMCPService:
         """Return the durable managed evaluation report or current sample progress."""
         payload = self.client.request("GET", f"/api/v1/train/vlm/evaluate-managed/{_safe_id(job_id, 'job_id')}", tool="get_vlm_candidate_evaluation")
         return _sanitize_mcp_value(payload) if isinstance(payload, dict) else {}
+
+    def scan_micro_anomalies(self, job_id: str, *, confirmed: bool) -> dict[str, Any]:
+        """Request the bounded fast micro scan; proposals remain subject to review."""
+        if confirmed is not True:
+            raise PermissionError("Micro scan requires confirmation.")
+        payload = {"job_id": _safe_id(job_id, "job_id"), "mode": "fast"}
+        result = self.client.request("POST", "/api/v1/vlm/scan-micro", payload=payload,
+                                     tool="scan_micro_anomalies", sensitive=True, timeout=120.0)
+        return _sanitize_mcp_value(result) if isinstance(result, dict) else {}
 
     def get_vlm_learning_insights(self) -> dict[str, Any]:
         """Execute get vlm learning insights on ``SolarPVMCPService``."""
@@ -3337,6 +3347,15 @@ def create_mcp_server(
     async def solarpv_get_vlm_candidate_evaluation(job_id: str) -> dict[str, Any]:
         """Poll a managed evaluation and retrieve real per-class and unseen-site metrics once finished."""
         return await asyncio.to_thread(service.get_vlm_candidate_evaluation, _safe_id(job_id, "job_id"))
+
+    @server.tool()
+    async def solarpv_scan_micro_anomalies(ctx: Context, job_id: str) -> dict[str, Any]:
+        """Recover missed single-module anomalies from a completed inference job; returns review proposals."""
+        job = _safe_id(job_id, "job_id")
+        if not await _approved(ctx, f"Run the VLM Micro Scanner for {job}?", tool="scan_micro_anomalies", resource_id=job):
+            _record_declined("scan_micro_anomalies", job)
+            return {"status": "cancelled"}
+        return await asyncio.to_thread(service.scan_micro_anomalies, job, confirmed=True)
 
     @server.tool()
     async def solarpv_get_training_status(kind: str = "auto", job_id: str | None = None) -> dict[str, Any]:

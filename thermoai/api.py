@@ -2039,6 +2039,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             else:
                 system = {"role": "system", "content": (
                     "You are HelioRise AI Advisor. Use tools for real app state, standard and sequential training metrics (list_training_runs, get_training_metrics, get_live_training_metrics), concrete 24GB-VRAM run-settings recommendations (recommend_training_settings), and actions; never claim an action happened "
+                    "Use get_vlm_status for actual VLM training progress and candidate accuracy. Start a held-out candidate evaluation only with start_vlm_candidate_evaluation after operator approval. "
                     "unless its tool result confirms it. Read-only tools execute immediately. For every state-changing "
                     "tool, HelioRise asks the operator to confirm before execution. Never invent IDs, paths, classes, "
                     "or results. Valid settings sections are TRAINING, DETECTION, AI_COPILOT, VLM, GENERAL, PATHS, and UI; "
@@ -2226,6 +2227,15 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
 
     def execute_copilot_read(name: str, arguments: dict[str, Any], *, default_vlm_needs_review: bool = False) -> Any:
         from .ai_copilot import resolve_setting_key, resolve_setting_section, sanitize_settings_section_values
+        if name == "get_vlm_status":
+            if deploy_mode == "hosted":
+                raise ValueError("VLM runtime status is available only on the desktop host.")
+            state = vlm_training_manager.get_status()
+            # Limit model-visible telemetry to explicit, non-secret fields.
+            result = {key: state.get(key) for key in ("job_id", "kind", "status", "sample_count", "evaluation_progress", "started_at", "finished_at")}
+            result["candidates"] = [{key: row.get(key) for key in ("job_id", "heldout_eval_count", "deployment_status", "evaluation_passed", "overall_classification_accuracy")} for row in (state.get("deployment") or {}).get("candidates", []) if isinstance(row, dict)]
+            result["workspaces"] = [row.get("name") for row in (state.get("readiness") or {}).get("saved_vlm_workspaces", []) if isinstance(row, dict)]
+            return result
         has_secret = bool(ai_secret is not None and ai_secret.has_value())
         if name == "list_settings":
             raw_sec = str(arguments.get("section") or "").strip()
@@ -2616,6 +2626,11 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         return labels.get(name, "Approve HelioRise action") + suffix + ": " + json.dumps(arguments, ensure_ascii=False)[:1200]
 
     def execute_copilot_action(name: str, arguments: dict[str, Any], *, conversation_id: str | None = None) -> Any:
+        if name == "start_vlm_candidate_evaluation":
+            if deploy_mode == "hosted" or inference_only_mode:
+                raise ValueError("Candidate evaluation requires the desktop training runtime.")
+            from .vlm_candidate_runtime import start_candidate_evaluation
+            return start_candidate_evaluation(vlm_training_manager, str(arguments.get("workspace_name") or ""), float(arguments.get("min_accuracy", 0.75)))
         if inference_only_mode and name in {"start_training", "train_from_make_data_job", "start_make_data", "start_batch_make_data", "start_make_data_folder"}:
             raise ValueError("Training disabled in inference-only deployment.")
         from .ai_copilot import resolve_setting_key, resolve_setting_section, sanitize_settings_section_values

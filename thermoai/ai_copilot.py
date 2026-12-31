@@ -194,8 +194,13 @@ TOOLS = [
 ]
 
 TOOLS.append(_tool("audit_folder_labels_for_ground", "Inspect YOLO-OBB labels in a dataset folder (using VLM vision crops + thermal boundary checks) to flag any boxes covering bare ground or inter-row soil.", {"root": {"type": "string", "minLength": 1, "maxLength": 4096}, "max_images": {"type": "integer", "minimum": 1, "maximum": 120}}, ["root"]))
+TOOLS.extend([
+    _tool("get_vlm_status", "Read current VLM training, evaluation progress, and candidate acceptance metrics (desktop only).", {}, []),
+    _tool("start_vlm_candidate_evaluation", "Evaluate a saved local fine-tuned VLM on all held-out samples; requires approval. Does not promote weights.",
+          {"workspace_name": {"type": "string", "maxLength": 160}, "min_accuracy": {"type": "number", "minimum": 0.5, "maximum": 1.0}}, ["workspace_name"]),
+])
 READ_ONLY_TOOLS = {
-    "list_training_runs", "get_training_metrics", "get_live_training_metrics", "recommend_training_settings","audit_folder_labels_for_ground", "list_jobs", "get_job", "list_settings", "get_setting", "list_detections", "analyze_detection_patterns", "list_visual_patterns"}
+    "list_training_runs", "get_training_metrics", "get_live_training_metrics", "recommend_training_settings","audit_folder_labels_for_ground", "list_jobs", "get_job", "list_settings", "get_setting", "list_detections", "analyze_detection_patterns", "list_visual_patterns", "get_vlm_status"}
 _PENDING: dict[str, tuple[float, str, dict[str, Any]]] = {}
 _PENDING_LOCK = threading.Lock()
 

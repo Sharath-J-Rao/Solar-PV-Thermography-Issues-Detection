@@ -755,6 +755,10 @@ def embedded_photo_pose(path: str | Path, target_crs: str) -> CameraPose | None:
         transformer = _cached_transformer("EPSG:4326", destination.to_string())
         x, y = transformer.transform(longitude, latitude, errcheck=True)
         return CameraPose(image.name, float(x), float(y), altitude, destination.to_string(), yaw, pitch, roll, None, off_nadir)
+    except ImportError as exc:
+        # A broken runtime must be distinguishable from an image with no GPS metadata.
+        logging.getLogger(__name__).error("Embedded photo pose dependency unavailable; repair HelioRise runtime: %s", exc)
+        return None
     except Exception:
         logging.getLogger(__name__).debug("Embedded photo pose lookup skipped for %s", image, exc_info=True)
         return None

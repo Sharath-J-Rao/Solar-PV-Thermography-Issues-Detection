@@ -30,6 +30,19 @@ REMOTE_TOOLS = frozenset({
     'solarpv_get_system_logs', 'solarpv_get_training_log', 'solarpv_get_worker_logs',
     'solarpv_list_vlm_rag_rules', 'solarpv_save_vlm_rag_rule', 'solarpv_delete_vlm_rag_rule',
     'solarpv_list_training_feedback', 'solarpv_clear_training_feedback',
+    # Explicitly expose registered, approval-gated workflow tools to remote clients.
+    'solarpv_get_vlm_candidate_evaluation', 'solarpv_start_vlm_candidate_evaluation',
+    'solarpv_get_vlm_training_status', 'solarpv_cancel_vlm_training',
+    'solarpv_prepare_vlm_dataset', 'solarpv_build_vlm_ollama_model',
+    'solarpv_get_active_batch_folder_job', 'solarpv_get_batch_folder_job_status',
+    'solarpv_cancel_batch_folder_job', 'solarpv_detect_from_training_job',
+    'solarpv_get_missed_diagnostics_log', 'solarpv_analyze_review_crops',
+    'solarpv_list_visual_patterns', 'solarpv_save_visual_pattern',
+    'solarpv_bulk_review_detections', 'solarpv_reclassify_detection',
+    'solarpv_batch_reclassify_detections', 'solarpv_add_detection', 'solarpv_remove_detection',
+    'solarpv_ai_training_recommendation', 'solarpv_start_ai_recommended_training',
+    'solarpv_compare_ai_experiments', 'solarpv_apply_settings_preset',
+    'solarpv_scan_micro_anomalies',
 })
 
 

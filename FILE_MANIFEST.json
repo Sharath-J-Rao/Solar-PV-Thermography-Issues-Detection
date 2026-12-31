@@ -6,7 +6,7 @@
   "excluded": [
     "FILE_MANIFEST.json"
   ],
-  "generated_utc": "2026-12-30T19:30:33.485729+00:00",
+  "generated_utc": "2026-12-31T01:13:30.548793+00:00",
   "files": [
     {
       "path": ".dockerignore",
@@ -332,6 +332,11 @@
       "path": "docs/CP0290_VLM_MICRO_VALIDATION.md",
       "size": 383,
       "sha256": "e176a70821b84d3b254615b2b3478a1c05e06c11e17db61fb2da9993a82ae2f3"
+    },
+    {
+      "path": "docs/CP0292_ASSISTANT_ACCESS_HOTFIX.md",
+      "size": 1027,
+      "sha256": "510be858dfc3c36ff30ba64db164329c959415d6ef04bdcd0f15796ab59e0d7b"
     },
     {
       "path": "docs/DATASET_INDEX.md",
@@ -2365,8 +2370,8 @@
     },
     {
       "path": "tests/test_cp0289_vlm_mcp_cuda.py",
-      "size": 2051,
-      "sha256": "e52a09002ee1d32f84930523a7612504a7b36fcce9f7236b44505e5d9421902f"
+      "size": 3473,
+      "sha256": "beabd399d63ad666a5b0b77bf7a108dfb941fb27a802e8d0a75c775bd3040711"
     },
     {
       "path": "tests/test_cp0290_vlm_micro_scanner.py",
@@ -2385,8 +2390,8 @@
     },
     {
       "path": "tests/test_deployment_preflight.py",
-      "size": 1000,
-      "sha256": "cc487aa86a03c78c471f8a107fffcb68897df9d2bc55c9426c1762cc98c75b0f"
+      "size": 1235,
+      "sha256": "425d2a310c33e75d7dd9fb28199089512cd3ad191f571bd30eb631171b85ebad"
     },
     {
       "path": "tests/test_detection_review_ui.py",
@@ -2530,8 +2535,8 @@
     },
     {
       "path": "tests/test_mcp_server.py",
-      "size": 25233,
-      "sha256": "9c857a49ee4b46f90d855d44ae74f4d2f8379df175c221aec4b6e335fa8e30d6"
+      "size": 25371,
+      "sha256": "2bdd5232b945e5009b5fc0c6ae32006fc1c7d90dd416d8093a1543efa8f7aae6"
     },
     {
       "path": "tests/test_module_type_inference.py",
@@ -2890,8 +2895,8 @@
     },
     {
       "path": "tests/test_v2_9_53_module_sizes_standalone_vlm_and_sft_storage.py",
-      "size": 14557,
-      "sha256": "33b018c8525a87f86c7efa6945c72fb3e2d1bd54e3e66db765039390f7c5f774"
+      "size": 14851,
+      "sha256": "c3f623e0c526d7a589c2f6bae7185b7dadea6f53c65e15a841e92d7fb325cc29"
     },
     {
       "path": "tests/test_v2_9_54_thinfilm_cell_hot_pid_guard_and_cycle11_audit.py",
@@ -3635,8 +3640,8 @@
     },
     {
       "path": "thermoai/ai_copilot.py",
-      "size": 46309,
-      "sha256": "9e8f33884af3c60bfccfee73f82c72d816cdf3e50dc6bf86ec005b17b577b748"
+      "size": 46794,
+      "sha256": "96a57961ce9ec7521638572a40594b8a2213412711b24cb8370b42cd191f58bf"
     },
     {
       "path": "thermoai/ai_provider.py",
@@ -3655,8 +3660,8 @@
     },
     {
       "path": "thermoai/api.py",
-      "size": 363307,
-      "sha256": "f2d1190f78f735250c553a89a80fe41a997fe8afcfdd9d65b574490fb5957614"
+      "size": 364865,
+      "sha256": "0e2257c77eb9b8460881cd5235d421571039f565a974350961f592be645b0702"
     },
     {
       "path": "thermoai/auth.py",
@@ -3805,8 +3810,8 @@
     },
     {
       "path": "thermoai/deployment.py",
-      "size": 36617,
-      "sha256": "93be265bd6a32cb989fe00a59feaeed365759f6ffce46cebe5d1e9457a30e70d"
+      "size": 36722,
+      "sha256": "ec164ba35332405e63e293ab374ba88d33ed9e228b88ec079c5c99c4460b103f"
     },
     {
       "path": "thermoai/detection_metrics.py",
@@ -3960,8 +3965,8 @@
     },
     {
       "path": "thermoai/embedded_mcp.py",
-      "size": 5854,
-      "sha256": "94c0171d1ad4bb0739b3392c8e89ca3d55952c56ccfc144b3dc28c0a697dca30"
+      "size": 6818,
+      "sha256": "de2dfb01fb1381bc6c80fb2b3873ef6f64ba3980f4a4008dfc49ae5aa624dea3"
     },
     {
       "path": "thermoai/export.py",
@@ -4110,8 +4115,8 @@
     },
     {
       "path": "thermoai/mcp_server.py",
-      "size": 224627,
-      "sha256": "aacee69944df14c7e4f86b1f0a48342f500b6a3b23383ee3965bfa029811f9bd"
+      "size": 225877,
+      "sha256": "3ce4b253255c852a6385af406fe17a23379f49f8acea2acdbabab8936a863c36"
     },
     {
       "path": "thermoai/mcp_vlm_eval.py",
@@ -4180,8 +4185,8 @@
     },
     {
       "path": "thermoai/plugins/raw_frame_registration.py",
-      "size": 116474,
-      "sha256": "bd55a05d95af7421ed9244e43acdf9cd4634feff0a6426384ad1da58a8cf6c31"
+      "size": 116739,
+      "sha256": "4d938c3b558761370fe7af824652aa03e3d7e97716924aa783486a3d11369eaa"
     },
     {
       "path": "thermoai/plugins/sharpness.py",
