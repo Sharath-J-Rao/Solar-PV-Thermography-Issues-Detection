@@ -90,6 +90,9 @@ def collect_gpu_status(*, store: Any | None = None) -> dict[str, Any]:
     except (OSError, subprocess.SubprocessError):
         logger.debug("nvidia-smi unavailable in current environment")
 
+    from .gpu_process_status import collect_gpu_processes
+    info["gpu_process_status"] = collect_gpu_processes()
+
     if store is not None:
         try:
             if hasattr(store, "list_active_jobs"):
