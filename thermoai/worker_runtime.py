@@ -40,6 +40,10 @@ def create_inference_runtime(database_path: str | Path) -> Any:
     configure_app_logging(app_home)
     store = SQLiteStore(resolved_database)
     settings = SettingsStore(app_home / "user_settings.json")
+    # Detached workers must load the same persisted VLM provider and encrypted credentials as the API.
+    from .ai_provider import configure_fallback
+    from .secret_store import SecretStore
+    configure_fallback(settings, SecretStore(app_home), SecretStore(app_home, name="vlm_api_key"))
     adapter_cache = InferenceAdapterCache()
     detection_lock = threading.Lock()
     runner = InferenceJobRunner(

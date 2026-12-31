@@ -3139,6 +3139,16 @@ def create_mcp_server(
         ), keepalive_label="start_batch_folder_detection")
 
     @server.tool()
+    async def solarpv_resume_batch_folder_job(ctx: Context, batch_id: str) -> dict[str, Any]:
+        """Resume the exact persisted batch; retain completed sites and requeue only unfinished sites."""
+        safe_bid = _safe_id(batch_id, "batch_id")
+        if not await _approved(ctx, f"Resume unfinished sites from Batch Folder job {safe_bid}?", tool="resume_batch_folder_job", resource_id=safe_bid):
+            _record_declined("resume_batch_folder_job", safe_bid)
+            return {"status": "cancelled"}
+        result = await asyncio.to_thread(service.client.request, "POST", f"/api/v1/detect/batch-folder-job/{safe_bid}/resume", payload={}, tool="resume_batch_folder_job", resource_id=safe_bid, sensitive=True)
+        return _sanitize_mcp_value(result) if isinstance(result, dict) else {}
+
+    @server.tool()
     async def solarpv_cancel_batch_folder_job(
         ctx: Context, batch_id: str, mode: str = "after_current",
     ) -> dict[str, Any]:
