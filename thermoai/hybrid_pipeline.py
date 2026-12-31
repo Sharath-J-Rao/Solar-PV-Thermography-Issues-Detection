@@ -721,7 +721,7 @@ def export_vlm_sft_and_rag_package(
     taxonomy = sorted(canonical_class_entries(), key=lambda c: int(c["model_index"]))
     by_idx = {int(c["model_index"]): c for c in taxonomy}
 
-    from .vlm_corpus_collector import resolve_local_site_and_scan_identity, build_site_level_vlm_splits
+    from .vlm_corpus_collector import resolve_local_site_and_scan_identity, build_site_level_vlm_splits, resolve_vlm_label
     jobs_to_scan: list[dict[str, Any]] = []
     if job_id:
         j = store.get_job(job_id)
@@ -790,7 +790,7 @@ def export_vlm_sft_and_rag_package(
                 ident = resolve_local_site_and_scan_identity(asset_path=ap, site_name=(job_rec.get("request") or {}).get("site_name"),
                     project_id=project_id, module_type=row.get("module_technology") or mod_type)
                 # Same scan/geometry/class can originate from repeated inference jobs with different IDs.
-                observation = json.dumps([int(row.get("class_index", row.get("model_index", 0))), [[round(float(v), 3) for v in pt[:2]] for pt in poly]], separators=(",", ":"))
+                observation = json.dumps([resolve_vlm_label(row, by_idx), [[round(float(v), 3) for v in pt[:2]] for pt in poly]], separators=(",", ":"))
                 key = (ident["site_id"], ident["scan_id"], observation)
                 if positive_only and key in seen_samples:
                     continue
@@ -812,18 +812,8 @@ def export_vlm_sft_and_rag_package(
                 zf.writestr(img_rel, jpeg_bytes)
 
                 yolo_cons_idx = int(row.get("model_index", row.get("class_index", 0)))
-                raw_orig_idx = row.get("raw_yolo_class_index")
-                if (
-                    positive_only
-                    and not bool(row.get("edited"))
-                    and not bool(row.get("vlm_changed"))
-                    and isinstance(raw_orig_idx, int)
-                    and not isinstance(raw_orig_idx, bool)
-                    and int(raw_orig_idx) in by_idx
-                ):
-                    c_idx = int(raw_orig_idx)
-                else:
-                    c_idx = yolo_cons_idx
+                # Preserve the annotated detailed class only in the VLM dataset.
+                c_idx = resolve_vlm_label(row, by_idx) if positive_only else yolo_cons_idx
                 raw_c_info = by_idx.get(c_idx, {"name": f"class_{c_idx}", "display_name": f"Class {c_idx}", "class_id": c_idx})
                 c_info = {**raw_c_info, "display_name": inference_display_name(raw_c_info)}
                 dt_c = row.get("delta_t_c")

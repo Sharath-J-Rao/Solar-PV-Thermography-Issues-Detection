@@ -12,7 +12,7 @@ pause
 exit /b %LAUNCH_EXIT%
 :installer_locked
 set "SOLARPV_INSTALL_LOCK_HELD="
-title Install HelioRise VLM LoRA Components v2.13.0.30
-set "APP_VERSION=2.13.0.30"
+title Install HelioRise VLM LoRA Components v2.13.0.31
+set "APP_VERSION=2.13.0.31"
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0Install_Component.ps1" -Component "VlmLora" -SourceRoot "%~dp0." -AppVersion "%APP_VERSION%" -SkipLock
 exit /b %errorlevel%

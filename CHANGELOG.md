@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.13.0.31] - cp0293 dual batch and quick VLM training
+
+- Preserve original annotated classes for VLM positives; collect after GeoJSON grading.
+- Add one-click 50-step QLoRA quick run without automatic merge.
+- See docs/CP0293_VLM_DUAL_BATCH_QUICK_TRAIN.md for validation and remaining work.
+
 ## [2.13.0.30] - cp0292 managed VLM evaluation
 
 - Managed local Qwen LoRA held-out evaluation: confirmation-gated MCP and API, private loopback BF16 runtime, durable accelerator reservation, live progress, cancellation and cleanup without replacing production VLM settings.

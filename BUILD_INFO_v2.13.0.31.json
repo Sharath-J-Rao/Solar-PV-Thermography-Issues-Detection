@@ -1,0 +1,8 @@
+{
+  "version": "2.13.0.31",
+  "checkpoint": "cp0293-vlm-dual-batch-quick-train",
+  "display_name": "HelioRise \u2014 Solar PV Thermography Workstation",
+  "package_scope": "Batch VLM original class preservation and one-click quick training; 11 targeted tests and JavaScript syntax passed. Live runtime pending restart.",
+  "built_utc": "2026-12-31T02:02:49.899238+00:00",
+  "parent_archive": "HelioRise_v2.13.0.30_cp0292.zip"
+}

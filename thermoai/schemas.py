@@ -520,6 +520,7 @@ class VLMTrainConfigRequest(BaseModel):
     auto_merge_lora: bool = True
     output_dir: str | None = Field(default=None, max_length=1024)
     resume_from_checkpoint: str | None = Field(default=None, max_length=1024)
+    quick_train: bool = False
 
 
 class VLMOllamaBuildRequest(BaseModel):

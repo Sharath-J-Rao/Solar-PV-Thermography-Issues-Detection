@@ -21697,7 +21697,7 @@ function DetectPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 											onChange: setBatchAutoAddMissed
 										}),
 										import_jsx_runtime.jsx(SwitchRow, {
-											label: "Send ONLY imported GeoJSON issues to Review & training (retire raw AI boxes)",
+											label: "Use original GeoJSON reference issues for VLM learning (YOLO labels can remain consolidated)",
 											checked: batchGeojsonOnly,
 											onChange: setBatchGeojsonOnly
 										}),
@@ -29289,10 +29289,11 @@ function VlmFinetuneView({ vlmStatus, activeJobId, scopeJobOnly, setScopeJobOnly
 		};
 	}
 
-	async function handleStart(resume = false) {
+	async function handleStart(resume = false, quick = false) {
 		setBusy(true);
 		try {
-			const res = resume ? await post("/api/v1/train/vlm/resume", {}) : await post("/api/v1/train/vlm/start", buildConfigPayload());
+			const quickConfig = { scope_job_id: null, include_needs_review: false, positive_only: true, merge_reviewed_corpus: true, base_model: "Qwen/Qwen2.5-VL-7B-Instruct", template: "qwen2_vl", lora_backend: "llamafactory", finetuning_type: "lora", quantization_bit: "4", precision: "bf16", lora_rank: 16, lora_alpha: 32, freeze_vision_tower: true, freeze_multi_modal_projector: true, learning_rate: 0.00005, num_train_epochs: 1, per_device_train_batch_size: 1, gradient_accumulation_steps: 4, cutoff_len: 2048, image_max_pixels: 262144, val_size: 0.1, auto_merge_lora: false, quick_train: true };
+			const res = resume ? await post("/api/v1/train/vlm/resume", {}) : await post("/api/v1/train/vlm/start", quick ? quickConfig : buildConfigPayload());
 			notify(res?.message || "VLM LoRA training started.", "ok");
 			void onRefresh();
 		} catch (err) {
@@ -29321,7 +29322,7 @@ function VlmFinetuneView({ vlmStatus, activeJobId, scopeJobOnly, setScopeJobOnly
 					jsxs("div", {
 						children: [
 							h("h1", { className: "text-xl font-semibold tracking-tight text-[var(--text-primary)]", children: "Fine-Tune VLM (LoRA / QLoRA — /api/v1/train/vlm/start)" }),
-							h("p", { className: "mt-1 text-[13px] text-[var(--text-muted)]", children: "All 24 VLMTrainConfigRequest parameters wired directly to VLMTrainingManager." })
+							h("p", { className: "mt-1 text-[13px] text-[var(--text-muted)]", children: "Quick Train uses reviewed batch examples, automatic settings and a 50-step training budget. Advanced training is available below." })
 						]
 					}),
 					jsxs("div", {
@@ -29330,7 +29331,8 @@ function VlmFinetuneView({ vlmStatus, activeJobId, scopeJobOnly, setScopeJobOnly
 							h("span", { className: "rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] px-2.5 py-1 font-mono text-xs", children: `Status: ${jobState}` }),
 							isRunning
 								? jsxs(Button, { variant: "danger", size: "sm", onClick: () => void handleCancel(), children: [h(Square, { className: "h-3.5 w-3.5" }), "Cancel Run"] })
-								: jsxs(Button, { variant: "primary", size: "sm", disabled: busy, onClick: () => void handleStart(), children: [h(Play, { className: "h-3.5 w-3.5" }), busy ? "Starting…" : "TRAIN VLM (LoRA / QLoRA)"] }),
+								: jsxs(Button, { variant: "primary", size: "sm", disabled: busy, onClick: () => void handleStart(false, true), children: [h(Play, { className: "h-3.5 w-3.5" }), busy ? "Starting..." : "Quick Train VLM"] }),
+							!isRunning && h(Button, { variant: "outline", size: "sm", disabled: busy, onClick: () => void handleStart(), children: "Advanced training" }),
 							!isRunning && ["interrupted", "cancelled", "failed", "detached"].includes(jobState) ? h(Button, { variant: "secondary", size: "sm", disabled: busy, onClick: () => void handleStart(true), children: "Resume checkpoint" }) : null
 						]
 					})

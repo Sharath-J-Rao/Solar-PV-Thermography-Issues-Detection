@@ -1590,7 +1590,7 @@ class InferenceJobRunner:
                 persisted_count = store.persist_inference_result(job_id, completed_result, dispatch_owner=dispatch_owner) if dispatch_owner else store.persist_inference_result(job_id, completed_result)
                 completed_result["persisted_detection_count"] = persisted_count
                 # CP255-P1-U2 (AUD-25): Non-blocking incremental positive-only VLM corpus capture (Plug-and-Play guarded).
-                completed_result["vlm_corpus_collection"] = _collect_batch_vlm_corpus_stage(
+                completed_result["vlm_corpus_collection"] = None if compare_requested else _collect_batch_vlm_corpus_stage(
                     assets,
                     app_home=app_home,
                     project_id=project_id,
@@ -1715,6 +1715,26 @@ class InferenceJobRunner:
                             ),
                             exclude_hotspots_from_2x_weight=bool(batch_geo_cfg.get("exclude_hotspots_from_2x_weight", True)),
                         )
+                        # Batch annotations are authoritative; collect after GeoJSON grading, not before.
+                        if _conn_reg is None or _conn_reg.is_enabled("site_vlm_collector"):
+                            try:
+                                from .vlm_corpus_collector import SiteVLMCorpusCollector
+                                collector = SiteVLMCorpusCollector(app_home)
+                                cursor = None
+                                while True:
+                                    page = store.list_detections_page(run_id, limit=500, cursor=cursor, include_retired=False, include_excluded=True)
+                                    rows = page.get("items") or []
+                                    if rows:
+                                        completed_result["vlm_corpus_collection"] = collector.collect_from_assets(
+                                            [{"asset_path": str(tif_p), "detections": rows}],
+                                            project_id=project_id, job_id=job_id, module_type=getattr(request, "module_type", None), positive_only=True,
+                                        )
+                                    next_cursor = page.get("next_cursor")
+                                    if not page.get("has_more") or not next_cursor or next_cursor == cursor:
+                                        break
+                                    cursor = next_cursor
+                            except Exception:
+                                logging.getLogger(__name__).warning("Post-GeoJSON VLM corpus capture failed", exc_info=True)
                         try:
                             from .annotation import deduplicate_reviewed_feedback_keep_latest
                             deduplicate_reviewed_feedback_keep_latest(app_home / "reviewed_missed_issues" / project_id)

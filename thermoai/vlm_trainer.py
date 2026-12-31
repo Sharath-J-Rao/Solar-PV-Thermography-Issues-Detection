@@ -1091,6 +1091,11 @@ class VLMTrainingManager:
             train_yaml_dict["quantization_bit"] = int(qbit_raw)
         if has_site_eval:
             train_yaml_dict.update(eval_dataset="solarpv_heldout_site_eval", eval_strategy="steps", eval_steps=50, per_device_eval_batch_size=1, load_best_model_at_end=True, metric_for_best_model="eval_loss", greater_is_better=False, save_total_limit=3)
+        # A beginner quick run is a bounded experiment, not an automatic deployment.
+        if config.get("quick_train"):
+            train_yaml_dict.update(max_steps=50, save_steps=50)
+            if has_site_eval:
+                train_yaml_dict["eval_steps"] = 50
         if eff_val > 0.0:
             train_yaml_dict["val_size"] = round(eff_val, 3)
             train_yaml_dict["eval_strategy"] = "steps"

@@ -209,6 +209,29 @@ def _provenance_tier_for_trust(trust_tier: str) -> str:
     return "pending_review"
 
 
+def resolve_vlm_label(det: dict[str, Any], by_index: dict[int, dict[str, Any]]) -> int:
+    """Use human-annotated original class for VLM; leave detector class untouched."""
+    current = int(det.get("model_index", det.get("class_index", 0)))
+    measurement = det.get("measurement") or {}
+    if not isinstance(measurement, dict):
+        measurement = {}
+    provenance = measurement.get("provenance") or {}
+    extra = provenance.get("extra_measurement") or {} if isinstance(provenance, dict) else {}
+    original = det.get("original_geojson_class") or measurement.get("original_geojson_class")
+    if not original and isinstance(extra, dict):
+        original = extra.get("original_geojson_class")
+    # A subsequent explicit human correction takes priority over the imported label.
+    if not det.get("edited") and not det.get("vlm_changed"):
+        if original:
+            for idx, info in by_index.items():
+                if str(info.get("name", "")).casefold() == str(original).casefold():
+                    return idx
+        raw = det.get("raw_yolo_class_index")
+        if type(raw) is int and raw in by_index:
+            return raw
+    return current
+
+
 def _classify_trust_tier(det: dict[str, Any]) -> str:
     st = str(det.get("review_status") or "needs_review").strip().casefold()
     v_act = str(det.get("vlm_action") or "").strip().casefold()
@@ -403,6 +426,8 @@ class SiteVLMCorpusCollector:
         source_dataset: str | None = None,
     ) -> dict[str, Any]:
         """Incrementally collect positive-only VLM samples from detection assets with full site/scan/class lineage."""
+        from .config import canonical_class_entries
+        by_index = {int(info["model_index"]): info for info in canonical_class_entries()}
         added = 0
         updated = 0
         excluded_rejected = 0
@@ -462,8 +487,8 @@ class SiteVLMCorpusCollector:
                         continue
 
                     cls_idx = int(det.get("class_index", det.get("model_index", 0)))
-                    raw_cls_idx = int(det.get("raw_yolo_class_index", det.get("yolo_original_class_index", cls_idx)))
-                    raw_cls_name = str(det.get("raw_yolo_class_name") or det.get("yolo_original_class_name") or det.get("class_name") or f"class_{raw_cls_idx}")
+                    raw_cls_idx = resolve_vlm_label(det, by_index)
+                    raw_cls_name = str(by_index.get(raw_cls_idx, {}).get("name") or det.get("class_name") or f"class_{raw_cls_idx}")
                     cur_cls_name = str(det.get("class_name") or raw_cls_name)
                     uid = _canonical_sample_uid(ident["site_id"], ident["scan_id"], det_id, raw_cls_idx, clean_poly)
                     norm_tech = normalize_vlm_technology_context(det.get("module_technology") or ident["technology"])

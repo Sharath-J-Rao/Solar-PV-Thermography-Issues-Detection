@@ -1,9 +1,0 @@
-{
-  "version": "2.13.0.30",
-  "checkpoint": "cp0292-managed-vlm-eval",
-  "display_name": "HelioRise \u2014 Solar PV Thermography Workstation",
-  "package_scope": "Managed local Qwen LoRA held-out evaluation: confirmation-gated MCP and API, private loopback BF16 runtime, durable accelerator reservation, live progress, cancellation and cleanup without replacing production VLM settings.",
-  "built_utc": "2026-12-30T19:26:10.195812+00:00",
-  "parent_archive": "HelioRise_v2.13.0.29_cp0291.zip",
-  "parent_sha256": "5f26d69cf266d5de32efc2714dd48a44c2c8c91cf8af8b8bba738a4225608df3"
-}
