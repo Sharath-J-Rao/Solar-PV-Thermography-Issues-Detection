@@ -675,7 +675,7 @@ def clear_application_cache(
     # 3. Remove ALL old generated .zip export & backup archives (on-demand ZIPs regenerate cleanly on download)
     if include_old_zips:
         zip_dirs: list[Path] = [
-            home / "backups",
+            # Backups are recovery data, never disposable cache.
             home / "exports",
             home / "support_bundles",
         ]

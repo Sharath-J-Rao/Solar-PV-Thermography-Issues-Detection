@@ -100,6 +100,12 @@ def _asset_result_payload(asset_number: int, result: Any, class_entries: list[di
             f"det-{job_id[:12]}-src-{source_detection_id}"
             if source_detection_id else f"det-{job_id[:12]}-{asset_number:03d}-{det_number:05d}"
         )
+        # Full source paths can exceed the persistence identifier limit. Keep the
+        # original observation and aliases as provenance, but use a bounded stable key.
+        if len(detection_id) > 200:
+            import hashlib
+            digest = hashlib.sha256(f"{job_id}\0{source_detection_id}".encode("utf-8")).hexdigest()
+            detection_id = f"det-{job_id[:12]}-src-{digest}"
         detections.append({
             "id": detection_id,
             "source_detection_id": source_detection_id,

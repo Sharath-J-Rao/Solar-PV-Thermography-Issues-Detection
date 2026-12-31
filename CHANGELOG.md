@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.13.0.34] - cp0296 batch detection and feedback reset
+
+- Fix overlong inference detection IDs without discarding source lineage.
+- Optimize feedback clearing and guard active jobs or duplicated UI actions.
+- Preserve backups and exports during default cache clearing.
+
 ## [2.13.0.33] - cp0295 safe backend restart
 
 - Administrator-only graceful desktop restart from Project Maintenance.

@@ -27469,20 +27469,21 @@ function EmailAndBackupView({ backendOnline, notify, confirmAction }) {
 	function requestClearCache() {
 		confirmAction({
 			title: "Clear all cache & old files?",
-			description: "Removes all cached dataset merges, preview tiles, temporary uploads, and old generated .zip files. Your database, settings, trained models, and harvested feedback are preserved; .zip files regenerate on demand when downloaded.",
+			description: "Removes disposable cached dataset merges, preview tiles and temporary uploads. Preserves databases, settings, models, feedback, exports, backups and the dependency cache.",
 			confirmLabel: "Clear Cache",
 			destructive: true,
 			onConfirm: async () => {
 				setClearCacheBusy(true);
 				try {
 					const res = await post("/api/v1/system/maintenance/clear-cache", {
-						include_old_zips: true,
+						include_old_zips: false,
 						include_pip_cache: false
 					});
 					if (res?.storage) setStorageInfo(res.storage);
-					const msg = res?.message || "Application cache cleared.";
+					const issues = Array.isArray(res?.errors) ? res.errors.length : 0;
+					const msg = (res?.message || "Application cache cleared.") + (issues ? ` · ${issues} item(s) could not be removed.` : "");
 					setVacuumStatus(msg);
-					notify(msg, "ok");
+					notify(msg, issues ? "warn" : "ok");
 				} catch (e) {
 					const msg = e instanceof Error ? e.message : "Could not clear application cache.";
 					setVacuumStatus(msg);
@@ -30902,11 +30903,17 @@ function ReviewedFeedbackView({ backendOnline, notify, confirmAction, onCountsCh
 	const [loading, setLoading] = import_react.useState(false);
 	const [zoomItem, setZoomItem] = import_react.useState(null);
 	const [zoomScale, setZoomScale] = import_react.useState(1);
+	const [clearingFeedback, setClearingFeedback] = import_react.useState(false);
+	const feedbackClearingRef = import_react.useRef(false);
+	const feedbackRequestRef = import_react.useRef(0);
 
 	async function loadFeedback(targetBucket = bucket) {
+		if (feedbackClearingRef.current) return;
+		const requestId = ++feedbackRequestRef.current;
 		setLoading(true);
 		try {
 			const res = await api(`/api/v1/train/feedback?${qs({ bucket: targetBucket || void 0, limit: 300 })}`);
+			if (requestId !== feedbackRequestRef.current) return;
 			const c = res?.counts || { missed_2x: 0, confirmed_tp_1x: 0, hard_negative_2x: 0, total: 0 };
 			setCounts(c);
 			onCountsChange?.(Number(c.total || 0));
@@ -30914,9 +30921,9 @@ function ReviewedFeedbackView({ backendOnline, notify, confirmAction, onCountsCh
 			setSites(Array.isArray(res?.sites) ? res.sites : []);
 			setItems(Array.isArray(res?.items) ? res.items : []);
 		} catch (err) {
-			notify(err instanceof Error ? err.message : "Could not load harvested feedback.", "warn");
+			if (requestId === feedbackRequestRef.current) notify(err instanceof Error ? err.message : "Could not load harvested feedback.", "warn");
 		} finally {
-			setLoading(false);
+			if (requestId === feedbackRequestRef.current) setLoading(false);
 		}
 	}
 
@@ -30944,15 +30951,28 @@ function ReviewedFeedbackView({ backendOnline, notify, confirmAction, onCountsCh
 			description: `Permanently delete harvested crops in ${label} from this project's training feedback pool?`,
 			confirmLabel: "Clear Pool",
 			destructive: true,
-			onConfirm: () => {
-				post("/api/v1/train/feedback/clear", { target }).then((res) => {
+			onConfirm: async () => {
+				if (feedbackClearingRef.current) return;
+				feedbackClearingRef.current = true;
+				++feedbackRequestRef.current;
+				setLoading(false);
+				setClearingFeedback(true);
+				notify(`Clearing ${label}…`, "info");
+				try {
+					const res = await post("/api/v1/train/feedback/clear", { target });
 					if (res?.counts) {
 						setCounts(res.counts);
 						onCountsChange?.(Number(res.counts.total || 0));
 					}
+					setItems((prev) => target === "all" ? [] : prev.filter((x) => x.bucket !== target));
+					if (target === "all") { setFbClasses([]); setSites([]); setClassFilter(""); setSiteFilter(""); setZoomItem(null); }
 					notify(`Cleared ${label}.`, "ok");
-					void loadFeedback(bucket);
-				}).catch((e) => notify(e?.message, "err"));
+				} catch (e) { notify(e?.message || "Feedback clear failed.", "err"); }
+				finally {
+					feedbackClearingRef.current = false;
+					setClearingFeedback(false);
+					if (target !== "all") void loadFeedback(bucket);
+				}
 			}
 		});
 	}
@@ -31002,25 +31022,34 @@ function ReviewedFeedbackView({ backendOnline, notify, confirmAction, onCountsCh
 					jsxs("div", {
 						className: "flex flex-wrap gap-1.5",
 						children: [
-							counts.missed_2x > 0 && h(Button, { variant: "ghost", size: "xs", className: "text-red-400", onClick: () => clearPool("missed_2x", "Missed 2.0× Pool"), children: "Clear Missed 2×" }),
-							counts.confirmed_tp_1x > 0 && h(Button, { variant: "ghost", size: "xs", className: "text-red-400", onClick: () => clearPool("confirmed_tp_1x", "Confirmed TP 1.0× Pool"), children: "Clear TP 1×" }),
-							counts.hard_negative_2x > 0 && h(Button, { variant: "ghost", size: "xs", className: "text-red-400", onClick: () => clearPool("hard_negative_2x", "Hard Negatives 2.0× Pool"), children: "Clear Hard Neg 2×" }),
+							counts.missed_2x > 0 && h(Button, { variant: "ghost", size: "xs", className: "text-red-400", disabled: clearingFeedback, onClick: () => clearPool("missed_2x", "Missed 2.0× Pool"), children: "Clear Missed 2×" }),
+							counts.confirmed_tp_1x > 0 && h(Button, { variant: "ghost", size: "xs", className: "text-red-400", disabled: clearingFeedback, onClick: () => clearPool("confirmed_tp_1x", "Confirmed TP 1.0× Pool"), children: "Clear TP 1×" }),
+							counts.hard_negative_2x > 0 && h(Button, { variant: "ghost", size: "xs", className: "text-red-400", disabled: clearingFeedback, onClick: () => clearPool("hard_negative_2x", "Hard Negatives 2.0× Pool"), children: "Clear Hard Neg 2×" }),
 							/* HR-60-HTML-FEEDBACK: React is CommonJS-closure-scoped; use import_jsx_runtime.Fragment */ counts.total > 0 && jsxs(import_jsx_runtime.Fragment, { children: [
-								h(Button, { variant: "outline", size: "xs", className: "text-red-500", onClick: () => clearPool("all", "All Harvested Feedback Pools"), children: "Clear All Pools" }),
+								h(Button, { variant: "outline", size: "xs", className: "text-red-500", disabled: clearingFeedback, onClick: () => clearPool("all", "All Harvested Feedback Pools"), children: clearingFeedback ? "Clearing…" : "Clear All Pools" }),
 								h(Button, {
 									variant: "outline",
 									size: "xs",
 									className: "text-red-500",
-									onClick: () => confirmAction({
+									disabled: clearingFeedback, onClick: () => confirmAction({
 										title: "Purge All Reviewed Data Safely?",
 										description: "Deletes all harvested feedback pools (Missed 2.0×, Confirmed TP 1.0×, Hard Negatives 2.0×) for this project and writes a JSON purge receipt under logs/feedback_purge_receipts.",
 										confirmLabel: "Purge All Safely",
 										destructive: true,
-										onConfirm: () => {
-											post("/api/v1/train/feedback/purge-all", { dry_run: false }).then((res) => {
+										onConfirm: async () => {
+											if (feedbackClearingRef.current) return;
+											feedbackClearingRef.current = true;
+											++feedbackRequestRef.current;
+											setLoading(false);
+											setClearingFeedback(true);
+											try {
+												const res = await post("/api/v1/train/feedback/purge-all", { dry_run: false });
+												setCounts({ missed_2x: 0, confirmed_tp_1x: 0, hard_negative_2x: 0, total: 0 });
+												onCountsChange?.(0);
+												setItems([]); setFbClasses([]); setSites([]); setClassFilter(""); setSiteFilter(""); setZoomItem(null);
 												notify(`Purged ${res?.total_removed ?? 0} reviewed items (receipt saved).`, "ok");
-												void loadFeedback(bucket);
-											}).catch((e) => notify(e?.message, "err"));
+											} catch (e) { notify(e?.message || "Purge failed.", "err"); }
+											finally { feedbackClearingRef.current = false; setClearingFeedback(false); }
 										}
 									}),
 									children: "Purge All Reviewed Data (Safe)"

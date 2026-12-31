@@ -728,7 +728,8 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
         report = clear_application_cache(
             app_home,
             store,
-            include_old_zips=bool(body.get("include_old_zips", True)),
+            # Cache cleanup must not implicitly delete export or backup archives.
+            include_old_zips=bool(body.get("include_old_zips", False)),
             include_pip_cache=bool(body.get("include_pip_cache", False)),
         )
         report["storage"] = _collect_storage_snapshot()

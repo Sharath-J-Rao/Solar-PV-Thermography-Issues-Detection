@@ -1,0 +1,8 @@
+{
+  "version": "2.13.0.34",
+  "checkpoint": "cp0296-batch-feedback-reset",
+  "display_name": "HelioRise \u2014 Solar PV Thermography Workstation",
+  "package_scope": "CP0296 bounded detection IDs, faster feedback reset, UI duplicate-click guards, safer cache defaults. Targeted live regression run passed; live backend restart and actual batch rerun pending.",
+  "built_utc": "2026-12-31T06:04:46.987121+00:00",
+  "parent_archive": "HelioRise_v2.13.0.33_cp0295.zip"
+}

@@ -80,8 +80,15 @@ def build_feedback_router(*, store: Any, app_home: Path) -> APIRouter:
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    def _ensure_feedback_idle() -> None:
+        # Avoid deleting crops while training or batch inference is using them.
+        active = getattr(store, "get_latest_active_job_status", None)
+        if callable(active) and (active("training") or active("inference")):
+            raise HTTPException(status_code=409, detail="Wait for active or queued training/inference jobs before clearing feedback.")
+
     @router.post("/api/v1/train/feedback/clear")
     def clear_harvested_feedback_endpoint(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        _ensure_feedback_idle()
         body = payload or {}
         pid = _pid(body.get("project_id"))
         _pool_aliases = {
@@ -99,13 +106,18 @@ def build_feedback_router(*, store: Any, app_home: Path) -> APIRouter:
         try:
             raw_pools = body.get("pools")
             if isinstance(raw_pools, list) and raw_pools and not body.get("target"):
-                results = []
+                # Validate the entire request before changing anything; deduplicate work.
+                targets = []
                 for rp in raw_pools:
                     canon_t = _pool_aliases.get(str(rp or "").strip().casefold())
                     if not canon_t:
                         raise ValueError(f"Unsupported feedback pool: {rp!r}")
-                    results.append(clear_harvested_feedback(app_home=app_home, project_id=pid, target=canon_t))
-                return {"ok": True, "cleared": results}
+                    if canon_t not in targets:
+                        targets.append(canon_t)
+                if "all" in targets or set(targets) == {"missed_2x", "confirmed_tp_1x", "hard_negative_2x"}:
+                    targets = ["all"]
+                results = [clear_harvested_feedback(app_home=app_home, project_id=pid, target=t) for t in targets]
+                return {"ok": True, "cleared": results, "counts": results[-1]["counts"]}
             raw_t = str(body.get("target") or "all").strip().casefold()
             canon_target = _pool_aliases.get(raw_t, raw_t)
             return clear_harvested_feedback(app_home=app_home, project_id=pid, target=canon_target)
@@ -117,6 +129,8 @@ def build_feedback_router(*, store: Any, app_home: Path) -> APIRouter:
         body = payload if isinstance(payload, dict) else {}
         pid = _pid(body.get("project_id"))
         dry_run = bool(body.get("dry_run", False))
+        if not dry_run:
+            _ensure_feedback_idle()
         try:
             return clear_all_reviewed_data(app_home=app_home, project_id=pid, dry_run=dry_run)
         except ValueError as exc:

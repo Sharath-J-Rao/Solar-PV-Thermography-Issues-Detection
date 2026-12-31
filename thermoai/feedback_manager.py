@@ -394,31 +394,42 @@ def clear_harvested_feedback(
     if norm in {"all", "missed_2x"}:
         m_root = _safe_project_feedback_dir(home, "reviewed_missed_issues", pid)
         if m_root.exists() and not is_link_or_reparse_point(m_root) and is_real_directory(m_root):
-            shutil.rmtree(m_root, ignore_errors=True)
+            # Surface Windows file-lock errors instead of falsely reporting success.
+            shutil.rmtree(m_root)
         cleared_buckets.append("missed_2x")
 
     if norm in {"all", "confirmed_tp_1x"}:
         t_root = _safe_project_feedback_dir(home, "reviewed_confirmed_positives", pid)
         if t_root.exists() and not is_link_or_reparse_point(t_root) and is_real_directory(t_root):
-            shutil.rmtree(t_root, ignore_errors=True)
+            shutil.rmtree(t_root)
         cleared_buckets.append("confirmed_tp_1x")
 
     if norm in {"all", "hard_negative_2x"}:
         hn_root = home / "negative_samples" / "hard_negatives"
         neg_store = NegativeSampleStore(home / "negative_samples" / "negative_samples.json")
+        # Also remove stale registry entries when the generated directory is already gone.
+        reject_linked_path_components(home, hn_root, label="hard_negatives")
+        hn_res = hn_root.resolve(strict=False)
+        sources = neg_store._read()
+        retained = []
+        for src_item in sources:
+            p_cand = Path(str(src_item.get("path", ""))).expanduser().resolve(strict=False)
+            if not (p_cand == hn_res or hn_res in p_cand.parents):
+                retained.append(src_item)
         if hn_root.exists():
-            reject_linked_path_components(home, hn_root, label="hard_negatives")
-            hn_res = hn_root.resolve(strict=False)
-            for src_item in list(neg_store._read()):
-                p_cand = Path(str(src_item.get("path", ""))).expanduser().resolve(strict=False)
-                if p_cand == hn_res or hn_res in p_cand.parents:
-                    neg_store.remove(str(src_item.get("id", "")))
-            if not is_link_or_reparse_point(hn_root) and is_real_directory(hn_root):
-                shutil.rmtree(hn_root, ignore_errors=True)
+            if not is_real_directory(hn_root) or is_link_or_reparse_point(hn_root):
+                raise ValueError("Hard-negative pool is not a safe directory.")
+            shutil.rmtree(hn_root)
+        if len(retained) != len(sources):
+            neg_store._write(retained)
         cleared_buckets.append("hard_negative_2x")
 
-    after = list_harvested_feedback(app_home=home, project_id=pid, limit=50)
-    return {"cleared": cleared_buckets, "counts": after["counts"]}
+    if norm == "all":
+        # Every pool was removed successfully; do not rescan thousands of manifests.
+        counts = {"missed_2x": 0, "confirmed_tp_1x": 0, "hard_negative_2x": 0, "total": 0}
+    else:
+        counts = list_harvested_feedback(app_home=home, project_id=pid, limit=1)["counts"]
+    return {"cleared": cleared_buckets, "counts": counts}
 
 
 def clear_all_reviewed_data(*, app_home: Path, project_id: str, dry_run: bool = False) -> dict[str, Any]:
