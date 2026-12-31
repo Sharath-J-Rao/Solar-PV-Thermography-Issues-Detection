@@ -712,8 +712,8 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
         return cleanup_managed_artifacts(app_home, store, hosted_data_root=os.environ.get("SOLARPV_DATA_ROOT") or None)
 
     @router.post("/api/v1/system/maintenance/clear-cache")
-    def run_clear_cache(payload: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Remove all old cached files, temp uploads, and old generated .zip archives while preserving DB/models/feedback."""
+    def run_clear_cache(request: Request, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Remove disposable application caches; retain trained models, feedback and backups."""
         from ..retention import clear_application_cache
 
         active_train = store.get_latest_active_job_status("training")
@@ -724,6 +724,13 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
                 status_code=409,
                 detail=f"Wait for the active {active_kind} job to finish before clearing application cache.",
             )
+        # VLM training runs outside the ordinary YOLO persisted job queue.
+        vlm = getattr(request.app.state, "vlm_training_manager", None)
+        if vlm is not None:
+            with vlm._lock:
+                if (vlm._state.get("status") in {"queued", "running", "preparing", "evaluating", "merging", "detached"}
+                        or (vlm._proc is not None and vlm._proc.poll() is None)):
+                    raise HTTPException(status_code=409, detail="Wait for active VLM training/evaluation before clearing application cache.")
         body = payload if isinstance(payload, dict) else {}
         report = clear_application_cache(
             app_home,

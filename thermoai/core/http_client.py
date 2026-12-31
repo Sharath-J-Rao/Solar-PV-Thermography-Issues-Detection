@@ -92,7 +92,7 @@ def _probe_https_range(opener: urllib.request.OpenerDirector, url: str, timeout_
 
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "HelioRise/2.13.0.34", "Range": "bytes=0-0"},
+        headers={"User-Agent": "HelioRise/2.13.0.35", "Range": "bytes=0-0"},
     )
     try:
         with opener.open(req, timeout=min(30.0, float(timeout_seconds))) as resp:
@@ -153,7 +153,8 @@ def download_https_binary_atomic(
                 if total_size > int(max_bytes):
                     raise ValueError(f"Download exceeded safety ceiling ({max_bytes} bytes).")
                 validate_external_https_url(final_url, allowed_hosts=allowed_hosts, resolve_dns=resolve_dns)
-                seg_size = min(8 * 1024 * 1024, max(2 * 1024 * 1024, total_size // (workers * 2)))
+                # Larger ranges reduce request/TLS overhead on multi-GB mission files.
+                seg_size = min(32 * 1024 * 1024, max(2 * 1024 * 1024, total_size // (workers * 2)))
                 ranges = [(start, min(start + seg_size - 1, total_size - 1)) for start in range(0, total_size, seg_size)]
                 active_workers = min(workers, len(ranges))
                 fd = os.open(str(tmp), flags, 0o600)
@@ -174,7 +175,7 @@ def download_https_binary_atomic(
                     for attempt in range(3):
                         seg_req = urllib.request.Request(
                             final_url,
-                            headers={"User-Agent": "HelioRise/2.13.0.34", "Range": f"bytes={start}-{end}"},
+                            headers={"User-Agent": "HelioRise/2.13.0.35", "Range": f"bytes={start}-{end}"},
                         )
                         written = 0
                         try:
@@ -182,10 +183,13 @@ def download_https_binary_atomic(
                                 code = getattr(resp, "status", None) or resp.getcode()
                                 if code != 206:
                                     raise RuntimeError(f"Range download returned HTTP {code}")
+                                # A 206 alone is insufficient: verify the exact range and size.
+                                if str(resp.headers.get("Content-Range") or "").strip().lower() != f"bytes {start}-{end}/{total_size}":
+                                    raise RuntimeError("Range response did not match requested offsets.")
                                 with tmp.open("r+b") as out:
                                     out.seek(start)
                                     while True:
-                                        chunk = resp.read(256 * 1024)
+                                        chunk = resp.read(1024 * 1024)
                                         if not chunk:
                                             break
                                         written += len(chunk)
@@ -203,15 +207,22 @@ def download_https_binary_atomic(
                     if last_err is not None:
                         raise last_err
 
-                if active_workers > 1:
-                    with ThreadPoolExecutor(max_workers=active_workers) as pool:
-                        list(pool.map(_fetch_segment, ranges))
+                try:
+                    if active_workers > 1:
+                        with ThreadPoolExecutor(max_workers=active_workers) as pool:
+                            list(pool.map(_fetch_segment, ranges))
+                    else:
+                        _fetch_segment(ranges[0])
+                except (OSError, RuntimeError):
+                    # Some signed origins accept the probe but reject full range
+                    # requests. Retry once via the validated single-stream path.
+                    tmp.unlink(missing_ok=True)
+                    logging.getLogger(__name__).warning("Parallel HTTPS transfer failed; retrying single stream.")
                 else:
-                    _fetch_segment(ranges[0])
-                return atomic_replace_with_retry(tmp, dest)
+                    return atomic_replace_with_retry(tmp, dest)
 
         # Fallback: single-stream validated download (for small files or non-Range origins).
-        req = urllib.request.Request(safe_url, headers={"User-Agent": "HelioRise/2.13.0.34"})
+        req = urllib.request.Request(safe_url, headers={"User-Agent": "HelioRise/2.13.0.35"})
         written = 0
         with opener.open(req, timeout=float(timeout_seconds)) as resp:
             fd = os.open(str(tmp), flags, 0o600)

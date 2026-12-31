@@ -71,7 +71,7 @@ class CompanyWebsiteExportSink:
 
         headers: dict[str, str] = {
             "Content-Type": "application/json; charset=utf-8",
-            "User-Agent": "HelioRise/2.13.0.34",
+            "User-Agent": "HelioRise/2.13.0.35",
             "X-HelioRise-Event": str(opts.get("event") or "inspection.published"),
         }
         secret = str(opts.get("signing_secret") or self._signing_secret or "").strip()

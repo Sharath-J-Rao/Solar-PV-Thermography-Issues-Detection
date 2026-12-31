@@ -77,13 +77,45 @@ def _plugin_remote_allowed_hosts() -> tuple[str, ...] | None:
     return hosts or None
 
 
+# Share redacted transfer metrics with the verified chunked upload route.
+import time
+from ..transfer_monitor import (
+    transfer_events as _plugin_transfer_events,
+    transfer_lock as _plugin_transfer_lock,
+    record_transfer as _record_plugin_transfer,
+)
+
 def _download_plugin_remote_https_source(url: str, *, label: str, dest_root: Path) -> str:
+    """Download a signed mission asset and expose redacted timing for operator diagnostics."""
+    started = time.monotonic()
+    transfer_id = uuid.uuid4().hex[:12]
+    _record_plugin_transfer({"id": transfer_id, "source": label, "status": "received"})
+    try:
+        path, cached = _download_plugin_remote_https_source_impl(url, label=label, dest_root=dest_root)
+        elapsed = max(0.001, time.monotonic() - started)
+        size = Path(path).stat().st_size
+        _record_plugin_transfer({"id": transfer_id, "source": label, "status": "completed", "cached": cached,
+                                 "bytes": size, "seconds": round(elapsed, 3),
+                                 "network_mib_per_second": None if cached else round(size / elapsed / 1048576, 2)})
+        return path
+    except Exception as exc:
+        _record_plugin_transfer({"id": transfer_id, "source": label, "status": "failed",
+                                 "seconds": round(time.monotonic() - started, 3),
+                                 "error_type": type(exc).__name__, "http_status": getattr(exc, "status_code", None)})
+        raise
+
+def _download_plugin_remote_https_source_impl(url: str, *, label: str, dest_root: Path) -> tuple[str, bool]:
     """Safely download (or reuse cached) HTTPS presigned mission asset inside plugin_remote uploads."""
     import hashlib
     from urllib.parse import urlsplit
-    from ..core.http_client import download_https_binary_atomic
+    from ..core.http_client import download_https_binary_atomic, validate_external_https_url
 
     clean_url = str(url or "").strip()
+    # Validate even a cache hit so an invalid URL cannot bypass host/DNS policy.
+    try:
+        clean_url = validate_external_https_url(clean_url, allowed_hosts=_plugin_remote_allowed_hosts(), resolve_dns=True)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=f"Rejected remote {label} URL: invalid or disallowed HTTPS source.") from exc
     parts = urlsplit(clean_url)
     redacted = f"{parts.scheme}://{parts.netloc}{parts.path}" if parts.netloc else "<invalid-url>"
     remote_dir = dest_root / "uploads" / "plugin_remote"
@@ -123,7 +155,7 @@ def _download_plugin_remote_https_source(url: str, *, label: str, dest_root: Pat
             except OSError:
                 logging.getLogger(__name__).debug("Could not refresh cached file timestamp", exc_info=True)
             logging.getLogger(__name__).info("Reusing cached remote %s (%s)", label, candidate.name)
-            return str(candidate)
+            return str(candidate), True
 
     try:
         max_bytes = max(1024 * 1024, int(os.getenv("HELIORISE_PLUGIN_REMOTE_MAX_BYTES", str(_DEFAULT_MAX_UPLOAD_BYTES))))
@@ -166,7 +198,7 @@ def _download_plugin_remote_https_source(url: str, *, label: str, dest_root: Pat
     elif magic[:2] != b"PK":
         downloaded.unlink(missing_ok=True)
         raise HTTPException(status_code=422, detail="Remote images archive is not a ZIP.")
-    return str(downloaded)
+    return str(downloaded), False
 
 
 def _resolve_and_validate_qgis_detect_request(
@@ -205,19 +237,28 @@ def _resolve_and_validate_qgis_detect_request(
             ),
         )
 
-    for label_res, val_res in (("orthomosaic", eff_ortho), ("images_zip", eff_raw)):
+    # Paired HTTPS assets are independent: fetch concurrently instead of waiting
+    # for the entire orthomosaic before starting the raw-image archive.
+    sources = (("orthomosaic", eff_ortho), ("images_zip", eff_raw))
+    remote_sources = [(label, url) for label, url in sources if url and url.lower().startswith("https://")]
+    remote_results = {}
+    if len(remote_sources) == 2:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = {label: pool.submit(_download_plugin_remote_https_source, url, label=label,
+                                          dest_root=(allowed_root or app_home)) for label, url in remote_sources}
+            remote_results = {label: future.result() for label, future in futures.items()}
+    elif remote_sources:
+        label, url = remote_sources[0]
+        remote_results[label] = _download_plugin_remote_https_source(url, label=label, dest_root=(allowed_root or app_home))
+    for label_res, val_res in sources:
         if not val_res:
             continue
-        if val_res.lower().startswith("https://"):
-            downloaded_local = _download_plugin_remote_https_source(
-                val_res,
-                label=label_res,
-                dest_root=(allowed_root or app_home),
-            )
+        if label_res in remote_results:
             if label_res == "orthomosaic":
-                eff_ortho = downloaded_local
+                eff_ortho = remote_results[label_res]
             else:
-                eff_raw = downloaded_local
+                eff_raw = remote_results[label_res]
             continue
         from ..object_storage import ObjectStorageError, parse_object_uri
         from ..auth import tenant_allows_storage_uri
@@ -498,6 +539,14 @@ def build_qgis_plugin_router(
             m_stream.write(_PLUGIN_OWNERSHIP_MARKER)
             m_stream.flush()
             os.fsync(m_stream.fileno())
+
+    @router.get("/transfer-status")
+    def plugin_transfer_status() -> dict[str, Any]:
+        """Redacted current-process telemetry for direct GIS mission downloads."""
+        with _plugin_transfer_lock:
+            events = list(_plugin_transfer_events)
+        return {"events": events, "direct_https_sources": True,
+                "target_seconds": 60, "note": "Network speed and source file size determine transfer time."}
 
     @router.get("/manifest")
     def plugin_manifest() -> dict[str, Any]:

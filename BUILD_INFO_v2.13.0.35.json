@@ -1,0 +1,8 @@
+{
+  "version": "2.13.0.35",
+  "checkpoint": "cp0297-mcp-qgis-transfers",
+  "display_name": "HelioRise \u2014 Solar PV Thermography Workstation",
+  "package_scope": "Approval-gated MCP storage/cache/restart tools, redacted QGIS transfer telemetry, parallel paired HTTPS downloads and verified Range fallback. Targeted live regression run passed; actual network transfer timing and connector rediscovery pending.",
+  "built_utc": "2026-12-31T06:22:43.842694+00:00",
+  "parent_archive": "HelioRise_v2.13.0.34_cp0296.zip"
+}

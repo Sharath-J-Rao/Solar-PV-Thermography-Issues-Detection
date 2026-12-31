@@ -6,7 +6,7 @@
 
 
 
-![Release](https://img.shields.io/badge/release-v2.13.0.34-orange?style=for-the-badge)
+![Release](https://img.shields.io/badge/release-v2.13.0.35-orange?style=for-the-badge)
 
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
 
@@ -426,7 +426,7 @@ The CI build bundles inference, raster, image, vector and MCP support; YOLO trai
 
 
 
-**Built with ☀️ by [Sharath J Rao](https://github.com/Sharath-J-Rao)** · v2.13.0.34
+**Built with ☀️ by [Sharath J Rao](https://github.com/Sharath-J-Rao)** · v2.13.0.35
 
 
 

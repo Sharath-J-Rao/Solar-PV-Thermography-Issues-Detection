@@ -30,6 +30,8 @@ REMOTE_TOOLS = frozenset({
     'solarpv_get_system_logs', 'solarpv_get_training_log', 'solarpv_get_worker_logs',
     'solarpv_list_vlm_rag_rules', 'solarpv_save_vlm_rag_rule', 'solarpv_delete_vlm_rag_rule',
     'solarpv_list_training_feedback', 'solarpv_clear_training_feedback',
+    'solarpv_get_storage_status', 'solarpv_clear_application_cache', 'solarpv_get_qgis_transfer_status',
+    'solarpv_get_backend_restart_status', 'solarpv_restart_backend',
     # Explicitly expose registered, approval-gated workflow tools to remote clients.
     'solarpv_get_vlm_candidate_evaluation', 'solarpv_start_vlm_candidate_evaluation',
     'solarpv_get_vlm_training_status', 'solarpv_cancel_vlm_training',

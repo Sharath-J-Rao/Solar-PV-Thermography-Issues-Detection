@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.13.0.35] - cp0297 MCP maintenance and QGIS transfers
+
+- Add MCP storage, safe cache cleanup, restart and QGIS transfer diagnostics.
+- Parallel paired mission downloads with checked ranges and single-stream fallback.
+- Preserve existing QGIS and authentication contracts.
+
 ## [2.13.0.34] - cp0296 batch detection and feedback reset
 
 - Fix overlong inference detection IDs without discarding source lineage.

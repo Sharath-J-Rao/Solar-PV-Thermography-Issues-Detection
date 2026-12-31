@@ -2085,6 +2085,42 @@ class SolarPVMCPService:
         )
         return _sanitize_mcp_value(payload) if isinstance(payload, dict) else {}
 
+    def get_qgis_transfer_status(self) -> dict[str, Any]:
+        """Report redacted QGIS direct-link transfer receipt, progress and throughput."""
+        result = self.client.request("GET", "/api/v1/plugin/transfer-status", tool="get_qgis_transfer_status")
+        return _sanitize_mcp_value(result) if isinstance(result, dict) else {}
+
+    def get_storage_status(self) -> dict[str, Any]:
+        """Inspect application storage without modifying any files."""
+        result = self.client.request("GET", "/api/v1/system/maintenance/storage", tool="get_storage_status", timeout=120.0)
+        return _sanitize_mcp_value(result) if isinstance(result, dict) else {}
+
+    def clear_application_cache(self, *, confirmed: bool) -> dict[str, Any]:
+        """Clear only disposable caches; preserve models, exports, backups and dependencies."""
+        if confirmed is not True:
+            raise PermissionError("Clearing application cache requires explicit approval.")
+        result = self.client.request(
+            "POST", "/api/v1/system/maintenance/clear-cache",
+            payload={"include_old_zips": False, "include_pip_cache": False},
+            tool="clear_application_cache", sensitive=True, timeout=600.0,
+        )
+        return _sanitize_mcp_value(result) if isinstance(result, dict) else {}
+
+    def get_backend_restart_status(self) -> dict[str, Any]:
+        """Inspect the supervised desktop restart capability."""
+        result = self.client.request("GET", "/api/v1/system/backend/restart-status", tool="get_backend_restart_status")
+        return _sanitize_mcp_value(result) if isinstance(result, dict) else {}
+
+    def restart_backend(self, *, confirmed: bool) -> dict[str, Any]:
+        """Request the existing graceful, same-port supervised restart; never force-stop workers."""
+        if confirmed is not True:
+            raise PermissionError("Restarting the backend requires explicit approval.")
+        result = self.client.request(
+            "POST", "/api/v1/system/backend/restart",
+            payload={"confirm": True}, tool="restart_backend", sensitive=True,
+        )
+        return _sanitize_mcp_value(result) if isinstance(result, dict) else {}
+
     def run_all_tests(self, *, filter_expr: str | None = None, confirmed: bool) -> dict[str, Any]:
         """Execute run all tests on ``SolarPVMCPService``."""
         if confirmed is not True:
@@ -3736,6 +3772,37 @@ def create_mcp_server(
             _record_declined("clear_training_feedback")
             return {"status": "cancelled"}
         return await asyncio.to_thread(service.clear_training_feedback, pools, project_id=project_id, confirmed=True)
+
+    @server.tool()
+    async def solarpv_get_qgis_transfer_status() -> dict[str, Any]:
+        """Check whether QGIS HTTPS links were received, downloaded or cached, including bytes and elapsed seconds, without exposing signed URLs."""
+        return await asyncio.to_thread(service.get_qgis_transfer_status)
+
+    @server.tool()
+    async def solarpv_get_storage_status() -> dict[str, Any]:
+        """Inspect cache, temporary files, models, feedback, exports and disk space."""
+        return await asyncio.to_thread(service.get_storage_status)
+
+    @server.tool()
+    async def solarpv_clear_application_cache(ctx: Context) -> dict[str, Any]:
+        """Clear disposable application caches and temporary uploads; preserve backups, models, datasets, exports and dependency cache. Refuses active jobs."""
+        if not await _approved(ctx, "Clear disposable application caches and temporary uploads, preserving all models, datasets, exports and backups?", tool="clear_application_cache"):
+            _record_declined("clear_application_cache")
+            return {"status": "cancelled"}
+        return await run_with_mcp_keepalive(ctx, lambda: service.clear_application_cache(confirmed=True), keepalive_label="clear_application_cache")
+
+    @server.tool()
+    async def solarpv_get_backend_restart_status() -> dict[str, Any]:
+        """Check if the graceful supervised restart is available and read the running instance identity."""
+        return await asyncio.to_thread(service.get_backend_restart_status)
+
+    @server.tool()
+    async def solarpv_restart_backend(ctx: Context) -> dict[str, Any]:
+        """Gracefully restart the idle desktop backend on the same port. Reconnect and verify instance identity afterwards."""
+        if not await _approved(ctx, "Gracefully restart the idle HelioRise backend on its existing port?", tool="restart_backend"):
+            _record_declined("restart_backend")
+            return {"status": "cancelled"}
+        return await asyncio.to_thread(service.restart_backend, confirmed=True)
 
     @server.tool()
     async def solarpv_run_all_tests(ctx: Context, filter_expr: str | None = None) -> dict[str, Any]:

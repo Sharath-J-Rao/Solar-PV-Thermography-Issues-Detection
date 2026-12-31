@@ -675,6 +675,8 @@ def build_router(upload_root: str | Path) -> APIRouter:
             raise
         except (OSError, RuntimeError) as exc:
             raise HTTPException(status_code=503, detail=f"Could not reserve upload storage safely: {exc}") from exc
+        from ..transfer_monitor import record_transfer
+        record_transfer({"id": upload_id[:12], "source": "chunked_upload", "status": "received", "bytes": int(req.total_size)})
         return {"upload_id": upload_id, "chunk_size": manifest["chunk_size"],
                 "chunk_count": manifest["chunk_count"], "expires_after_hours": 24,
                 "quota": {"max_active_sessions": max_active_uploads,
@@ -960,7 +962,9 @@ def build_router(upload_root: str | Path) -> APIRouter:
                         with open_regular_file_verified(part) as source:
                             if os.fstat(source.fileno()).st_size != expected_part_size:
                                 raise HTTPException(status_code=409, detail=f"Chunk {index} has an invalid size.")
-                            while block := source.read(1024 * 1024):
+                            # Larger sequential blocks reduce assembly overhead without
+                            # compromising size checks or the final SHA-256 verification.
+                            while block := source.read(4 * 1024 * 1024):
                                 part_size += len(block)
                                 if part_size > expected_part_size:
                                     raise HTTPException(status_code=409, detail=f"Chunk {index} changed during assembly.")
@@ -1204,6 +1208,17 @@ def build_router(upload_root: str | Path) -> APIRouter:
                             "size_bytes": total,
                             "sha256": digest.hexdigest(), "converted_to_cog": bool(cog_path)}
                 shutil.rmtree(session, ignore_errors=True)
+                from ..transfer_monitor import record_transfer
+                try:
+                    elapsed = max(0.001, (datetime.now(timezone.utc) - datetime.fromisoformat(manifest["created_utc"])).total_seconds())
+                    response["transfer_seconds"] = round(elapsed, 3)
+                    response["transfer_mib_per_second"] = round(total / elapsed / 1048576, 2)
+                    record_transfer({"id": upload_id[:12], "source": "chunked_upload", "status": "completed",
+                                     "bytes": total, "seconds": response["transfer_seconds"],
+                                     "effective_mib_per_second": response["transfer_mib_per_second"]})
+                except (KeyError, ValueError, TypeError):
+                    # Timing is diagnostic only; never fail an already-verified upload.
+                    logging.getLogger(__name__).debug("Upload timing unavailable.")
                 return response
             finally:
                 temporary.unlink(missing_ok=True)

@@ -12,7 +12,7 @@ pause
 exit /b %LAUNCH_EXIT%
 :installer_locked
 set "SOLARPV_INSTALL_LOCK_HELD="
-title Install HelioRise ONNX CUDA Components v2.13.0.34
-set "APP_VERSION=2.13.0.34"
+title Install HelioRise ONNX CUDA Components v2.13.0.35
+set "APP_VERSION=2.13.0.35"
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0Install_Component.ps1" -Component "OnnxCuda" -SourceRoot "%~dp0." -AppVersion "%APP_VERSION%" -SkipLock
 exit /b %errorlevel%

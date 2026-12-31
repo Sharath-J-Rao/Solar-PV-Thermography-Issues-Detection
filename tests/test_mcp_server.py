@@ -407,6 +407,8 @@ async def test_official_mcp_protocol_lists_and_calls_allowlisted_tools(tmp_path)
             "solarpv_delete_vlm_rag_rule",
             "solarpv_list_training_feedback",
             "solarpv_clear_training_feedback",
+            "solarpv_get_storage_status", "solarpv_clear_application_cache", "solarpv_get_qgis_transfer_status",
+            "solarpv_get_backend_restart_status", "solarpv_restart_backend",
             "solarpv_run_all_tests",
             "solarpv_get_test_runner_status",
             "solarpv_api_request",

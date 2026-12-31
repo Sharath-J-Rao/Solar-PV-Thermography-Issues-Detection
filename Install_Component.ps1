@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-Unified parameterized Windows component installer for HelioRise v2.13.0.34.
+Unified parameterized Windows component installer for HelioRise v2.13.0.35.
 
 .DESCRIPTION
 Single-source PowerShell installer supporting all 7 optional HelioRise component
@@ -23,7 +23,7 @@ param(
     [string]$Component,
 
     [string]$SourceRoot = $PSScriptRoot,
-    [string]$AppVersion = '2.13.0.34',
+    [string]$AppVersion = '2.13.0.35',
     [string]$InstallDir = '',
     [switch]$SkipLock
 )

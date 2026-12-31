@@ -4634,15 +4634,20 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
     async def block_mutations_during_backend_restart(request: Request, call_next):
         if request.method.upper() in {"GET", "HEAD", "OPTIONS"}:
             return await call_next(request)
+        # The MCP transport envelope is not a mutation itself. Its approved
+        # loopback API request is counted below; counting both blocks MCP restart.
+        is_mcp_envelope = request.url.path.rstrip("/") == "/mcp"
         with restart_lock:
             if restart_info["pending"]:
                 return JSONResponse(status_code=503, content={"detail": "Backend restart pending. Retry after reconnection."})
-            restart_info["mutations"] += 1
+            if not is_mcp_envelope:
+                restart_info["mutations"] += 1
         try:
             return await call_next(request)
         finally:
             with restart_lock:
-                restart_info["mutations"] -= 1
+                if not is_mcp_envelope:
+                    restart_info["mutations"] -= 1
 
     def _backend_restart_blocker() -> str | None:
         # Includes all persistent jobs, plus VLM and scheduler activities outside inference workers.

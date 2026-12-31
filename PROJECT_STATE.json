@@ -1,10 +1,10 @@
 {
   "project": "HelioRise",
-  "version": "2.13.0.34",
-  "archive_filename": "HelioRise_v2.13.0.34_cp0296.zip",
-  "parent_filename": "HelioRise_v2.13.0.33_cp0295.zip",
-  "source_revision": "Derived from main 6f2e34da1abb2e626c38432cb9dd2db33a4e58d1",
-  "last_verified_build": "CP0296 bounded detection IDs, faster feedback reset, UI duplicate-click guards, safer cache defaults. Targeted live regression run passed; live backend restart and actual batch rerun pending.",
+  "version": "2.13.0.35",
+  "archive_filename": "HelioRise_v2.13.0.35_cp0297.zip",
+  "parent_filename": "HelioRise_v2.13.0.34_cp0296.zip",
+  "source_revision": "Derived from main a934fea2929ef8e2b4a11218ae2c1bf48595d91a",
+  "last_verified_build": "Approval-gated MCP storage/cache/restart tools, redacted QGIS transfer telemetry, parallel paired HTTPS downloads and verified Range fallback. Targeted live regression run passed; actual network transfer timing and connector rediscovery pending.",
   "completed_ids": [
     "HR-22-DEP-01",
     "HR-22-DEP-02",
