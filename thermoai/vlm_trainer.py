@@ -1226,6 +1226,10 @@ class VLMTrainingManager:
         resuming = bool(config.get("resume_previous"))
         if resuming:
             config, prepared = self._prepare_interrupted_resume()
+        elif config.get("resume_from_checkpoint"):
+            # A completed candidate continues in a separate workspace, preserving the champion.
+            from .vlm_continuation import prepare_completed_continuation
+            config, prepared = prepare_completed_continuation(self, config)
         else:
             config = {**config, "positive_only": bool(config.get("positive_only", True))}
             prepared = self.prepare_workspace(config)

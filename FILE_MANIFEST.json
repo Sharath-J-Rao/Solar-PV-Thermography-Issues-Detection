@@ -6,7 +6,7 @@
   "excluded": [
     "FILE_MANIFEST.json"
   ],
-  "generated_utc": "2026-12-31T01:13:30.548793+00:00",
+  "generated_utc": "2026-12-31T01:28:10.589556+00:00",
   "files": [
     {
       "path": ".dockerignore",
@@ -337,6 +337,11 @@
       "path": "docs/CP0292_ASSISTANT_ACCESS_HOTFIX.md",
       "size": 1027,
       "sha256": "510be858dfc3c36ff30ba64db164329c959415d6ef04bdcd0f15796ab59e0d7b"
+    },
+    {
+      "path": "docs/CP0292_VLM_CONTINUATION_HOTFIX.md",
+      "size": 517,
+      "sha256": "f99bdb394e980eeed7a2223e7218ca0f507f6f087c7bfcc3cadd97bccc08d28b"
     },
     {
       "path": "docs/DATASET_INDEX.md",
@@ -3599,6 +3604,11 @@
       "sha256": "e6647abac7d61dbbb8c3fbddb6009dc84aaa6e4cff560ff292b54d6088881f68"
     },
     {
+      "path": "tests/test_vlm_continuation.py",
+      "size": 2932,
+      "sha256": "aafc5546f431c69590a9f2a18418833fd45ddee3cffd419b333d77bd6834ef77"
+    },
+    {
       "path": "tests/test_vlm_review.py",
       "size": 13571,
       "sha256": "198a1bb25a41f81a4563fbb5f61ecebfda7d84fc9a218f7d989727285564c62b"
@@ -4524,6 +4534,11 @@
       "sha256": "9a70c5c8fa6e424ee86c9afb02259eb39464073fec2d667ab345c8586f673c09"
     },
     {
+      "path": "thermoai/vlm_continuation.py",
+      "size": 7215,
+      "sha256": "5f27681621d5b2a0e2eb42f966ea034ead1ff63cb865293e5710d1af6e672726"
+    },
+    {
       "path": "thermoai/vlm_corpus_collector.py",
       "size": 32491,
       "sha256": "b5d9fe89e1d598928c41e628460bb8473a604948312b86e4a397f04a649fcdc6"
@@ -4550,8 +4565,8 @@
     },
     {
       "path": "thermoai/vlm_trainer.py",
-      "size": 144147,
-      "sha256": "25f9e58e95934d02676976662382299c9ba47272fe69a6fe7fcfcb398240aa8f"
+      "size": 144447,
+      "sha256": "9d1a7decc56942e13514c9e095fd3f9e3d8f9c72c817d95c42cde917e6025d1a"
     },
     {
       "path": "thermoai/web/index.html",
