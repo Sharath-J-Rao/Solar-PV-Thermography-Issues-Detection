@@ -311,7 +311,7 @@ def _dispatch_internal_subcommand(argv: list[str] | None = None) -> int | None:
     return None
 
 
-def main() -> None:
+def main() -> int | None:
     """Start the selected runtime; desktop defaults remain the original loopback flow."""
     multiprocessing.freeze_support()
     sub_rc = _dispatch_internal_subcommand()
@@ -403,7 +403,23 @@ def main() -> None:
             print(f"[startup] A healthy HelioRise v{__version__} instance is already running at {existing_url}; reusing it.", flush=True)
             webbrowser.open(reuse_url, new=2, autoraise=True)
             return
-        server_socket, port = _bind_loopback_socket(0)
+        if os.environ.get("SOLARPV_BACKEND_RESTART_EXPECTED_PORT") == str(DEFAULT_PORT):
+            # Never move a supervised restart to an unadvertised port: the tunnel targets DEFAULT_PORT.
+            for attempt in range(30):
+                candidate = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                try:
+                    candidate.bind((HOST, DEFAULT_PORT))
+                    candidate.listen(2048)
+                    candidate.setblocking(False)
+                    server_socket, port = candidate, DEFAULT_PORT
+                    break
+                except OSError:
+                    candidate.close()
+                    time.sleep(1)
+            else:
+                raise RuntimeError(f"Supervised restart could not recover port {DEFAULT_PORT}; refusing to switch ports.")
+        else:
+            server_socket, port = _bind_loopback_socket(0)
 
     url, _ = _urls(port)
     print(f"[startup] Starting the local API at {url}", flush=True)
@@ -428,6 +444,13 @@ def main() -> None:
             app, host=HOST, port=port, log_level="info", access_log=False, proxy_headers=False, forwarded_allow_ips="",
             limit_concurrency=limit_concurrency, timeout_keep_alive=timeout_keep_alive,
         ))
+        restart_requested = threading.Event()
+        # Only the trusted launcher supervises the reserved restart exit code; keep its port stable.
+        if os.environ.get("SOLARPV_BACKEND_RESTART_SUPERVISED") == "1" and port == DEFAULT_PORT:
+            def request_backend_restart():
+                restart_requested.set()
+                server.should_exit = True
+            app.state.backend_restart_callback = request_backend_restart
         server.run(sockets=[server_socket, *v6_companions])
     finally:
         server_socket.close()
@@ -436,8 +459,9 @@ def main() -> None:
                 _s6.close()
             except OSError:
                 logging.getLogger(__name__).debug("IPv6 companion socket shutdown close skipped")
+    return 75 if restart_requested.is_set() else None
 
 
 if __name__ == "__main__":
     multiprocessing.freeze_support()
-    main()
+    raise SystemExit(main())

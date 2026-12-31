@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.13.0.33] - cp0295 safe backend restart
+
+- Administrator-only graceful desktop restart from Project Maintenance.
+- Refuses active jobs; same-port relaunch and browser verification.
+- Synchronizes active launcher and application version references.
+
 ## [2.13.0.32] - cp0294 auto model selection and batch stage scoring
 
 - Automatic validated YOLO selection; gated VLM candidate recommendation.

@@ -1,0 +1,8 @@
+{
+  "version": "2.13.0.33",
+  "checkpoint": "cp0295-safe-backend-restart",
+  "display_name": "HelioRise \u2014 Solar PV Thermography Workstation",
+  "package_scope": "Safe desktop backend restart; 16 targeted restart/startup/proxy tests passed. Live same-port restart requires initial manual launcher activation; not yet runtime verified.",
+  "built_utc": "2026-12-31T02:40:39.245056+00:00",
+  "parent_archive": "HelioRise_v2.13.0.32_cp0294.zip"
+}

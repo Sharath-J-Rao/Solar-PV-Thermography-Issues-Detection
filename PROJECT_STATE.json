@@ -1,10 +1,10 @@
 {
   "project": "HelioRise",
-  "version": "2.13.0.32",
-  "archive_filename": "HelioRise_v2.13.0.32_cp0294.zip",
-  "parent_filename": "HelioRise_v2.13.0.31_cp0293.zip",
-  "source_revision": "Derived from main 1529d196e8c8ac9e506fa779555a8b97b79a2368",
-  "last_verified_build": "Automatic validated checkpoint selection, bounded quick VLM sampling, pre-feedback stage scoring. 18 tests passed; unrelated local XML dependency absent; JS syntax passed.",
+  "version": "2.13.0.33",
+  "archive_filename": "HelioRise_v2.13.0.33_cp0295.zip",
+  "parent_filename": "HelioRise_v2.13.0.32_cp0294.zip",
+  "source_revision": "Derived from main 24963d0ffe5837e5be042c29d178c84f78fb393b",
+  "last_verified_build": "Safe desktop backend restart; 16 targeted restart/startup/proxy tests passed. Live same-port restart requires initial manual launcher activation; not yet runtime verified.",
   "completed_ids": [
     "HR-22-DEP-01",
     "HR-22-DEP-02",

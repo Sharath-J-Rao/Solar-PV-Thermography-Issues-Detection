@@ -12,10 +12,10 @@ if not "%LAUNCH_EXIT%"=="0" (
 exit /b %LAUNCH_EXIT%
 :installer_locked
 set "SOLARPV_INSTALL_LOCK_HELD="
-title HelioRise v2.13.0.32
+title HelioRise v2.13.0.33
 for %%I in ("%~dp0.") do set "APP_ROOT=%%~fI"
 cd /d "%APP_ROOT%"
-set "APP_VERSION=2.13.0.32"
+set "APP_VERSION=2.13.0.33"
 set "APP_CHECKPOINT=cp0129-picker-scheduler-guards"
 set "RUNTIME_DEPS_REV=9"
 set "INSTALL_DIR="
@@ -275,7 +275,16 @@ if exist "%INSTALL_DIR%\logs\application.log" (
         if %%~zL GEQ 10485760 move /y "%INSTALL_DIR%\logs\application.log" "%INSTALL_DIR%\logs\application.log.1" >nul 2>nul
     )
 )
+set "SOLARPV_BACKEND_RESTART_SUPERVISED=1"
+:run_supervised_backend
 "%PYTHON%" "%APP_DIR%\run_api.py" >> "%INSTALL_DIR%\logs\application.log" 2>&1
+rem Only the graceful, verified backend-restart exit code triggers a new process.
+if errorlevel 75 if not errorlevel 76 (
+    echo       Restarting backend on the same local port...
+    set "SOLARPV_BACKEND_RESTART_EXPECTED_PORT=8765"
+    timeout /t 2 /nobreak >nul
+    goto :run_supervised_backend
+)
 if errorlevel 1 (
     del /q "%FAST_READY_MARKER%" >nul 2>nul
     goto :fail

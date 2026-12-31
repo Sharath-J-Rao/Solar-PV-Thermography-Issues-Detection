@@ -4626,6 +4626,83 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    # Backend restart is admin-only (new mutating routes fail closed in RBAC).
+    restart_lock = threading.RLock()
+    restart_info = {"instance_id": uuid.uuid4().hex, "pending": False, "error": None, "mutations": 0}
+
+    @app.middleware("http")
+    async def block_mutations_during_backend_restart(request: Request, call_next):
+        if request.method.upper() in {"GET", "HEAD", "OPTIONS"}:
+            return await call_next(request)
+        with restart_lock:
+            if restart_info["pending"]:
+                return JSONResponse(status_code=503, content={"detail": "Backend restart pending. Retry after reconnection."})
+            restart_info["mutations"] += 1
+        try:
+            return await call_next(request)
+        finally:
+            with restart_lock:
+                restart_info["mutations"] -= 1
+
+    def _backend_restart_blocker() -> str | None:
+        # Includes all persistent jobs, plus VLM and scheduler activities outside inference workers.
+        with store.transaction() as conn:
+            count = conn.execute("SELECT COUNT(*) FROM jobs WHERE status IN ('queued','running','preparing','evaluating','merging','detached')").fetchone()[0]
+        if count:
+            return f"{count} active or queued job(s); restart refused."
+        with vlm_training_manager._lock:
+            if vlm_training_manager._state.get("status") in {"queued", "running", "preparing", "merging", "evaluating", "detached"}:
+                return "VLM training/evaluation is active or detached."
+            if vlm_training_manager._proc is not None and vlm_training_manager._proc.poll() is None:
+                return "VLM process is still running."
+        scheduler = getattr(app.state, "training_scheduler_service", None)
+        if scheduler is not None:
+            with scheduler._lock:
+                active = scheduler._state.get("active") or {}
+                if active.get("running") or active.get("status") in {"running", "queued", "starting", "paused"}:
+                    return "Training scheduler owns an active queue."
+        return None
+
+    @app.get("/api/v1/system/backend/restart-status")
+    def backend_restart_status() -> dict[str, Any]:
+        with restart_lock:
+            return {"available": callable(getattr(app.state, "backend_restart_callback", None)),
+                    "version": __version__, "instance_id": restart_info["instance_id"],
+                    "pending": restart_info["pending"], "error": restart_info["error"]}
+
+    @app.post("/api/v1/system/backend/restart")
+    def restart_backend(payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
+        callback = getattr(app.state, "backend_restart_callback", None)
+        if not callable(callback):
+            raise HTTPException(status_code=409, detail="Restart requires the desktop supervisor on port 8765. Launch the updated workstation manually once.")
+        if payload.get("confirm") is not True:
+            raise HTTPException(status_code=422, detail="Explicit restart confirmation is required.")
+        with restart_lock:
+            if restart_info["pending"] or restart_info["mutations"] > 1:
+                raise HTTPException(status_code=409, detail="Other backend operations are still in progress.")
+            blocker = _backend_restart_blocker()
+            if blocker:
+                raise HTTPException(status_code=409, detail=blocker)
+            restart_info.update(pending=True, error=None)
+
+        def finish_restart():
+            # Recheck after the HTTP response and drain all in-flight mutating requests.
+            try:
+                with restart_lock:
+                    blocker = _backend_restart_blocker()
+                    if blocker or restart_info["mutations"]:
+                        restart_info.update(pending=False, error=blocker or "A backend mutation is still in progress.")
+                        return
+                    callback()
+            except Exception as exc:
+                with restart_lock:
+                    restart_info.update(pending=False, error=type(exc).__name__)
+                logging.getLogger(__name__).exception("Safe backend restart refused")
+        timer = threading.Timer(1.5, finish_restart)
+        timer.daemon = True
+        timer.start()
+        return {"accepted": True, "instance_id": restart_info["instance_id"], "message": "Graceful restart scheduled."}
+
     @app.post("/api/v1/system/mcp-source/reload-workers")
     def reload_mcp_workers_endpoint(payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
         """Invalidate Python import caches and recycle warm persistent worker processes so edited Python code loads immediately."""
