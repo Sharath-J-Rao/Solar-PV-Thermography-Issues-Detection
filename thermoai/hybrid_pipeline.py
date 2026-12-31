@@ -721,7 +721,7 @@ def export_vlm_sft_and_rag_package(
     taxonomy = sorted(canonical_class_entries(), key=lambda c: int(c["model_index"]))
     by_idx = {int(c["model_index"]): c for c in taxonomy}
 
-    from .vlm_corpus_collector import resolve_local_site_and_scan_identity, build_site_level_vlm_splits, resolve_vlm_label
+    from .vlm_corpus_collector import resolve_local_site_and_scan_identity, build_site_level_vlm_splits, resolve_vlm_label, balanced_quick_subset
     jobs_to_scan: list[dict[str, Any]] = []
     if job_id:
         j = store.get_job(job_id)
@@ -769,11 +769,42 @@ def export_vlm_sft_and_rag_package(
             cursor = page["next_cursor"]
 
 
+    quick_selected = None
+    quick_val_sites = set()
+    if positive_only and bool((vlm_train_params or {}).get("quick_train")):
+        # Scan metadata only, deduplicate observations, and choose sites BEFORE raster crop extraction.
+        candidates = []
+        quick_seen = set()
+        for job_rec in jobs_to_scan:
+            run_id = str(job_rec["run_id"])
+            req = job_rec.get("request") or {}
+            mod_type = str(req.get("module_type") or "other")
+            for row in reviewed_rows(run_id):
+                ap = str(row.get("asset_path") or "").strip()
+                poly = dict_or_empty(row.get("geometry")).get("polygon") or row.get("polygon") or []
+                if not ap or len(poly) < 3 or not Path(ap).is_file() or row.get("excluded"):
+                    continue
+                ident = resolve_local_site_and_scan_identity(asset_path=ap, site_name=req.get("site_name"),
+                    project_id=project_id, module_type=row.get("module_technology") or mod_type)
+                cls = resolve_vlm_label(row, by_idx)
+                signature = (ident["site_id"], ident["scan_id"], cls, json.dumps([[round(float(v),3) for v in pt[:2]] for pt in poly]))
+                if signature in quick_seen:
+                    continue
+                quick_seen.add(signature)
+                candidates.append({"sample_id": str(row["id"]), "run_id": run_id, "site_id": ident["site_id"], "class_index": cls})
+        split_quick = build_site_level_vlm_splits(candidates, val_fraction=float((vlm_train_params or {}).get("val_size", 0.1) or 0.1))
+        train_quick = balanced_quick_subset(split_quick["train_samples"], 400)
+        eval_quick = balanced_quick_subset(split_quick["val_samples"], 100)
+        quick_selected = {(r["run_id"], r["sample_id"]) for r in train_quick + eval_quick}
+        quick_val_sites = {r["site_id"] for r in eval_quick}
+
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
         for job_rec in jobs_to_scan:
             run_id = str(job_rec["run_id"])
             mod_type = str((job_rec.get("request") or {}).get("module_type") or (job_rec.get("result") or {}).get("module_type") or "other")
             for row in reviewed_rows(run_id):
+                if quick_selected is not None and (run_id, str(row["id"])) not in quick_selected:
+                    continue
                 st = str(row.get("review_status") or "")
                 is_false_pos = bool(row.get("excluded")) or st == "rejected"
                 if positive_only and is_false_pos:
@@ -906,7 +937,15 @@ def export_vlm_sft_and_rag_package(
         }
         if positive_only:
             val_fraction = float((vlm_train_params or {}).get("val_size", 0.10) or 0.0)
-            split = build_site_level_vlm_splits(rag_exemplars, val_fraction=val_fraction) if val_fraction > 0 else {
+            if quick_selected is not None:
+                train_quick_records = [r for r in rag_exemplars if r["site_id"] not in quick_val_sites]
+                eval_quick_records = [r for r in rag_exemplars if r["site_id"] in quick_val_sites]
+                split = {"train_samples": train_quick_records, "val_samples": eval_quick_records,
+                         "train_site_ids": sorted({r["site_id"] for r in train_quick_records}),
+                         "val_site_ids": sorted({r["site_id"] for r in eval_quick_records}),
+                         "leakage_verified": True, "quick_train": True, "warning": None if eval_quick_records else "No independent held-out crops available."}
+            else:
+                split = build_site_level_vlm_splits(rag_exemplars, val_fraction=val_fraction) if val_fraction > 0 else {
                 "train_samples": rag_exemplars, "val_samples": [], "train_site_ids": sorted({x["site_id"] for x in rag_exemplars}),
                 "val_site_ids": [], "leakage_verified": True, "warning": "Evaluation disabled by operator."}
             held_out = {x["sample_id"] for x in split["val_samples"]}

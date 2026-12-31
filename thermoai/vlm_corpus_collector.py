@@ -259,6 +259,33 @@ def _canonical_sample_uid(
     return "vlm-" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20]
 
 
+def balanced_quick_subset(records: list[dict[str, Any]], limit: int, *, seed: int = 42) -> list[dict[str, Any]]:
+    """Deterministically round-robin classes and sites before expensive image cropping."""
+    from collections import defaultdict, deque
+    groups = defaultdict(lambda: defaultdict(deque))
+    for row in sorted(records, key=lambda r: hashlib.sha256(f"{seed}:{r.get('sample_id')}".encode()).hexdigest()):
+        groups[int(row["class_index"])][str(row["site_id"])].append(row)
+    classes = sorted(groups)
+    site_queues = {cls: deque(sorted(groups[cls])) for cls in classes}
+    selected = []
+    while classes and len(selected) < limit:
+        remaining = []
+        for cls in classes:
+            if len(selected) >= limit:
+                break
+            queue = site_queues[cls]
+            if not queue:
+                continue
+            site = queue.popleft()
+            selected.append(groups[cls][site].popleft())
+            if groups[cls][site]:
+                queue.append(site)
+            if queue:
+                remaining.append(cls)
+        classes = remaining
+    return selected
+
+
 def build_site_level_vlm_splits(
     samples: list[dict[str, Any]],
     *,

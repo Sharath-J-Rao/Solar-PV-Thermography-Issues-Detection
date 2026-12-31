@@ -1844,8 +1844,11 @@ class VLMTrainingManager:
                 }
             except Exception:
                 active_vlm_cfg = {}
+        from .model_selection import choose_best_vlm_candidate
+        best_candidate = choose_best_vlm_candidate(reg)
         return {
             **reg,
+            "recommended_candidate": best_candidate,
             "rollback_available": isinstance(reg.get("previous_model"), dict),
             "active_vlm_settings": active_vlm_cfg,
         }
@@ -2336,7 +2339,20 @@ class VLMTrainingManager:
             raise VLMTrainerError("Could not verify the VLM Studio module permission.") from exc
 
         cfg = dict(request_cfg or {})
-        ws_dir = self._resolve_target_vlm_workspace(cfg.get("workspace_dir") or cfg.get("workspace_name"))
+        from .model_selection import choose_best_vlm_candidate
+        explicit_workspace = cfg.get("workspace_dir") or cfg.get("workspace_name")
+        if not explicit_workspace:
+            with self._lock:
+                reg = self._load_vlm_registry_locked()
+            best = choose_best_vlm_candidate(reg)
+            if not best:
+                raise VLMTrainerError("No independently evaluated VLM candidate has passed the promotion gate.")
+            current = (reg.get("current_model") or {}).get("evaluation_summary") or {}
+            current_accuracy = current.get("overall_classification_accuracy")
+            if isinstance(current_accuracy, (int, float)) and float(best["overall_classification_accuracy"]) < current_accuracy:
+                raise VLMTrainerError("The recommended candidate is less accurate than the currently active VLM.")
+            explicit_workspace = best["workspace_dir"]
+        ws_dir = self._resolve_target_vlm_workspace(explicit_workspace)
 
         if ws_dir.name.startswith("ollama_") or (ws_dir / "ollama_prompt_wrapper_manifest.json").is_file():
             raise VLMTrainerError(

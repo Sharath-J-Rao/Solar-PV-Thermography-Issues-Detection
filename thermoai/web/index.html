@@ -20262,6 +20262,7 @@ function DetectPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 	const [calibrationPath, setCalibrationPath] = usePersistedState("det.calibrationPath", "");
 	const [calibrationCrs, setCalibrationCrs] = usePersistedState("det.calibrationCrs", "");
 	const [weightsPath, setWeightsPath] = usePersistedState("det.weightsPath", "");
+	const [autoBestModel, setAutoBestModel] = usePersistedState("det.autoBestModel", true);
 	const [savedModels, setSavedModels] = import_react.useState([]);
 	const [confThresh, setConfThresh] = usePersistedState("det.confThresh", () => Number(SERVER_SETTINGS_CACHE?.DETECTION?.Conf ?? 0.25) || 0.25);
 	const [running, setRunning] = import_react.useState(false);
@@ -20639,7 +20640,7 @@ function DetectPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 				name: m.name || m.label || shortPath(m.weights_path || m.path || "", 2)
 			})).filter((m) => m.path);
 			setSavedModels(list);
-			if (!weightsPath && res?.active_weights_path) setWeightsPath(res.active_weights_path);
+			// Keep automatic selection on the server; do not pin a formerly active checkpoint.
 		} catch {
 			setSavedModels([]);
 		}
@@ -20681,7 +20682,7 @@ function DetectPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 				raw_folder_path: inferMode !== "orthomosaic_only" ? rawFolderPath.trim() || null : null,
 				calibration_path: calibrationPath.trim() || void 0,
 				calibration_crs: calibrationCrs.trim() || void 0,
-				weights_path: weightsPath.trim() || void 0,
+				weights_path: autoBestModel ? void 0 : weightsPath.trim() || void 0,
 				conf: confThresh,
 				iou: nmsIou,
 				class_agnostic_nms: crossClassNms,
@@ -20959,7 +20960,7 @@ function DetectPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 		const curBatchKey = `${batchRoot.trim()}|${batchMasterGeojson.trim()}|${(batchModuleType || moduleType || "").trim()}`;
 		const pairs = (lastScannedBatchKeyRef.current === curBatchKey && batchResults.length > 0 && batchResults.every((p) => p.tif_path)) ? batchResults : await scanBatchPairs();
 		if (!pairs || pairs.length === 0) return;
-		if (!weightsPath.trim() && savedModels.length === 0) {
+		if (!autoBestModel && !weightsPath.trim() && savedModels.length === 0) {
 			notify("Select or upload a YOLO26-OBB .pt or .onnx model in Run Setup first.", "warn");
 			onSubTabChange("setup");
 			return;
@@ -20972,7 +20973,7 @@ function DetectPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 				source_root: batchRoot.trim(),
 				master_geojson_path: batchMasterGeojson.trim() || null,
 				module_type: (batchModuleType || moduleType || "").trim() || null,
-				weights_path: weightsPath.trim() || savedModels[0]?.path || null,
+				weights_path: autoBestModel ? null : weightsPath.trim() || null,
 				conf: confThresh,
 				iou: nmsIou,
 				class_agnostic_nms: crossClassNms,
@@ -21403,18 +21404,18 @@ function DetectPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 							})
 						}), /* @__PURE__ */ import_jsx_runtime.jsx(Panel, {
 							title: "2. Model Weights & Launch",
-							description: "Select trained PyTorch (.pt) or ONNX weights and confidence threshold.",
+							description: "Automatic best validated model by default; choose a checkpoint to override.",
 							children: /* @__PURE__ */ import_jsx_runtime.jsxs("div", {
 								className: "space-y-4",
 								children: [
 									/* @__PURE__ */ import_jsx_runtime.jsx(Field, {
-										label: "Saved / uploaded models",
+										label: "Detection model (automatic or manual)",
 										children: /* @__PURE__ */ import_jsx_runtime.jsxs(Select, {
-											value: weightsPath,
-											onChange: (e) => setWeightsPath(e.target.value),
+											value: autoBestModel ? "" : weightsPath,
+											onChange: (e) => { setAutoBestModel(!e.target.value); setWeightsPath(e.target.value); },
 											children: [/* @__PURE__ */ import_jsx_runtime.jsx("option", {
 												value: "",
-												children: "Select saved / uploaded model…"
+												children: "Automatic — best validated model"
 											}), savedModels.map((m) => /* @__PURE__ */ import_jsx_runtime.jsx("option", {
 												value: m.path,
 												children: m.name
@@ -21426,14 +21427,14 @@ function DetectPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 										children: /* @__PURE__ */ import_jsx_runtime.jsxs("div", {
 											className: "flex gap-2",
 											children: [/* @__PURE__ */ import_jsx_runtime.jsx(Input, {
-												value: weightsPath,
-												onChange: (e) => setWeightsPath(e.target.value),
-												placeholder: "/models/best.pt or best.onnx",
+												value: autoBestModel ? "" : weightsPath,
+												onChange: (e) => { setAutoBestModel(!e.target.value); setWeightsPath(e.target.value); },
+												placeholder: "Automatic — or enter a .pt / .onnx path",
 												className: "font-mono text-xs"
 											}), /* @__PURE__ */ import_jsx_runtime.jsx(Button, {
 												variant: "outline",
 												size: "icon",
-												onClick: () => void browsePath(setWeightsPath, "file", "Select YOLO26-OBB Model"),
+												onClick: () => void browsePath((p) => { setAutoBestModel(false); setWeightsPath(p); }, "file", "Select YOLO26-OBB Model"),
 												children: import_jsx_runtime.jsx(FolderOpen, { className: "h-4 w-4" })
 											}),
 											import_jsx_runtime.jsx(ChunkedUploadButton, {
@@ -21445,10 +21446,10 @@ function DetectPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 													if (!u?.path) return;
 													try {
 														const reg = await post("/api/v1/models/register-uploaded", { weights_path: u.path, set_default: true });
-														setWeightsPath(reg?.weights_path || u.path);
+														setAutoBestModel(false); setWeightsPath(reg?.weights_path || u.path);
 														await loadModels();
 													} catch {
-														setWeightsPath(u.path);
+														setAutoBestModel(false); setWeightsPath(u.path);
 													}
 												},
 												notify
@@ -22049,6 +22050,12 @@ batchStatus && /* @__PURE__ */ import_jsx_runtime.jsx("div", {
 											className: "text-[11px] text-red-400",
 											children: toText(r.error)
 										}),
+										r.stage_detection_metrics && Object.entries(r.stage_detection_metrics).map(([stage,m]) => import_jsx_runtime.jsx("div", {
+											className: "text-xs font-mono text-[var(--text-secondary)]",
+											children: `${({yolo_obb:"YOLO OBB",after_yoloe:"After YOLOE",after_vlm:"After VLM"})[stage] || stage}: TP ${m.tp} / FP ${m.fp} / FN ${m.fn} · F1 ${m.f1 == null ? "-" : (100*m.f1).toFixed(1)+"%"}${m.recovered == null ? "" : " · Recovered +"+m.recovered+" / lost "+m.lost}`
+										},stage)),
+										Array.isArray(r.yoloe_pass2_summary) && r.yoloe_pass2_summary.map((y,i) => import_jsx_runtime.jsx("div", {className:"text-xs",children:y.skipped ? "YOLOE skipped: "+(y.skip_reason || "unknown") : "YOLOE executed: "+(y.raw_proposals ?? 0)+" proposals, "+(y.recovered_count ?? 0)+" accepted after gates"},i)),
+										r.vlm_review_summary && import_jsx_runtime.jsx("div",{className:"text-xs",children:r.vlm_review_summary.skipped_reason ? "VLM skipped: "+r.vlm_review_summary.skipped_reason : "VLM reviewed "+(r.vlm_review_summary.reviewed ?? 0)+", reclassified "+(r.vlm_review_summary.reclassified ?? 0)+", rejected "+(r.vlm_review_summary.rejected_fp ?? 0)+(r.macro_proposals == null ? "" : " · Macro proposals: "+r.macro_proposals+" (await review)")}),
 										r.strict_detection_metrics && import_jsx_runtime.jsx("div", {
 												className: "text-xs font-mono text-cyan-400",
 												title: "Before feedback. Each prediction and issue can match once. Precision assumes all issues are labeled.",
@@ -29322,7 +29329,7 @@ function VlmFinetuneView({ vlmStatus, activeJobId, scopeJobOnly, setScopeJobOnly
 					jsxs("div", {
 						children: [
 							h("h1", { className: "text-xl font-semibold tracking-tight text-[var(--text-primary)]", children: "Fine-Tune VLM (LoRA / QLoRA — /api/v1/train/vlm/start)" }),
-							h("p", { className: "mt-1 text-[13px] text-[var(--text-muted)]", children: "Quick Train uses reviewed batch examples, automatic settings and a 50-step training budget. Advanced training is available below." })
+							h("p", { className: "mt-1 text-[13px] text-[var(--text-muted)]", children: "Quick Train uses up to 400 labelled training crops and 100 separate-site validation crops, with automatic settings and a 50-step budget." })
 						]
 					}),
 					jsxs("div", {

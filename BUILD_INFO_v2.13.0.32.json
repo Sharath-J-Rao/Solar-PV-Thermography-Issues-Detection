@@ -1,0 +1,8 @@
+{
+  "version": "2.13.0.32",
+  "checkpoint": "cp0294-auto-models-batch-stages",
+  "display_name": "HelioRise \u2014 Solar PV Thermography Workstation",
+  "package_scope": "Automatic validated checkpoint selection, bounded quick VLM sampling, pre-feedback stage scoring. 18 tests passed; unrelated local XML dependency absent; JS syntax passed.",
+  "built_utc": "2026-12-31T02:29:19.634245+00:00",
+  "parent_archive": "HelioRise_v2.13.0.31_cp0293.zip"
+}

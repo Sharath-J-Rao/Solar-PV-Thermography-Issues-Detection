@@ -23,6 +23,7 @@ def score_issue_detections(
     predictions: Iterable[tuple[Polygon, int, float]],
     *,
     return_outcomes: bool = False,
+    return_reference_matches: bool = False,
 ) -> dict:
     """Greedy confidence-ranked, same-class, one-to-one polygon IoU >= 0.50.
 
@@ -77,6 +78,8 @@ def score_issue_detections(
     }
     if return_outcomes:
         result["outcomes"] = outcomes
+    if return_reference_matches:
+        result["matched_reference_indices"] = sorted(set(range(len(refs))) - available)
     return result
 
 def aggregate_site_detection_metrics(sites: Iterable[dict]) -> dict:

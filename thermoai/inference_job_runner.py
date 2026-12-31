@@ -1311,6 +1311,18 @@ class InferenceJobRunner:
                     or str(_det_cfg_sec.get("YoloeWeights") or "yoloe-26s-seg.pt").strip()
                     or "yoloe-26s-seg.pt"
                 )
+                # Preserve lightweight prediction snapshots only for annotated batch scoring.
+                def _batch_snapshot():
+                    return [
+                        {"polygon": [list(p) for p in (d.get("polygon") or (d.get("geometry") or {}).get("polygon") or [])],
+                         "class_index": d.get("class_index", d.get("model_index", 0)), "confidence": d.get("confidence", 0.0)}
+                        for a in assets if a.get("coordinate_space") == "georeferenced"
+                        for d in (a.get("detections") or [])
+                        if not d.get("excluded") and d.get("review_status") != "rejected"
+                    ]
+                _batch_stages = {}
+                if dict_or_empty(existing_job.get("request")).get("batch_geojson_compare"):
+                    _batch_stages["yolo_obb"] = _batch_snapshot()
                 # Phase 2/3 (YOLOE-AUTO-01): Automatically download & run YOLOE-26 Pass-2 unless explicitly disabled per-job, in Settings, or in Modules & Connectors.
                 if (not _yoloe_explicit_false) and (not _yoloe_mod_explicit_off) and (_yoloe_req or _yoloe_mod_on or _yoloe_settings_auto):
                     try:
@@ -1336,6 +1348,10 @@ class InferenceJobRunner:
                     except Exception as y_exc:
                         logging.warning("YOLOE-26 Pass-2 skipped non-fatally for job %s: %s", job_id, y_exc)
                         completed_result["yoloe_pass2_summary"] = [{"skipped": True, "skip_reason": f"error:{type(y_exc).__name__}"}]
+                if "yoloe_pass2_summary" not in completed_result:
+                    completed_result["yoloe_pass2_summary"] = [{"skipped": True, "skip_reason": "disabled_by_request_or_connector"}]
+                if "yolo_obb" in _batch_stages:
+                    _batch_stages["after_yoloe"] = _batch_snapshot()
                 # VLM-02: Run guarded automated VLM review phase before export & persistence.
                 try:
                     _job_update(job_id, phase="vlm_review", message="Checking automated VLM verification gate…")
@@ -1714,6 +1730,7 @@ class InferenceJobRunner:
                                 else bool(batch_geo_cfg.get("penalize_unmatched_false_positives", False))
                             ),
                             exclude_hotspots_from_2x_weight=bool(batch_geo_cfg.get("exclude_hotspots_from_2x_weight", True)),
+                            stage_predictions=_batch_stages,
                         )
                         # Batch annotations are authoritative; collect after GeoJSON grading, not before.
                         if _conn_reg is None or _conn_reg.is_enabled("site_vlm_collector"):
@@ -1787,6 +1804,8 @@ class InferenceJobRunner:
                             "imported_missed_count": missed_n,
                             "matched_count": matched_n,
                             "strict_detection_metrics": cmp_rep.get("strict_detection_metrics"),
+                            "stage_detection_metrics": cmp_rep.get("stage_detection_metrics"),
+                            "yoloe_recovery_metrics": cmp_rep.get("yoloe_recovery_metrics"),
                             "already_detected_skipped": int(cmp_rep.get("already_detected_skipped") or 0),
                             "matched_geojson_imported_count": int(cmp_rep.get("matched_geojson_imported_count") or 0),
                             "missed_hotspots_1x_count": int(cmp_rep.get("missed_hotspots_1x_count") or 0),

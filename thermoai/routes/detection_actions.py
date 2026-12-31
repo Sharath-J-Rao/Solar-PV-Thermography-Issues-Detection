@@ -1568,7 +1568,14 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
                     continue
         return None
 
-    def _resolve_default_weights_path() -> str | None:
+    def _resolve_default_weights_path(module_type=None) -> str | None:
+        from ..model_selection import choose_best_yolo_model
+        from ..config import load_class_map
+        proj = store.ensure_default_project()
+        best = choose_best_yolo_model(store, proj["id"], module_type=module_type, class_hash=load_class_map().hash,
+            allowed_roots=(hosted_data_root, app_home / "models") if hosted_data_root is not None else ())
+        if best:
+            return best["weights_path"]
         if ui_state is not None:
             try:
                 uvals = ui_state.get() or {}
@@ -1710,6 +1717,10 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
                 "app_version": res_doc.get("app_version") or None,
                 "detections": int(det_count) if det_count is not None and jst == "completed" else None,
                 "strict_detection_metrics": cmp_sum.get("strict_detection_metrics") if jst == "completed" else None,
+                "stage_detection_metrics": cmp_sum.get("stage_detection_metrics") if jst == "completed" else None,
+                "yoloe_pass2_summary": res_doc.get("yoloe_pass2_summary"),
+                "vlm_review_summary": res_doc.get("vlm_review_summary"),
+                "macro_proposals": (res_doc.get("macro_recovery") or {}).get("proposal_count"),
                 "matched": int(matched_count) if matched_count is not None and jst == "completed" else (0 if jst == "completed" and s.get("geojson_path") else None),
                 "missed": int(missed_count) if missed_count is not None and jst == "completed" else (0 if jst == "completed" and s.get("geojson_path") else None),
                 "error": err_msg if jst in {"failed", "interrupted"} or cmp_err else None,
@@ -1875,7 +1886,7 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
             except ValueError as exc:
                 raise HTTPException(status_code=403, detail=str(exc)) from exc
 
-        resolved_w_str = str(body.get("weights_path") or "").strip() or _resolve_default_weights_path()
+        resolved_w_str = str(body.get("weights_path") or "").strip() or _resolve_default_weights_path(body.get("module_type"))
         if not resolved_w_str:
             raise HTTPException(status_code=422, detail="Select or upload a trained YOLO26-OBB .pt or .onnx model in Run Setup first.")
         wp = Path(resolved_w_str).expanduser()

@@ -1,10 +1,10 @@
 {
   "project": "HelioRise",
-  "version": "2.13.0.31",
-  "archive_filename": "HelioRise_v2.13.0.31_cp0293.zip",
-  "parent_filename": "HelioRise_v2.13.0.30_cp0292.zip",
-  "source_revision": "Derived from main aef13216dca171ce53d8048077641f2cf04732f1",
-  "last_verified_build": "Batch VLM original class preservation and one-click quick training; 11 targeted tests and JavaScript syntax passed. Live runtime pending restart.",
+  "version": "2.13.0.32",
+  "archive_filename": "HelioRise_v2.13.0.32_cp0294.zip",
+  "parent_filename": "HelioRise_v2.13.0.31_cp0293.zip",
+  "source_revision": "Derived from main 1529d196e8c8ac9e506fa779555a8b97b79a2368",
+  "last_verified_build": "Automatic validated checkpoint selection, bounded quick VLM sampling, pre-feedback stage scoring. 18 tests passed; unrelated local XML dependency absent; JS syntax passed.",
   "completed_ids": [
     "HR-22-DEP-01",
     "HR-22-DEP-02",

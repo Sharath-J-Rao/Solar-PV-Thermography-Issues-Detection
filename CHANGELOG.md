@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.13.0.32] - cp0294 auto model selection and batch stage scoring
+
+- Automatic validated YOLO selection; gated VLM candidate recommendation.
+- Quick VLM sample budgets and stage-by-stage original, YOLOE and VLM scoring.
+- See docs/CP0294_AUTO_MODELS_AND_BATCH_STAGES.md for limitations and tests.
+
 ## [2.13.0.31] - cp0293 dual batch and quick VLM training
 
 - Preserve original annotated classes for VLM positives; collect after GeoJSON grading.

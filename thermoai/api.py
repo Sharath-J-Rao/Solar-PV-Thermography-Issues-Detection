@@ -4866,7 +4866,11 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                         })
         except Exception:
             logging.getLogger(__name__).debug("Non-fatal fallback at line 3359", exc_info=True)
-        return {"models": items, "active_weights_path": active_path}
+        from .model_selection import choose_best_yolo_model
+        from .config import load_class_map
+        best = choose_best_yolo_model(store, proj["id"], class_hash=load_class_map().hash,
+            allowed_roots=(hosted_data_root, app_home / "models") if hosted_data_root is not None else ())
+        return {"models": items, "active_weights_path": active_path, "recommended_weights_path": (best or {}).get("weights_path"), "recommended_model": best}
 
     @app.post("/api/v1/models/register-uploaded", status_code=201)
     def register_uploaded_model(payload: dict[str, Any]) -> dict[str, Any]:
@@ -5268,6 +5272,13 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 raise HTTPException(status_code=422, detail="Standalone thermal batch uses a folder of raw images, not an orthomosaic file.")
             _raw_image_paths(request.raw_folder_path)
         def _resolve_active_model_path() -> str | None:
+            from .model_selection import choose_best_yolo_model
+            from .config import load_class_map
+            proj = store.ensure_default_project()
+            best = choose_best_yolo_model(store, proj["id"], module_type=request.module_type, class_hash=load_class_map().hash,
+                allowed_roots=(hosted_data_root, app_home / "models") if hosted_data_root is not None else ())
+            if best:
+                return best["weights_path"]
             try:
                 _ui_vals = ui_state.get()
                 saved = str(_ui_vals.get("weightsPath") or _ui_vals.get("p.weightsPath") or "").strip()

@@ -778,6 +778,7 @@ def import_missed_issues_from_geojson(
     containment_threshold: float = 0.45,
     min_area_px: float = 4.0,
     refresh_detection_module_association: Callable[[str, str], Any] | None = None,
+    stage_predictions: dict[str, list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """Compare an external manual GeoJSON against active detections on an orthomosaic and import only missed issues."""
     from .geo import coerce_affine as _coerce_affine
@@ -946,6 +947,8 @@ def import_missed_issues_from_geojson(
 
     from .obb import SPANNING_STRING_CLASS_INDICES, SUB_STRING_THERMAL_CLASS_INDICES
 
+    from .module_types import consolidate_class_index_for_technology
+    scoring_consolidated = bool((job.get("request") or {}).get("consolidate_technology_classes", True))
     existing_polys: list[Polygon] = []
     existing_classes: list[int] = []
     existing_det_rows: list[dict[str, Any]] = []
@@ -957,7 +960,7 @@ def import_missed_issues_from_geojson(
         epoly = _to_comparison_poly(geom_pts)
         if epoly is not None:
             existing_polys.append(epoly)
-            existing_classes.append(c_idx)
+            existing_classes.append(consolidate_class_index_for_technology(c_idx, norm_mod_type, consolidate=scoring_consolidated))
             existing_det_rows.append(item)
 
     matched_existing_indices: set[int] = set()
@@ -1363,10 +1366,34 @@ def import_missed_issues_from_geojson(
             upd_res = dict(raw_j["result"])
             upd_res["detection_count"] = upd_res["persisted_detection_count"] = store.active_detection_count(run_id)
             store.update_job(job_id, result=upd_res)
+    # Compare all stages against identical, unchanged annotation references.
+    stage_scores = {}
+    previous_hits = None
+    for stage, rows in (stage_predictions or {}).items():
+        preds = []
+        for row in rows:
+            cls = int(row.get("class_index", 0))
+            if by_index.get(cls, {}).get("name") in _LAYOUT_SKIP_CLASS_NAMES:
+                continue
+            poly = _to_comparison_poly(row.get("polygon") or [])
+            if poly is not None:
+                preds.append((poly, consolidate_class_index_for_technology(cls, norm_mod_type, consolidate=scoring_consolidated), float(row.get("confidence") or 0.0)))
+        score = score_issue_detections(scoring_refs, preds, return_reference_matches=True)
+        hits = set(score.pop("matched_reference_indices"))
+        stage_scores[stage] = {k: score[k] for k in ("tp", "fp", "fn", "precision", "recall", "f1")}
+        if previous_hits is not None:
+            stage_scores[stage].update(recovered=len(hits - previous_hits), lost=len(previous_hits - hits))
+        previous_hits = hits
+    if stage_scores:
+        score = score_issue_detections(scoring_refs, ((p, c, float(r.get("confidence") or 0.0)) for p,c,r in zip(existing_polys,existing_classes,existing_det_rows)), return_reference_matches=True)
+        hits = set(score.pop("matched_reference_indices"))
+        stage_scores["after_vlm"] = {k: score[k] for k in ("tp", "fp", "fn", "precision", "recall", "f1")}
+        stage_scores["after_vlm"].update(recovered=len(hits - previous_hits), lost=len(previous_hits - hits))
     return {
         "status": "completed",
         "job_id": job_id,
         "asset_path": str(ortho_path),
+        "stage_detection_metrics": stage_scores,
         "input_crs": input_crs.to_string(),
         "orthomosaic_crs": raster_crs.to_string(),
         "total_geojson_features": len(features),
