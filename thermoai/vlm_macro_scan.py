@@ -395,6 +395,8 @@ def scan_job_for_macro_anomalies(
     vlm_caller: Callable[..., dict[str, Any]] | None = None,
     clock_fn: Callable[[], float] = time.monotonic,
     cancel_event: Any | None = None,
+    _target: dict[str, Any] | None = None,
+    _existing_detections: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Two-level fast/deep VLM macro anomaly scan with deterministic window ranking, latency budget & honest partial status."""
     t_start = clock_fn()
@@ -411,7 +413,8 @@ def scan_job_for_macro_anomalies(
         max_cap = FAST_MODE_MAX_SYNC_BUDGET_S if norm_mode == "fast" else DEEP_MODE_MAX_BUDGET_S
         eff_budget_s = min(max_cap, raw_b)
 
-    target = _resolve_target_asset_for_job(
+    # Internal inference workers may supply an already validated, in-memory asset.
+    target = dict(_target) if _target is not None else _resolve_target_asset_for_job(
         store, job_id, asset_path=asset_path, hosted_data_root=hosted_data_root
     )
     cmap = load_class_map()
@@ -430,13 +433,15 @@ def scan_job_for_macro_anomalies(
         target["height"] = nat_h
     ov_w, ov_h = overview_img.size
 
-    existing_rows = (
+    existing_rows = _existing_detections if _existing_detections is not None else (
         store.list_detections(target["run_id"], include_retired=False, include_excluded=False)
         if hasattr(store, "list_detections")
         else []
     )
     existing_by_cls: dict[int, list[list[list[float]]]] = {}
     for row in existing_rows:
+        if row.get("excluded"):
+            continue
         g = row.get("geometry") if isinstance(row.get("geometry"), dict) else {}
         poly = g.get("polygon") or row.get("polygon")
         if isinstance(poly, list) and len(poly) >= 3:
@@ -620,7 +625,7 @@ def scan_job_for_macro_anomalies(
 
     preview_url = _render_macro_preview_data_url(
         overview_img, deduped, nat_w=target["width"], nat_h=target["height"]
-    )
+    ) if _target is None else ""
     pending_actions: list[dict[str, Any]] = []
     if deduped and vlm_review_ledger is not None:
         from .vlm_service import stage_vlm_pending_action

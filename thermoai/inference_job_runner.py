@@ -297,6 +297,7 @@ def _run_yoloe_pass2_on_assets_stage(
         weights_path=yoloe_eff_weights,
         app_home=app_home,
         auto_download=yoloe_auto_dl,
+        conf_thresh=0.50,  # Conservative secondary candidates; OBB thresholds remain unchanged.
         max_prompts_per_class=max(1, min(12, int(max_prompts_per_class or 5))),
         module_type=str(module_type or "other"),
     )
@@ -317,6 +318,7 @@ def _run_yoloe_pass2_on_assets_stage(
                 int(asset_rec.get("height") or 0),
             )
             a_gsd = gsd_doc.get("mean_m_per_px")
+        yoloe_started = time.perf_counter()
         y_res = y_conn.run_on_orthomosaic(
             pass1_detections=list(asset_rec.get("detections") or []),
             image_rgb=a_rgb,
@@ -357,6 +359,7 @@ def _run_yoloe_pass2_on_assets_stage(
             "prompts_dropped_count": y_res.prompts_dropped_count,
             "resolved_weights_path": y_res.resolved_weights_path,
             "model_inference_calls": y_res.model_inference_calls,
+            "elapsed_seconds": round(time.perf_counter() - yoloe_started, 3),
             "auto_downloaded": y_res.auto_downloaded,
         })
     if cancellation_requested_fn():
@@ -1389,6 +1392,15 @@ class InferenceJobRunner:
                         module_type=getattr(request, "module_type", None),
                         conn_reg=_conn_reg,
                     )
+                    from .vlm_recovery_stage import scan_independent_candidates
+                    if eff_auto_vlm:
+                        _job_update(job_id, phase="vlm_recovery", message="Scanning independent micro and macro defect candidates.")
+                        completed_result["vlm_recovery_summary"] = scan_independent_candidates(
+                            assets, store=store, job_id=job_id, module_type=module_type,
+                            conn_reg=_conn_reg, cancel_check=cancellation_requested,
+                        )
+                    _job_update(job_id, phase="vlm_review", message="Verifying recovery candidates with the configured VLM.")
+                    vlm_started = time.perf_counter()
                     vlm_rev_summary = run_automated_vlm_review_on_assets(
                         assets,
                         auto_vlm_review=eff_auto_vlm,
@@ -1397,7 +1409,9 @@ class InferenceJobRunner:
                         module_type=getattr(request, "module_type", None),
                         cancel_check=lambda _cp=cancel_path: _cp.exists(),
                         site_reference_fn=site_reference_fn,
+                        max_candidates=24, budget_seconds=25.0,
                     )
+                    vlm_rev_summary["elapsed_seconds"] = round(time.perf_counter() - vlm_started, 3)
                     completed_result["vlm_review_summary"] = vlm_rev_summary
                     if cancellation_requested():
                         raise InferenceCancelled("Inference job cancelled during automated VLM review.")
@@ -1406,6 +1420,18 @@ class InferenceJobRunner:
                 except Exception as vlm_exc:
                     logging.warning("Automated VLM review phase skipped non-fatally for job %s: %s", job_id, vlm_exc)
                     completed_result["vlm_review_summary"] = {"enabled": True, "skipped_reason": f"error:{type(vlm_exc).__name__}"}
+                # Only a genuinely verified secondary proposal reaches the final detection set.
+                from .vlm_recovery_stage import retain_verified_recoveries
+                completed_result["recovery_verification"] = retain_verified_recoveries(assets)
+                if isinstance(completed_result.get("vlm_review_summary"), dict):
+                    completed_result["vlm_review_summary"]["recovery_verification"] = completed_result["recovery_verification"]
+                _saved_pass1_count = completed_result.get("pass1_detection_count")
+                total_detections = _sync_post_yoloe_detection_counters(
+                    assets, completed_result,
+                    is_hybrid_raw_mode=(mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK),
+                )
+                if _saved_pass1_count is not None:
+                    completed_result["pass1_detection_count"] = _saved_pass1_count
                 raw_req_dict = dict_or_empty(existing_job.get("request"))
                 batch_geo_cfg = raw_req_dict.get("batch_geojson_compare")
                 compare_requested = bool(

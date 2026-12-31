@@ -139,7 +139,7 @@ def active_defect_index(conn, run_id, asset_id):
 def scan_job_for_micro_anomalies(*, store, vlm_review_ledger, conversation_id, job_id, asset_path=None,
         classes=None, mode="fast", budget_seconds=None, top_k_windows=4, grid_rows=1, grid_cols=1,
         min_confidence=0.55, max_proposals=40, instruction="", hosted_data_root=None,
-        vlm_caller=None, clock_fn=time.monotonic, cancel_event=None):
+        vlm_caller=None, clock_fn=time.monotonic, cancel_event=None, _target=None, _existing_detections=None):
     """Scan selected full-resolution tiles, stage review proposals and report actual coverage."""
     start = clock_fn()
     # Direct connector invocations must obey the same training guard as the HTTP route.
@@ -154,7 +154,8 @@ def scan_job_for_micro_anomalies(*, store, vlm_review_ledger, conversation_id, j
     budget = min(float(budget_seconds or (30 if mode == "fast" else 180)), limit)
     if not math.isfinite(budget) or budget <= 0:
         raise VLMReviewError("Invalid micro scan budget.")
-    target = _resolve_target_asset_for_job(store, job_id, asset_path=asset_path, hosted_data_root=hosted_data_root)
+    # Internal inference workers may supply an already validated, in-memory asset.
+    target = dict(_target) if _target is not None else _resolve_target_asset_for_job(store, job_id, asset_path=asset_path, hosted_data_root=hosted_data_root)
     if not target["asset_id"]:
         raise VLMReviewError("Micro scanner requires an asset linked to this completed run.")
     allowed = resolve_allowed_micro_classes(module_type=target["module_type"], requested_classes=classes)
@@ -211,7 +212,12 @@ def scan_job_for_micro_anomalies(*, store, vlm_review_ledger, conversation_id, j
                     ranked.append((activity["proposal_score"], bounds))
         ranked.sort(key=lambda item: item[0], reverse=True)
         cap = min(16, max(1, int(top_k_windows))) if mode == "fast" else 32
-        if hasattr(store,"connect"):
+        if _existing_detections is not None:
+            existing = DefectIndex()
+            for row in _existing_detections:
+                if not row.get("excluded") and int(row.get("class_index", -1)) not in _LAYOUT_CLASSES:
+                    existing.add(row.get("polygon") or [])
+        elif hasattr(store,"connect"):
             with closing(store.connect()) as conn:
                 existing = active_defect_index(conn,target["run_id"],target["asset_id"])
         else:
@@ -287,7 +293,7 @@ def scan_job_for_micro_anomalies(*, store, vlm_review_ledger, conversation_id, j
     coverage = round(100*scanned/max(1,len(windows)), 2)
     status = "completed" if scanned == len(windows) and not warning else "partial"
     overview.thumbnail((1280,1280))
-    preview = _render_macro_preview_data_url(overview, proposals, nat_w=w, nat_h=h)
+    preview = _render_macro_preview_data_url(overview, proposals, nat_w=w, nat_h=h) if _target is None else ""
     pending = []
     elapsed = round((clock_fn()-start)*1000,2)
     if proposals and vlm_review_ledger is not None and not (cancel_event is not None and cancel_event.is_set()):

@@ -76,7 +76,7 @@ def test_yoloe_pass2_full_sweep_gates_a_b_c_and_pass1_dedup() -> None:
     def _mock_predictor(_rgb, _prompts):
         return [
             # 1. Valid missed diode defect aligned with 0 deg & sharp edge -> MUST SURVIVE!
-            {"prompt_cls": pos_pid, "confidence": 0.62, "mask_xy": [[220, 220], [260, 220], [260, 240], [220, 240]]},
+            {"prompt_cls": pos_pid, "confidence": 0.62, "mask_xy": np.array([[220, 220], [260, 220], [260, 240], [220, 240]], dtype=np.float64)},
             # 2. Gate A negative terrain prompt match -> MUST REJECT!
             {"prompt_cls": neg_pid, "confidence": 0.80, "mask_xy": [[140, 140], [180, 140], [180, 160], [140, 160]]},
             # 3. Duplicate overlapping Pass-1 p1-1 -> MUST DEDUP!
@@ -113,6 +113,8 @@ def test_yoloe_pass2_full_sweep_gates_a_b_c_and_pass1_dedup() -> None:
     assert rec["review_status"] == "needs_review"
     assert rec["class_index"] == 2
     assert rec["yolo_original_class_index"] == 2
+    assert "mask_xy" not in rec  # Raw ndarray must never reach persistence.
+    json.dumps(res.recoveries, allow_nan=False)
 
 
 def test_enable_yoloe_pass2_disables_legacy_heuristic_brightness_scanners(tmp_path: Path) -> None:

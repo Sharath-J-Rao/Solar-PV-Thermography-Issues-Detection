@@ -3434,6 +3434,8 @@ class SQLiteStore:
                         "app_version", "detection_count",
                         "batch_geojson_compare_summary", "batch_geojson_compare_error",
                         "image_detection_zip_path", "image_detection_zip_error",
+                        "yoloe_pass2_summary", "vlm_review_summary", "macro_recovery",
+                        "vlm_recovery_summary", "recovery_verification",
                     ):
                         if k in res_doc:
                             slim_res[k] = res_doc[k]

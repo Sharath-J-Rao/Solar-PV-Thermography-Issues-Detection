@@ -984,6 +984,7 @@ class YOLOEPass2Connector:
 
         from shapely.geometry import Polygon as _ShpPolygon
 
+        from shapely.strtree import STRtree
         pass1_polys = []
         for det in pass1_detections:
             poly_pts = det.polygon if isinstance(det, OBBDetection) else (det.get("polygon") or ())
@@ -994,6 +995,7 @@ class YOLOEPass2Connector:
                 if not p.is_empty and p.area > 0:
                     pass1_polys.append(p)
 
+        pass1_tree = STRtree(pass1_polys) if pass1_polys else None
         cmap = load_class_map()
         try:
             norm_mt = normalize_module_type(self.config.module_type, allow_mixed=True)
@@ -1050,10 +1052,12 @@ class YOLOEPass2Connector:
                 continue
             cand["polygon"] = [[float(x), float(y)] for x, y in obb_corners]
 
-            # Pass-1 deduplication (IoU >= 0.20 or containment >= 0.55)
+            # Spatial index returns only overlapping envelopes; exact IoU gates are unchanged.
+            nearby = pass1_tree.query(_ShpPolygon(obb_corners)) if pass1_tree is not None else []
+            nearby_polys = [pass1_polys[int(p)] if isinstance(p, (int, np.integer)) else p for p in nearby]
             if _is_duplicate_of_pass1(
                 obb_corners,
-                pass1_polys,
+                nearby_polys,
                 iou_thresh=self.config.dedup_iou_thresh,
                 containment_thresh=self.config.dedup_containment_thresh,
             ):
@@ -1109,6 +1113,8 @@ class YOLOEPass2Connector:
             cand["review_status"] = "needs_review"
             cand["yolo_original_class_index"] = int(cand["class_index"])
             cand["yolo_original_class_name"] = str(cand["class_name"])
+            # The dense segmentation mask is temporary; only the final OBB is persisted.
+            cand.pop("mask_xy", None)
             out.recoveries.append(cand)
 
         return out
@@ -1196,15 +1202,20 @@ class YOLOEPass2Connector:
         if self._model is None:
             load_target = self._resolved_weights_path or self.config.weights_path
             self._model = YOLOE(str(load_target))
+            self._visual_prompt_ready = False
+        # YOLOE stores the reference VPE in the model after the first successful prediction.
+        # Subsequent tiles use the same learned embeddings, without re-encoding or rebuilding predictors.
+        prompt_kwargs = {} if self._visual_prompt_ready else {
+            "refer_image": refer_rgb, "visual_prompts": visual_prompts, "predictor": YOLOEVPSegPredictor,
+        }
         results = self._model.predict(
             source=tile_rgb,
-            refer_image=refer_rgb,
-            visual_prompts=visual_prompts,
-            predictor=YOLOEVPSegPredictor,
             conf=float(self.config.conf_thresh),
             imgsz=max(256, int(self.config.tile_size or 1024)),
             verbose=False,
+            **prompt_kwargs,
         )
+        self._visual_prompt_ready = getattr(getattr(self._model, "model", None), "pe", None) is not None
         self._model_inference_calls = getattr(self, "_model_inference_calls", 0) + 1
         proposals: list[dict[str, Any]] = []
         for res in results or []:
@@ -1511,5 +1522,5 @@ class YOLOEPass2Connector:
         except Exception as exc:
             if type(exc).__name__ in {"InferenceCancelled", "TrainingCancelled", "DatasetBuildCancelled", "CancelledError"}:
                 raise
-            logging.getLogger(__name__).debug("Disk-streaming YOLOE tile sweep failed for %s", asset_path, exc_info=True)
-            return [], int(width or 0), int(height or 0), 0, 0
+            logging.getLogger(__name__).warning("Disk-streaming YOLOE tile sweep failed for %s", asset_path, exc_info=True)
+            raise RuntimeError("YOLOE disk tile sweep failed") from exc

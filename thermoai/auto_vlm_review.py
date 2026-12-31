@@ -218,6 +218,7 @@ def build_default_auto_vlm_verifier(
     module_type: str | None = None,
     max_candidates: int = 40,
     site_reference_fn: Any = None,
+    budget_seconds: float | None = None,
 ) -> Any:
     """Build a fault-isolated live multimodal Gate-D VLM verifier backed by `ai_provider.chat(target='vlm_strict')`.
 
@@ -231,18 +232,25 @@ def build_default_auto_vlm_verifier(
     from .yoloe_pass2 import load_thermal_prompt_manifest
 
     manifest = load_thermal_prompt_manifest()
+    from threading import Lock
     call_counter = [0]
+    counter_lock = Lock()
+    import time
+    deadline = time.monotonic() + float(budget_seconds) if budget_seconds is not None else None
     cap = max(1, min(200, int(max_candidates)))
 
     def _verifier(asset: dict[str, Any], det: dict[str, Any]) -> dict[str, Any] | None:
-        if call_counter[0] >= cap:
-            return {"vlm_action": "uncertain", "confidence": 0.0, "uncertain": True, "rationale": "Per-job auto VLM cap reached"}
-        call_counter[0] += 1
+        with counter_lock:
+            if deadline is not None and time.monotonic() >= deadline:
+                return {"_not_run_reason": "Auto VLM time budget reached"}
+            if call_counter[0] >= cap:
+                return {"_not_run_reason": "Per-job auto VLM cap reached"}
+            call_counter[0] += 1
         tech_key = normalize_vlm_technology_context(module_type)
         tech_meta = (manifest.get("technologies") or {}).get(tech_key) or {}
         crop_uris = _encode_auto_vlm_crop_data_uris(asset, det, max_raw_views=2)
         if not crop_uris:
-            return {"vlm_action": "uncertain", "confidence": 0.0, "uncertain": True, "rationale": "Current thermal evidence unavailable"}
+            return {"_not_run_reason": "Current thermal evidence unavailable"}
         references, ref_uris = [], []
         if site_reference_fn is not None:
             # Historical images stay local; do not include them if any configured fallback is remote.
@@ -302,7 +310,10 @@ def build_default_auto_vlm_verifier(
         ]
         # Enforce local-only at dispatch as well, even if provider configuration changes.
         local_options = {"local_only": True} if ref_uris else {}
-        resp = ai_provider.chat(messages, max_tokens=220, temperature=0.1, target="vlm_strict", timeout=30.0, **local_options)
+        remaining = 30.0 if deadline is None else deadline - time.monotonic()
+        if remaining <= 0:
+            return {"_not_run_reason": "Auto VLM time budget reached"}
+        resp = ai_provider.chat(messages, max_tokens=220, temperature=0.1, target="vlm_strict", timeout=min(30.0, remaining), **local_options)
         raw_text = strip_vlm_thinking_blocks(str(resp.get("content") or "")).strip()
         parsed: dict[str, Any] = {}
         try:
@@ -334,6 +345,8 @@ def run_automated_vlm_review_on_assets(
     module_type: str | None = None,
     vlm_verifier_fn: Any = None,
     max_concurrency: int = 4,
+    max_candidates: int = 40,
+    budget_seconds: float | None = None,
     cancel_check: Any = None,
     enforce_hierarchy: bool = True,
     site_reference_fn: Any = None,
@@ -357,6 +370,7 @@ def run_automated_vlm_review_on_assets(
         "reviewed": 0,
         "model_responses": 0,
         "models_used": [],
+        "not_reviewed": 0,
         "reclassified": 0,
         "rejected_fp": 0,
         "confirmed": 0,
@@ -381,10 +395,12 @@ def run_automated_vlm_review_on_assets(
                 det["yolo_original_class_index"] = c_idx
             if not det.get("yolo_original_class_name"):
                 det["yolo_original_class_name"] = c_name
-            if det.get("raw_yolo_class_index") is None:
-                det["raw_yolo_class_index"] = det["yolo_original_class_index"]
-            if not det.get("raw_yolo_class_name"):
-                det["raw_yolo_class_name"] = det["yolo_original_class_name"]
+            # Independent proposals must not masquerade as original YOLO training detections.
+            if not str(det.get("detection_source") or "").startswith("vlm_"):
+                if det.get("raw_yolo_class_index") is None:
+                    det["raw_yolo_class_index"] = det["yolo_original_class_index"]
+                if not det.get("raw_yolo_class_name"):
+                    det["raw_yolo_class_name"] = det["yolo_original_class_name"]
             if not det.get("module_technology"):
                 det["module_technology"] = norm_tech
             det.setdefault("vlm_reviewed", False)
@@ -401,7 +417,7 @@ def run_automated_vlm_review_on_assets(
             if not ai_provider.configured_vlm_only_providers():
                 summary["skipped_reason"] = "vlm_provider_not_configured"
                 return summary
-            vlm_verifier_fn = build_default_auto_vlm_verifier(module_type=module_type, site_reference_fn=site_reference_fn)
+            vlm_verifier_fn = build_default_auto_vlm_verifier(module_type=module_type, site_reference_fn=site_reference_fn, max_candidates=max_candidates, budget_seconds=budget_seconds)
         except Exception as exc:
             summary["skipped_reason"] = f"vlm_provider_check_error:{type(exc).__name__}"
             return summary
@@ -416,7 +432,7 @@ def run_automated_vlm_review_on_assets(
                 continue
             conf = float(det.get("confidence") or 0.0)
             c_name = str(det.get("class_name") or "")
-            in_doubtful_queue = (0.20 <= conf <= 0.55) or (str(det.get("detection_source") or "") == "yoloe_pass2")
+            in_doubtful_queue = (0.20 <= conf <= 0.55) or (str(det.get("detection_source") or "") in {"yoloe_pass2", "vlm_micro_scan", "vlm_macro_scan"})
             raw_dt = det.get("delta_t_c") if det.get("delta_t_c") is not None else det.get("delta_t")
             try:
                 low_dt_mismatch = (c_name == "diode_failure" and raw_dt is not None and float(raw_dt) < 4.0)
@@ -431,6 +447,8 @@ def run_automated_vlm_review_on_assets(
             if is_flagged:
                 flagged_pairs.append((asset, det, c_name))
 
+    # Prioritize the independent recovery candidates before low-confidence baseline review.
+    flagged_pairs.sort(key=lambda row: (str(row[1].get("detection_source") or "") in {"vlm_micro_scan", "vlm_macro_scan", "yoloe_pass2"}, float(row[1].get("confidence") or 0)), reverse=True)
     summary["candidates"] = len(flagged_pairs)
     if not flagged_pairs:
         return summary
@@ -459,8 +477,15 @@ def run_automated_vlm_review_on_assets(
         if err_msg is not None:
             det["vlm_reviewed"] = False
             det["vlm_rationale"] = err_msg
+            summary["not_reviewed"] += 1
             continue
         if not isinstance(verdict, dict):
+            summary["not_reviewed"] += 1
+            continue
+        if verdict.get("_not_run_reason"):
+            det["vlm_reviewed"] = False
+            det["vlm_rationale"] = str(verdict["_not_run_reason"])
+            summary["not_reviewed"] += 1
             continue
         v_action = str(verdict.get("vlm_action") or verdict.get("action") or "unchanged").strip().casefold()
         if v_action not in _VALID_VLM_ACTIONS:
