@@ -1851,6 +1851,7 @@ class VLMTrainingManager:
             "recommended_candidate": best_candidate,
             "rollback_available": isinstance(reg.get("previous_model"), dict),
             "active_vlm_settings": active_vlm_cfg,
+            "managed_runtime": __import__("thermoai.vlm_managed_runtime", fromlist=["runtime_status"]).runtime_status(),
         }
 
     def _resolve_target_vlm_workspace(self, workspace_ref: str | None = None) -> Path:

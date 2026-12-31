@@ -1253,6 +1253,13 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         accelerator_guard=accelerator_dispatch_guard,
     )
     app.state.vlm_training_manager = vlm_training_manager
+    if deploy_mode != "hosted":
+        # Restore the evaluated adapter service on backend/Windows startup.
+        try:
+            from .vlm_managed_runtime import ensure_selected_runtime
+            ensure_selected_runtime(vlm_training_manager)
+        except Exception:
+            logging.getLogger(__name__).warning("Could not restore the selected trained VLM runtime", exc_info=True)
     from .routes.feedback import build_feedback_router
     app.include_router(build_vlm_training_router(vlm_training_manager))
     app.include_router(build_feedback_router(store=store, app_home=app_home))
@@ -5058,6 +5065,15 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         """Export a trained YOLO checkpoint (ONNX) or VLM LoRA adapter / Ollama domain model."""
         doc = payload if isinstance(payload, dict) else {}
         fmt = str(doc.get("format") or "vlm_ollama").strip().lower()
+        if fmt == "vlm_deploy_managed":
+            from .vlm_managed_runtime import ensure_selected_runtime, runtime_status
+            try:
+                return ensure_selected_runtime(vlm_training_manager, activate=True)
+            except Exception as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if fmt == "vlm_runtime_status":
+            from .vlm_managed_runtime import runtime_status
+            return runtime_status()
         if fmt in {"ollama", "vlm_ollama", "quantized_ollama"}:
             ollama_base = str(doc.get("ollama_base_model") or doc.get("base_ollama_model") or "qwen3-vl:8b-instruct").strip()
             ollama_name = str(doc.get("ollama_model_name") or doc.get("output_model_name") or "solarpv-qwen3vl").strip()
