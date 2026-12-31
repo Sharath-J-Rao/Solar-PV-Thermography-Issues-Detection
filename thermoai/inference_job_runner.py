@@ -1425,6 +1425,14 @@ class InferenceJobRunner:
                 completed_result["recovery_verification"] = retain_verified_recoveries(assets)
                 if isinstance(completed_result.get("vlm_review_summary"), dict):
                     completed_result["vlm_review_summary"]["recovery_verification"] = completed_result["recovery_verification"]
+                if "yolo_obb" in _batch_stages:
+                    _batch_stages["after_vlm"] = _batch_snapshot()
+                # Rectify exported module boxes separately from model recovery metrics.
+                try:
+                    from .module_box_normalization import normalize_module_boxes
+                    completed_result["module_box_normalization"] = normalize_module_boxes(assets, module_dimension_payload)
+                except Exception as box_exc:
+                    logging.warning("Module box normalization skipped for job %s: %s", job_id, box_exc)
                 _saved_pass1_count = completed_result.get("pass1_detection_count")
                 total_detections = _sync_post_yoloe_detection_counters(
                     assets, completed_result,

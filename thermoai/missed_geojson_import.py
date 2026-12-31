@@ -1387,8 +1387,9 @@ def import_missed_issues_from_geojson(
     if stage_scores:
         score = score_issue_detections(scoring_refs, ((p, c, float(r.get("confidence") or 0.0)) for p,c,r in zip(existing_polys,existing_classes,existing_det_rows)), return_reference_matches=True)
         hits = set(score.pop("matched_reference_indices"))
-        stage_scores["after_vlm"] = {k: score[k] for k in ("tp", "fp", "fn", "precision", "recall", "f1")}
-        stage_scores["after_vlm"].update(recovered=len(hits - previous_hits), lost=len(previous_hits - hits))
+        final_stage = "after_module_normalization" if "after_vlm" in stage_scores else "after_vlm"
+        stage_scores[final_stage] = {k: score[k] for k in ("tp", "fp", "fn", "precision", "recall", "f1")}
+        stage_scores[final_stage].update(recovered=len(hits - previous_hits), lost=len(previous_hits - hits))
     return {
         "status": "completed",
         "job_id": job_id,
