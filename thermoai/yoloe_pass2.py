@@ -121,6 +121,7 @@ class YOLOEPass2Result:
     prompts_dropped_count: int = 0
     resolved_weights_path: str | None = None
     auto_downloaded: bool = False
+    model_inference_calls: int = 0  # Count only completed real-model predictions.
 
 
 def _is_valid_torch_pt_file(path: Path) -> bool:
@@ -888,6 +889,7 @@ class YOLOEPass2Connector:
     ) -> YOLOEPass2Result:
         """Sweep full valid orthomosaic with visual-prompt YOLOE-26 and apply Gates A, B, C + Pass-1 dedup."""
         out = YOLOEPass2Result()
+        self._model_inference_calls = 0  # Reset for each asset.
         self._cancel_check = cancel_check
         if not self.config.enabled:
             out.skipped = True
@@ -976,6 +978,7 @@ class YOLOEPass2Connector:
                     out.warnings.append("yoloe_pass2_skipped:disk_tile_reader_unavailable")
                     return out
         finally:
+            out.model_inference_calls = self._model_inference_calls
             self._release_model_vram()
             self._cancel_check = None
 
@@ -1202,6 +1205,7 @@ class YOLOEPass2Connector:
             imgsz=max(256, int(self.config.tile_size or 1024)),
             verbose=False,
         )
+        self._model_inference_calls = getattr(self, "_model_inference_calls", 0) + 1
         proposals: list[dict[str, Any]] = []
         for res in results or []:
             boxes = getattr(res, "boxes", None)

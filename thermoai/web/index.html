@@ -14346,6 +14346,7 @@ async function loadInferenceJobForReview(jobId, classes = []) {
 		assetPath,
 		rasterDims: [Number(firstAsset?.width) || 1024, Number(firstAsset?.height) || 1024],
 		moduleType: summary?.result?.module_type || summary?.request?.module_type || "",
+		modelEvidence: { yoloe_pass2_summary: summary?.result?.yoloe_pass2_summary, vlm_review_summary: summary?.result?.vlm_review_summary },
 		detections: dets
 	};
 }
@@ -20251,6 +20252,8 @@ function DetectPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 	const [forceGrayscale, setForceGrayscale] = usePersistedState("det.forceGrayscale", false);
 	const [multiViewMinFrames, setMultiViewMinFrames] = usePersistedState("det.multiViewMinFrames", "3");
 	const [liveRunMsg, setLiveRunMsg] = import_react.useState("");
+	const [modelEvidence, setModelEvidence] = import_react.useState(null);
+	const [modelPhase, setModelPhase] = import_react.useState("");
 	const [batchGeojsonOnly, setBatchGeojsonOnly] = usePersistedState("det.batchGeojsonOnly", true);
 	const [batchRewardTp, setBatchRewardTp] = usePersistedState("det.batchRewardTp", true);
 	const [batchPenalizeFp, setBatchPenalizeFp] = usePersistedState("det.batchPenalizeFp", false);
@@ -20538,6 +20541,7 @@ function DetectPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 				while (!cancelled) {
 					const st = await api(`/api/v1/detect/${encodeURIComponent(activeJobId)}/status`);
 					const pr = st?.progress || {};
+					setModelPhase(st?.phase || pr.phase || "");
 					setLiveRunMsg(`${pr.message || st?.message || st?.phase || st?.status || "Running"}${pr.tile_total ? ` · tile ${pr.tile_current || 0}/${pr.tile_total}` : (pr.asset_total ? ` · frame ${pr.asset_current || 0}/${pr.asset_total}` : "")}`);
 					if (["completed", "failed", "cancelled", "interrupted"].includes(st?.status || "")) {
 						if (st?.status === "completed") await reopenJob(activeJobId);
@@ -20653,6 +20657,31 @@ function DetectPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 			notify(err instanceof Error ? err.message : "Server file browser unavailable.", "warn");
 		}
 	}
+	// Evidence badges use returned inference counters; configuration alone is not execution.
+	function renderModelPipelineStatus(isBatch) {
+		const rows = isBatch ? batchResults : modelEvidence ? [modelEvidence] : [];
+		const sites = rows.filter(r => !r.skipped_already_done);
+		const y = sites.flatMap(r => Array.isArray(r.yoloe_pass2_summary) ? r.yoloe_pass2_summary : []);
+		const v = sites.map(r => r.vlm_review_summary).filter(Boolean);
+		const yCalls = y.reduce((n,s) => n + Number(s.model_inference_calls || 0),0);
+		const vCalls = v.reduce((n,s) => n + Number(s.model_responses || 0),0);
+		const yNames = [...new Set(y.filter(s => s.model_inference_calls > 0).map(s => String(s.resolved_weights_path || "").split(/[\\/]/).pop()).filter(Boolean))];
+		const vNames = [...new Set(v.flatMap(s => Array.isArray(s.models_used) ? s.models_used : []))];
+		const phase = isBatch ? sites.find(r => r.status === "running")?.phase : running ? modelPhase : "";
+		const badge = (name, enabled, calls, evidence, names, stage, detail, reason) => {
+			const state = phase === stage ? "Pass in progress" : calls > 0 ? "Confirmed used" : evidence ? reason : enabled ? "Enabled · loads on demand" : "Disabled";
+			return import_jsx_runtime.jsxs("div", { className:"min-w-0 flex-1 rounded-md border border-[var(--border)] px-3 py-2", children:[
+				import_jsx_runtime.jsxs("div",{className:"flex flex-wrap items-center gap-2 text-xs font-semibold",children:[name,import_jsx_runtime.jsx("span",{className:calls>0 ? "text-emerald-400" : phase===stage ? "text-cyan-400" : "text-[var(--text-muted)]",children:state})]}),
+				import_jsx_runtime.jsx("div",{className:"text-xs break-words text-[var(--text-secondary)] mt-1",children:[names.join(", "),detail].filter(Boolean).join(" · ")})
+			]});
+		};
+		const yReason = y.some(s=>s.model_inference_calls == null && !s.skipped) ? "Legacy run · unverified" : y.length && y.every(s=>s.skipped) ? "Skipped: "+(y[0].skip_reason || "unknown") : "No model predictions";
+		const vReason = v.some(s=>s.model_responses == null && s.reviewed>0) ? "Legacy run · unverified" : v.length && v.every(s=>s.skipped_reason) ? "Skipped: "+v[0].skipped_reason : v.some(s=>s.candidates>0) ? "No model responses" : "No candidates";
+		return import_jsx_runtime.jsxs("div",{className:"flex flex-wrap gap-2",children:[
+			badge("YOLOE",enableYoloePass2 && modEnabledMap.yoloe_pass2!==false,yCalls,y.length,yNames,"yoloe_pass2",yCalls ? yCalls+" predictions · "+y.reduce((n,s)=>n+Number(s.recovered_count||0),0)+" recovered" : yoloeWeightsPath,yReason),
+			badge("VLM",autoVlmReview && modEnabledMap.vlm_auto_review!==false,vCalls,v.length,vNames,"vlm_review",vCalls ? vCalls+" model responses · "+v.reduce((n,s)=>n+Number(s.reclassified||0),0)+" reclassified · "+v.reduce((n,s)=>n+Number(s.rejected_fp||0),0)+" rejected" : "",vReason)
+		]});
+	}
 	async function runDetection() {
 		if (!moduleType) {
 			notify("Select a PV module technology before starting inference.", "warn");
@@ -20670,6 +20699,8 @@ function DetectPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 			return;
 		}
 		setRunning(true);
+		setModelEvidence(null);
+		setModelPhase("");
 		setDetections([]);
 		setLiveRunMsg("Submitting inference job…");
 		appendClientLog(`Submitting ${inferMode} detection (${moduleType || "auto"})…`);
@@ -20728,6 +20759,7 @@ function DetectPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 					await new Promise((r) => setTimeout(r, 950));
 					const st = await api(`/api/v1/detect/${encodeURIComponent(jid)}/status`);
 					const pr = st?.progress || {};
+					setModelPhase(st?.phase || pr.phase || "");
 					setLiveRunMsg(`${pr.message || st?.message || st?.phase || st?.status || "Running"}${pr.tile_total ? ` · tile ${pr.tile_current || 0}/${pr.tile_total}` : (pr.asset_total ? ` · frame ${pr.asset_current || 0}/${pr.asset_total}` : "")}`);
 					if (["completed", "failed", "cancelled", "interrupted"].includes(st?.status || "")) {
 						await refreshLiveProcessLog("detect", jid);
@@ -20783,6 +20815,7 @@ function DetectPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 			if (reqGen !== detectReopenGenRef.current) return;
 			setActiveJobId(jobId);
 			setDetections(loaded.detections);
+			setModelEvidence(loaded.modelEvidence || null);
 			if (loaded.assetPath) setAssetPath(loaded.assetPath);
 			if (loaded.moduleType) setModuleType(loaded.moduleType);
 			onJobLoaded?.(loaded);
@@ -21197,7 +21230,7 @@ function DetectPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 					}), /* @__PURE__ */ import_jsx_runtime.jsx("p", {
 						className: "mt-1 text-[13px] text-[var(--text-muted)]",
 						children: "Configure your orthomosaic or raw thermal imagery, select YOLO26-OBB weights, and launch detection. Results open directly on the Review page."
-					})] }), /* @__PURE__ */ import_jsx_runtime.jsxs("div", {
+					})] }), renderModelPipelineStatus(false), /* @__PURE__ */ import_jsx_runtime.jsxs("div", {
 						className: "grid grid-cols-1 gap-5 lg:grid-cols-2",
 						children: [/* @__PURE__ */ import_jsx_runtime.jsx(Panel, {
 							title: "1. Asset, Reflectance & Workflow",
@@ -21530,7 +21563,7 @@ function DetectPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 					}), /* @__PURE__ */ import_jsx_runtime.jsx("p", {
 						className: "mt-1 text-[13px] text-[var(--text-muted)]",
 						children: "Pair orthomosaics (.tif) with reference GeoJSONs, run batch inference, compare predictions, and automatically log missed defects."
-					})] }), /* @__PURE__ */ import_jsx_runtime.jsxs("div", {
+					})] }), renderModelPipelineStatus(true), /* @__PURE__ */ import_jsx_runtime.jsxs("div", {
 						className: "grid grid-cols-1 gap-5 lg:grid-cols-2",
 						children: [/* @__PURE__ */ import_jsx_runtime.jsx(Panel, {
 							title: "Batch Source Configuration",
@@ -22054,8 +22087,8 @@ batchStatus && /* @__PURE__ */ import_jsx_runtime.jsx("div", {
 											className: "text-xs font-mono text-[var(--text-secondary)]",
 											children: `${({yolo_obb:"YOLO OBB",after_yoloe:"After YOLOE",after_vlm:"After VLM"})[stage] || stage}: TP ${m.tp} / FP ${m.fp} / FN ${m.fn} · F1 ${m.f1 == null ? "-" : (100*m.f1).toFixed(1)+"%"}${m.recovered == null ? "" : " · Recovered +"+m.recovered+" / lost "+m.lost}`
 										},stage)),
-										Array.isArray(r.yoloe_pass2_summary) && r.yoloe_pass2_summary.map((y,i) => import_jsx_runtime.jsx("div", {className:"text-xs",children:y.skipped ? "YOLOE skipped: "+(y.skip_reason || "unknown") : "YOLOE executed: "+(y.raw_proposals ?? 0)+" proposals, "+(y.recovered_count ?? 0)+" accepted after gates"},i)),
-										r.vlm_review_summary && import_jsx_runtime.jsx("div",{className:"text-xs",children:r.vlm_review_summary.skipped_reason ? "VLM skipped: "+r.vlm_review_summary.skipped_reason : "VLM reviewed "+(r.vlm_review_summary.reviewed ?? 0)+", reclassified "+(r.vlm_review_summary.reclassified ?? 0)+", rejected "+(r.vlm_review_summary.rejected_fp ?? 0)+(r.macro_proposals == null ? "" : " · Macro proposals: "+r.macro_proposals+" (await review)")}),
+										Array.isArray(r.yoloe_pass2_summary) && r.yoloe_pass2_summary.map((y,i) => import_jsx_runtime.jsx("div", {className:"text-xs",children:y.skipped ? "YOLOE skipped: "+(y.skip_reason || "unknown") : (y.model_inference_calls > 0 ? "YOLOE used ("+y.model_inference_calls+" predictions): " : y.model_inference_calls == null ? "YOLOE legacy (unverified): " : "YOLOE no predictions: ")+(y.raw_proposals ?? 0)+" proposals, "+(y.recovered_count ?? 0)+" accepted after gates"},i)),
+										r.vlm_review_summary && import_jsx_runtime.jsx("div",{className:"text-xs",children:r.vlm_review_summary.skipped_reason ? "VLM skipped: "+r.vlm_review_summary.skipped_reason : (r.vlm_review_summary.model_responses > 0 ? "VLM used ("+r.vlm_review_summary.model_responses+" responses), " : r.vlm_review_summary.model_responses == null && r.vlm_review_summary.reviewed > 0 ? "VLM legacy (unverified), " : "VLM not used, ")+"reviewed "+(r.vlm_review_summary.reviewed ?? 0)+", reclassified "+(r.vlm_review_summary.reclassified ?? 0)+", rejected "+(r.vlm_review_summary.rejected_fp ?? 0)+(r.macro_proposals == null ? "" : " · Macro proposals: "+r.macro_proposals+" (await review)")}),
 										r.strict_detection_metrics && import_jsx_runtime.jsx("div", {
 												className: "text-xs font-mono text-cyan-400",
 												title: "Before feedback. Each prediction and issue can match once. Precision assumes all issues are labeled.",

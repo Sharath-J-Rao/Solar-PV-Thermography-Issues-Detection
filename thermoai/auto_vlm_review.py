@@ -315,8 +315,9 @@ def build_default_auto_vlm_verifier(
                 except ValueError:
                     parsed = {}
         if not isinstance(parsed, dict) or not parsed:
-            return {"vlm_action": "uncertain", "confidence": 0.0, "uncertain": True, "model": str(resp.get("model") or ""), "rationale": "Unparseable VLM response"}
-        parsed.setdefault("model", str(resp.get("model") or ""))
+            return {"vlm_action": "uncertain", "confidence": 0.0, "uncertain": True, "model": str(resp.get("model") or ""), "rationale": "Unparseable VLM response", "_model_responded": True}
+        parsed["model"] = str(resp.get("model") or "")  # Trust provider identity, not generated content.
+        parsed["_model_responded"] = True
         parsed["attached_image_views"] = len(crop_uris)
         parsed["site_reference_ids"] = [r["detection_id"] for r in references]
         return parsed
@@ -354,6 +355,8 @@ def run_automated_vlm_review_on_assets(
         "technology": norm_tech,
         "candidates": 0,
         "reviewed": 0,
+        "model_responses": 0,
+        "models_used": [],
         "reclassified": 0,
         "rejected_fp": 0,
         "confirmed": 0,
@@ -480,6 +483,10 @@ def run_automated_vlm_review_on_assets(
         if verdict.get("site_reference_ids"):
             det["vlm_site_reference_ids"] = list(verdict["site_reference_ids"])[:2]
         summary["reviewed"] += 1
+        if verdict.get("_model_responded") is True:
+            summary["model_responses"] += 1
+            if v_model and v_model not in summary["models_used"]:
+                summary["models_used"].append(v_model)
 
         orig_name = str(det.get("yolo_original_class_name") or c_name)
         if v_uncertain or v_conf < float(min_apply_conf):

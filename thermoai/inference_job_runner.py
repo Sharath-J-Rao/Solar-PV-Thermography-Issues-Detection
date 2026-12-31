@@ -329,6 +329,11 @@ def _run_yoloe_pass2_on_assets_stage(
         pass1_count = len(asset_rec.get("detections") or [])
         asset_rec["pass1_detection_count"] = pass1_count
         if y_res.recoveries:
+            # Namespace recovered detections by job, asset and ordinal before review/export/persistence.
+            import hashlib
+            for recovery_index, recovery in enumerate(y_res.recoveries):
+                identity = f"{job_id}:{len(y_summaries)}:{recovery_index}"
+                recovery["id"] = "det-yoloe-" + hashlib.sha256(identity.encode("utf-8")).hexdigest()
             asset_rec.setdefault("detections", []).extend(y_res.recoveries)
         # Priority 5: Keep per-asset detection counters synchronized after YOLOE Pass-2 recoveries.
         asset_rec["yoloe_recovered_count"] = len(y_res.recoveries)
@@ -351,6 +356,7 @@ def _run_yoloe_pass2_on_assets_stage(
             "prompts_retained_count": y_res.prompts_retained_count,
             "prompts_dropped_count": y_res.prompts_dropped_count,
             "resolved_weights_path": y_res.resolved_weights_path,
+            "model_inference_calls": y_res.model_inference_calls,
             "auto_downloaded": y_res.auto_downloaded,
         })
     if cancellation_requested_fn():
