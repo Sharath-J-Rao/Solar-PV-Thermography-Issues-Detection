@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.13.0.36] - cp0298-windows-desktop-supervisor
+
+- Supervise direct Windows backend startup independently of older batch launchers.
+- Enable optional per-user Windows sign-in startup; preserve fixed port and persistent data.
+- Active jobs continue to block graceful restart.
+
 ## [2.13.0.35] - cp0297 MCP maintenance and QGIS transfers
 
 - Add MCP storage, safe cache cleanup, restart and QGIS transfer diagnostics.

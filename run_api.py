@@ -464,4 +464,7 @@ def main() -> int | None:
 
 if __name__ == "__main__":
     multiprocessing.freeze_support()
-    raise SystemExit(main())
+    from thermoai.windows_desktop_startup import desktop_entry
+
+    desktop_rc = desktop_entry(Path(__file__).resolve(), sys.argv[1:])
+    raise SystemExit(main() if desktop_rc is None else desktop_rc)

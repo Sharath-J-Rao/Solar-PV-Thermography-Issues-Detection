@@ -1,10 +1,10 @@
 {
   "project": "HelioRise",
-  "version": "2.13.0.35",
-  "archive_filename": "HelioRise_v2.13.0.35_cp0297.zip",
-  "parent_filename": "HelioRise_v2.13.0.34_cp0296.zip",
-  "source_revision": "Derived from main a934fea2929ef8e2b4a11218ae2c1bf48595d91a",
-  "last_verified_build": "Approval-gated MCP storage/cache/restart tools, redacted QGIS transfer telemetry, parallel paired HTTPS downloads and verified Range fallback. Targeted live regression run passed; actual network transfer timing and connector rediscovery pending.",
+  "version": "2.13.0.36",
+  "archive_filename": "HelioRise_v2.13.0.36_cp0298.zip",
+  "parent_filename": "HelioRise_v2.13.0.35_cp0297.zip",
+  "source_revision": "Derived from main 666f314e72ea31309faeb9c7eb678c4cdaedc924",
+  "last_verified_build": "Windows direct-entry restart supervision and opt-in per-user sign-in startup. Targeted tests passed locally; live activation requires one final manual launch.",
   "completed_ids": [
     "HR-22-DEP-01",
     "HR-22-DEP-02",
@@ -891,8 +891,8 @@
   "environment_limits": [
     "Windows Python 3.10.11 workspace; full local collection blocked by missing defusedxml; live CUDA/QGIS acceptance pending; GitHub CI asynchronous."
   ],
-  "next_action": "Run managed GPU acceptance on WS-14 after the current evaluation completes.",
-  "checkpoint": 292,
-  "last_update": "2026-12-30T19:26:10.195812+00:00",
-  "latest_checkpoint_notes": "Checkpoint 290: native-resolution VLM Micro Scanner with bounded thermal screening, asset-scoped spatial index, tenant/training guard, approval and GeoJSON persistence, repeat approval protection, web review control; 8 end-to-end tests with simulated provider. Live model inference/restart remains pending."
+  "next_action": "Relaunch WS-14 once; verify startup registration and same-port MCP restart.",
+  "checkpoint": 298,
+  "last_update": "2026-12-31T06:40:26.126424+00:00",
+  "latest_checkpoint_notes": "Windows direct-entry restart supervision and opt-in per-user sign-in startup. Targeted tests passed locally; live activation requires one final manual launch."
 }

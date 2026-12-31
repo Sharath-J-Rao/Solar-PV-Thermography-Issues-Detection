@@ -1,0 +1,8 @@
+{
+  "version": "2.13.0.36",
+  "checkpoint": "cp0298-windows-desktop-supervisor",
+  "display_name": "HelioRise \u2014 Solar PV Thermography Workstation",
+  "package_scope": "Windows direct-entry restart supervision and opt-in per-user sign-in startup. Targeted tests passed locally; live activation requires one final manual launch.",
+  "built_utc": "2026-12-31T06:40:26.126424+00:00",
+  "parent_archive": "HelioRise_v2.13.0.35_cp0297.zip"
+}
