@@ -1623,11 +1623,12 @@ def _create_image_detection_zip_impl(
     writer = csv.DictWriter(csv_buffer, fieldnames=fieldnames, extrasaction="ignore")
     writer.writeheader()
     for row in all_detection_rows:
-        writer.writerow({
+        raw_row = {
             **row,
             "module_association": json.dumps(row.get("module_association") or {}, separators=(",", ":")),
             "polygon_px": json.dumps(row["polygon_px"], separators=(",", ":")),
-        })
+        }
+        writer.writerow({k: _safe_csv_cell(v) for k, v in raw_row.items()})
 
     temporary_path: Path | None = None
     try:

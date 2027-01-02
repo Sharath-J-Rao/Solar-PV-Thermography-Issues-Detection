@@ -458,7 +458,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 _lt_cfg_file.parent.mkdir(parents=True, exist_ok=True)
                 _lt_cfg_file.write_text(json.dumps(_lt_doc, indent=2) + "\n", encoding="utf-8")
             _init_lt_tok = str(_lt_doc.get("access_token") or "").strip()
-            _init_lt_req_tok = bool(_lt_doc.get("require_token", True))
+            _init_lt_req_tok = True
             _init_lt_allow_ext = bool(_lt_doc.get("allow_external_cloudflared", True))
             _saved_hn = str(_lt_doc.get("hostname") or "").strip().casefold()
             if _saved_hn:
@@ -548,11 +548,10 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                     gate = app.state.local_tunnel_gate
                     gate_hosts = set(gate.get("hosts", set()))
                     gate_tok = str(gate.get("token") or "")
-                    gate_req_tok = bool(gate.get("require_token", True))
                     allow_ext_cf = bool(gate.get("allow_external_cloudflared", True))
                     if gate.get("active") and req_host_cf and req_host_cf in gate_hosts:
                         via_local_tunnel = True
-                        lt_require_token = gate_req_tok
+                        lt_require_token = True
                         lt_token = gate_tok
                         lt_hosts = gate_hosts
                     elif (
@@ -561,12 +560,12 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                         and peer_ip in {"127.0.0.1", "::1", "::ffff:127.0.0.1"}
                         and has_cf_edge_hdr
                         and (req_host_cf in gate_hosts or is_trycf_domain)
-                        and (bool(gate_tok) or not gate_req_tok)
+                        and bool(gate_tok)
                     ):
                         # HR-76-CF-EXTERNAL-DAEMON: Permit user-launched local cloudflared / Windows service
                         # tunneling to loopback while strictly enforcing the local_tunnel_config.json Bearer token!
                         via_local_tunnel = True
-                        lt_require_token = True if is_trycf_domain and not gate.get("active") else gate_req_tok
+                        lt_require_token = True
                         lt_token = gate_tok
                         lt_hosts = gate_hosts | {req_host_cf}
                     elif (
@@ -611,7 +610,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             or (request.method.upper() == "GET" and path == "/api/v1/system/email/gmail/callback")
         )
         if via_local_tunnel and path.startswith("/api/v1/") and not public_health:
-            if lt_require_token or path == "/api/v1/workspace/browse" or path.startswith(("/api/v1/system/mcp-source/", "/api/v1/system/mcp-data/")):
+            if True:
                 authorization = request.headers.get("authorization", "")
                 scheme, _, supplied = authorization.partition(" ")
                 supplied_clean = supplied.strip()

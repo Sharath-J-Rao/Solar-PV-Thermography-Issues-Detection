@@ -1995,9 +1995,9 @@ class SQLiteStore:
                     "    'image_detection_evidence_ref', json_extract(result_json, '$.image_detection_evidence_ref'),"
                     "    'image_detection_zip', json_extract(result_json, '$.image_detection_zip'),"
                     "    'image_zip_source_root', json_extract(result_json, '$.image_zip_source_root'),"
-                    "    'asset_paths', (SELECT json_group_array(json_extract(value, '$.asset_path')) "
-                    "                    FROM json_each(jobs.result_json, '$.assets') "
-                    "                    WHERE json_extract(value, '$.asset_path') IS NOT NULL)"
+                    "    'asset_paths', json((SELECT json_group_array(json_extract(value, '$.asset_path')) "
+                    "                         FROM json_each(jobs.result_json, '$.assets') "
+                    "                         WHERE json_extract(value, '$.asset_path') IS NOT NULL))"
                     "  ) "
                     "  ELSE result_json "
                     "END AS slim_result_json "
@@ -3236,6 +3236,7 @@ class SQLiteStore:
         *,
         preserve_queued_inference: bool = False,
         timeout_ms: int | None = None,
+        stale_dispatch_seconds: float = 180.0,
     ) -> int:
         """Recover abandoned local jobs using read-first inspection so healthy/idle startups never block on a write lock."""
         def _is_interrupted_candidate(row: sqlite3.Row) -> bool:
@@ -3244,9 +3245,19 @@ class SQLiteStore:
                 return False
             progress = _load(row["progress_json"], {})
             # Independent workers may live in another PID namespace.
-            # Only their supervisor may retire a durable dispatch claim.
+            # Preserve only claims with a recent heartbeat/claim timestamp; recover stale ones.
             if isinstance(progress, dict) and progress.get("dispatch_owner"):
-                return False
+                hb_raw = str(progress.get("dispatch_heartbeat_utc") or progress.get("dispatch_claimed_utc") or "").strip()
+                if hb_raw:
+                    try:
+                        hb_dt = datetime.fromisoformat(hb_raw.replace("Z", "+00:00"))
+                        if hb_dt.tzinfo is None:
+                            hb_dt = hb_dt.replace(tzinfo=timezone.utc)
+                        if (datetime.now(timezone.utc) - hb_dt).total_seconds() < stale_dispatch_seconds:
+                            return False
+                    except ValueError:
+                        pass
+                return True
             worker_type = str(progress.get("worker_type", "")) if isinstance(progress, dict) else ""
             worker_pid = progress.get("worker_pid") if isinstance(progress, dict) else None
             worker_identity = progress.get("worker_identity") if isinstance(progress, dict) else None
