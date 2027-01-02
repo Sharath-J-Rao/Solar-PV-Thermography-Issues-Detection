@@ -15115,6 +15115,26 @@ function Kbd({ children }) {
 		children
 	});
 }
+function InfoTip({ text, className }) {
+	return /* @__PURE__ */ import_jsx_runtime.jsxs("span", {
+		className: cn("group relative inline-flex align-middle", className),
+		children: [
+			/* @__PURE__ */ import_jsx_runtime.jsx("span", {
+				role: "img",
+				tabIndex: 0,
+				"aria-label": text,
+				onClick: (e) => { e.stopPropagation(); },
+				className: "inline-flex h-4 w-4 items-center justify-center rounded-full border border-[var(--border-strong)] bg-[var(--surface-subtle)] text-[10px] font-bold leading-none text-cyan-400 hover:border-cyan-400 focus:border-cyan-400 focus:outline-none cursor-help",
+				children: "i"
+			}),
+			/* @__PURE__ */ import_jsx_runtime.jsx("span", {
+				role: "tooltip",
+				className: "pointer-events-none invisible group-hover:visible group-focus-within:visible opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity absolute left-1/2 top-full z-50 mt-1.5 w-64 -translate-x-1/2 rounded-md border border-[var(--border-strong)] bg-[var(--surface-primary)] px-2.5 py-2 text-[11px] font-normal leading-snug text-[var(--text-primary)] shadow-xl text-left whitespace-normal",
+				children: text
+			})
+		]
+	});
+}
 function clearCachedUiPreferences() {
 	try {
 		const keysToRemove = [];
@@ -29033,6 +29053,17 @@ function TrainVlmWorkspace({ isActiveTab = true, subTab, onSubTabChange, classes
 							jsxs(Button, { variant: "outline", size: "xs", onClick: () => void downloadUrl("/api/v1/train/vlm/log", "vlm_studio.log").catch((e) => notify(e?.message, "warn")), children: [h(Download, { className: "h-3 w-3" }), "VLM Log"] }),
 							jsxs(Button, { variant: "outline", size: "xs", onClick: () => void downloadUrl("/api/v1/train/vlm/download-file?file_kind=workspace_zip", "vlm_workspace_and_adapter.zip").catch((e) => notify(e?.message, "warn")), children: [h(Download, { className: "h-3 w-3" }), "Workspace ZIP"] }),
 							h(Button, { variant: "outline", size: "xs", onClick: () => void refreshVlmStudio(), children: [h(RefreshCw, { className: "h-3 w-3" }), "Refresh"] }),
+							h(Button, {
+								variant: "outline",
+								size: "xs",
+								title: "Stop the managed LoRA runtime subprocess to free GPU memory before training or switching models.",
+								onClick: () => {
+									post("/api/v1/models/export", { format: "vlm_runtime_stop" })
+										.then(() => { notify("Stopped managed VLM runtime and freed GPU memory.", "ok"); void refreshVlmStudio(); })
+										.catch((e) => notify(e?.message || "Could not stop VLM runtime.", "warn"));
+								},
+								children: "Stop VLM (Free GPU)"
+							}),
 							jsxs(Button, { variant: "ghost", size: "xs", onClick: () => onNavigate("settings", "detection_ai"), children: [h(Settings, { className: "h-3.5 w-3.5" }), "AI / VLM Settings"] })
 						]
 					});
@@ -29043,18 +29074,25 @@ function TrainVlmWorkspace({ isActiveTab = true, subTab, onSubTabChange, classes
 				const env = rd.environment || {};
 				const sCount = Number(rd.total_reviewed_sft_samples || 0);
 				const steps = [
-					{ id: "s1", num: "1", title: "Review & Confirm Crops", sub: sCount > 0 ? `${sCount} reviewed crops ready` : "Confirm/Reject boxes on Review map", done: sCount > 0, click: () => onNavigate("review", "map") },
-					{ id: "s2", num: "2", title: "Site & IEC Rules (RAG)", sub: `${ragRulesCount || "Built-in"} IEC 62446-3 rules`, done: true, click: () => onSubTabChange("rag") },
-					{ id: "s3", num: "3", title: "Stage SFT Dataset", sub: sftPackages.length > 0 ? `${sftPackages.length} package(s) staged` : "Click Prepare Workspace below", done: sftPackages.length > 0, click: () => onSubTabChange("dataset") },
-					{ id: "s4", num: "4", title: "Build VLM (Easy or LoRA)", sub: env.ollama_cli_available ? "Beginner: 1-Click Ollama Builder" : "LoRA SFT or Ollama Modelfile", done: vlmStatus?.status === "completed", click: () => onSubTabChange(env.ollama_cli_available ? "deploy" : "finetune") },
-					{ id: "s5", num: "5", title: "Connect & Audit Live", sub: "Activate in Settings -> VLM Review", done: false, click: () => onNavigate("settings", "detection_ai") }
+					{ id: "s1", num: "1", title: "Review & Confirm Crops", sub: sCount > 0 ? `${sCount} reviewed crops ready` : "Confirm/Reject boxes on Review map", tip: "Confirm real defects and reject false positives in Review. These crops become your class reference screenshots and training examples.", done: sCount > 0, click: () => onNavigate("review", "map") },
+					{ id: "s2", num: "2", title: "Site & IEC Rules (RAG)", sub: `${ragRulesCount || "Built-in"} IEC 62446-3 rules`, tip: "Plain-English rules injected into the VLM prompt at review time so it follows your site criteria without retraining.", done: true, click: () => onSubTabChange("rag") },
+					{ id: "s3", num: "3", title: "Stage SFT Dataset", sub: sftPackages.length > 0 ? `${sftPackages.length} package(s) staged` : "Click Prepare Workspace below", tip: "Exports your reviewed defect crops and notes into a structured training folder (JSONL + images) ready for LoRA fine-tuning.", done: sftPackages.length > 0, click: () => onSubTabChange("dataset") },
+					{ id: "s4", num: "4", title: "Build VLM (Easy or LoRA)", sub: env.ollama_cli_available ? "Beginner: 1-Click Ollama Builder" : "LoRA SFT or Ollama Modelfile", tip: "Start with 1-Click Ollama Builder (no GPU training needed). Use LoRA only when you have 50+ reviewed crops and want custom fine-tuning: 4B = 8GB VRAM, 8B = 24GB VRAM, 32B = 48GB+.", done: vlmStatus?.status === "completed", click: () => onSubTabChange(env.ollama_cli_available ? "deploy" : "finetune") },
+					{ id: "s5", num: "5", title: "Connect & Audit Live", sub: "Activate in Settings -> VLM Review", tip: "Select the finished VLM model in Settings -> Detection, AI & VLM. Use 'Stop VLM (Free GPU)' above before starting YOLO training.", done: false, click: () => onNavigate("settings", "detection_ai") }
 				];
 				return h("div", {
 					className: "border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)]/60 px-6 py-2.5",
 					children: jsxs("div", {
 						className: "mx-auto max-w-6xl space-y-1.5",
 						children: [
-							h("div", { className: "text-[11px] font-semibold text-cyan-400", children: "Beginner Step-by-Step VLM Setup From Scratch (Click any step)" }),
+							jsxs("div", {
+								className: "flex flex-wrap items-center gap-2 text-[11px] font-semibold text-cyan-400",
+								children: [
+									"VLM Quick Guide (Click any step)",
+									h(InfoTip, { text: "YOLO (Detection Model) finds and draws defect boxes fast. VLM (Review Model) double-checks those boxes, explains why, and catches missed defects. Class reference screenshots are saved automatically from Review via Visual Patterns — no separate Rust harness needed." }),
+									h("span", { className: "font-normal text-[var(--text-muted)]", children: "· Detector = YOLO (draws boxes)  |  Reviewer = VLM (audits & explains)" })
+								]
+							}),
 							h("div", {
 								className: "grid grid-cols-1 gap-2 sm:grid-cols-5",
 								children: steps.map((st) => jsxs("button", {
@@ -29064,9 +29102,9 @@ function TrainVlmWorkspace({ isActiveTab = true, subTab, onSubTabChange, classes
 									children: [
 										h("span", { className: `mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full font-mono text-[10px] font-bold ${st.done ? "bg-emerald-500 text-slate-950" : "bg-cyan-500/20 text-cyan-300"}`, children: st.done ? "✓" : st.num }),
 										jsxs("div", {
-											className: "min-w-0",
+											className: "min-w-0 flex-1",
 											children: [
-												h("div", { className: "truncate text-[11px] font-semibold text-[var(--text-primary)]", children: st.title }),
+												jsxs("div", { className: "flex items-center justify-between gap-1", children: [h("span", { className: "truncate text-[11px] font-semibold text-[var(--text-primary)]", children: st.title }), h(InfoTip, { text: st.tip, className: "shrink-0" })] }),
 												h("div", { className: "truncate text-[10px] text-[var(--text-muted)]", children: st.sub })
 											]
 										})
