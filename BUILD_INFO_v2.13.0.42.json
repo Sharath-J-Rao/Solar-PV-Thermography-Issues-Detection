@@ -1,0 +1,8 @@
+{
+    "version":  "2.13.0.42",
+    "checkpoint":  "cp0298-audit-and-vlm-fixes",
+    "display_name":  "HelioRise — Solar PV Thermography Workstation",
+    "package_scope":  "Audit must-fixes (retention json(), unconditional tunnel auth, stale heartbeat recovery, CSV escaping), vlm_managed_runtime fix + tests, silent-except cleanup, and beginner VLM UI/UX guides.",
+    "built_utc":  "2027-01-02T09:10:30.1757643Z",
+    "parent_archive":  "HelioRise_v2.13.0.36_cp0298.zip"
+}

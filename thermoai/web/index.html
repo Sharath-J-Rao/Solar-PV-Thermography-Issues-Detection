@@ -29413,7 +29413,8 @@ function VlmFinetuneView({ vlmStatus, activeJobId, scopeJobOnly, setScopeJobOnly
 	async function handleStart(resume = false, quick = false) {
 		setBusy(true);
 		try {
-			const quickConfig = { scope_job_id: null, include_needs_review: false, positive_only: true, merge_reviewed_corpus: true, base_model: effectiveBaseModel, template: template || "qwen3_vl", lora_backend: loraBackend || "auto", finetuning_type: "lora", quantization_bit: "4", precision: "bf16", lora_rank: 16, lora_alpha: 32, freeze_vision_tower: true, freeze_multi_modal_projector: true, learning_rate: 0.00005, num_train_epochs: 1, per_device_train_batch_size: 1, gradient_accumulation_steps: 4, cutoff_len: 2048, image_max_pixels: 262144, val_size: 0.1, auto_merge_lora: false, quick_train: true };
+			const _effTmpl = baseModelPreset === "custom" ? (/qwen2/i.test(effectiveBaseModel) ? "qwen2_vl" : /qwen3/i.test(effectiveBaseModel) ? "qwen3_vl" : (template || "qwen3_vl")) : (template || "qwen3_vl");
+			const quickConfig = { scope_job_id: null, include_needs_review: false, positive_only: true, merge_reviewed_corpus: true, base_model: effectiveBaseModel, template: _effTmpl, lora_backend: loraBackend || "auto", finetuning_type: "lora", quantization_bit: "4", precision: "bf16", lora_rank: 16, lora_alpha: 32, freeze_vision_tower: true, freeze_multi_modal_projector: true, learning_rate: 0.00005, num_train_epochs: 1, per_device_train_batch_size: 1, gradient_accumulation_steps: 4, cutoff_len: 2048, image_max_pixels: 262144, val_size: 0.1, auto_merge_lora: false, quick_train: true };
 			const res = resume ? await post("/api/v1/train/vlm/resume", {}) : await post("/api/v1/train/vlm/start", quick ? quickConfig : buildConfigPayload());
 			notify(res?.message || "VLM LoRA training started.", "ok");
 			void onRefresh();
