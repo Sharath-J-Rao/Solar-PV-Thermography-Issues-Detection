@@ -33008,6 +33008,7 @@ function MetricsView({ isActiveTab = true, mode, onSwitchMode, onLiveModeChange,
 	const [classSearch, setClassSearch] = import_react.useState("");
 	const [classSort, setClassSort] = usePersistedState(`${keyPrefix}.classSort`, "class_index");
 	const [hideZero, setHideZero] = usePersistedState(`${keyPrefix}.hideZero`, true);
+	const [focusOnly, setFocusOnly] = usePersistedState(`${keyPrefix}.focusOnly`, isSeq);
 	const [selectedClassKeys, setSelectedClassKeys] = import_react.useState(null);
 	const [shareInfo, setShareInfo] = import_react.useState(null);
 	const [liveBanner, setLiveBanner] = import_react.useState(null);
@@ -33072,23 +33073,43 @@ function MetricsView({ isActiveTab = true, mode, onSwitchMode, onLiveModeChange,
 
 	const classRowKey = (c, idx) => String(c?.class_name || c?.class_index || idx);
 
-	// Reset checked selection to active classes whenever run or stage switches
+	const focusClassIdSet = import_react.useMemo(() => {
+		const ids = new Set();
+		const sf = activeStage?.stage_focus_class ?? activeStage?.focus_class_id;
+		if (sf !== null && sf !== void 0 && Number.isFinite(Number(sf))) ids.add(Number(sf));
+		const list = activeStage?.focus_classes || metricsDoc?.scheduled_focus_classes || metricsDoc?.selected_focus_classes || metricsDoc?.focus_classes || metricsDoc?.metadata?.focus_classes || metricsDoc?.metadata?.scheduled_focus_classes || [];
+		if (!ids.size && Array.isArray(list)) {
+			for (const raw of list) {
+				const n = Number(raw);
+				if (Number.isFinite(n)) ids.add(n);
+			}
+		}
+		return ids;
+	}, [activeStage, metricsDoc]);
+	const isRowFocused = (c) => {
+		if (!focusClassIdSet.size) return true;
+		const cid = c?.class_index ?? c?.class_id;
+		return cid !== null && cid !== void 0 && focusClassIdSet.has(Number(cid));
+	};
+
+	// Reset checked selection to active (or focus) classes whenever run, stage, or focus filter switches
 	import_react.useEffect(() => {
 		setSelectedClassKeys(null);
-	}, [selectedRunName, resolvedStageIdx, mode]);
+	}, [selectedRunName, resolvedStageIdx, mode, focusOnly]);
 
 	const effectiveCheckedSet = import_react.useMemo(() => {
 		if (selectedClassKeys instanceof Set) return selectedClassKeys;
-		const withInst = visibleClassPool.filter((c) => Number(c?.instances) > 0);
-		const seed = withInst.length ? withInst : visibleClassPool.filter((c) => c?.map50 !== null && c?.map50 !== void 0);
+		const base = (focusOnly && focusClassIdSet.size > 0) ? visibleClassPool.filter(isRowFocused) : visibleClassPool;
+		const withInst = base.filter((c) => Number(c?.instances) > 0);
+		const seed = withInst.length ? withInst : base.filter((c) => c?.map50 !== null && c?.map50 !== void 0);
 		return new Set(seed.map((c, idx) => classRowKey(c, idx)));
-	}, [selectedClassKeys, visibleClassPool]);
+	}, [selectedClassKeys, visibleClassPool, focusOnly, focusClassIdSet]);
 
 	const filteredClasses = import_react.useMemo(() => {
 		const q = classSearch.trim().toLowerCase();
 		const list = visibleClassPool.filter((c) => {
 			const cname = String(c?.class_name || "").toLowerCase();
-			return (!hideZero || Number(c?.instances) > 0) && (!q || cname.includes(q));
+			return (!hideZero || Number(c?.instances) > 0) && (!focusOnly || !focusClassIdSet.size || isRowFocused(c)) && (!q || cname.includes(q));
 		});
 		const numVal = (v) => (v === null || v === void 0 || !Number.isFinite(Number(v))) ? -1 : Number(v);
 		return [...list].sort((a, b) => {
@@ -33099,7 +33120,7 @@ function MetricsView({ isActiveTab = true, mode, onSwitchMode, onLiveModeChange,
 			if (classSort === "recall_desc") return numVal(b.recall) - numVal(a.recall);
 			return Number(a.class_index ?? 999) - Number(b.class_index ?? 999);
 		});
-	}, [visibleClassPool, hideZero, classSearch, classSort]);
+	}, [visibleClassPool, hideZero, focusOnly, focusClassIdSet, classSearch, classSort]);
 
 	const selectedPool = import_react.useMemo(() => {
 		return visibleClassPool.filter((c, idx) => effectiveCheckedSet.has(classRowKey(c, idx)));
@@ -34214,7 +34235,8 @@ function MetricsView({ isActiveTab = true, mode, onSwitchMode, onLiveModeChange,
 										h("option", { value: "recall_desc", children: "Sort: Recall (high → low)" })
 									]
 								}),
-								h(SwitchRow, { label: "Hide 0-instance classes", checked: hideZero, onChange: setHideZero })
+								h(SwitchRow, { label: "Hide 0-instance classes", checked: hideZero, onChange: setHideZero }),
+								focusClassIdSet.size > 0 && h(SwitchRow, { label: "Focus classes only", checked: focusOnly, onChange: setFocusOnly })
 							]
 						}),
 						filteredClasses.length === 0
