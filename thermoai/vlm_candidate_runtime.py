@@ -164,17 +164,28 @@ def start_candidate_evaluation(manager: Any, workspace_name: str, min_accuracy: 
             message = str(exc)
             LOG.exception("Managed VLM candidate evaluation ended: %s", job_id)
         finally:
+            # Persist any completed report BEFORE shutdown so a slow process exit never loses eval metrics.
+            if report is not None:
+                try:
+                    manager.store.update_job(job_id, status=terminal, phase=terminal, message=message, result=report)
+                except Exception:
+                    LOG.exception("Could not persist candidate evaluation report before shutdown")
             # Never release the durable reservation before this exact process tree exits.
             if proc is not None and proc.poll() is None:
                 try:
                     terminate_process_tree(proc.pid, grace_seconds=3.0)
                     proc.wait(timeout=10)
                 except Exception:
-                    LOG.exception("Candidate runtime termination failed; retaining GPU reservation")
-                    with manager._lock:
-                        manager._state.update(status="detached", message="Candidate runtime shutdown failed; GPU reservation retained.")
-                    manager._persist_state()
-                    return
+                    LOG.warning("Graceful candidate shutdown failed; attempting force kill for pid=%s", proc.pid, exc_info=True)
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=10)
+                    except Exception:
+                        LOG.exception("Candidate runtime termination failed; retaining GPU reservation")
+                        with manager._lock:
+                            manager._state.update(status="detached", message="Candidate runtime shutdown failed; GPU reservation retained.")
+                        manager._persist_state()
+                        return
             with manager._lock:
                 manager._proc = None
                 manager._state.update(status=terminal, message=message, finished_at=datetime.now(timezone.utc).isoformat(timespec="seconds"), return_code=0 if terminal == "completed" else -1)
