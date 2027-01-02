@@ -956,7 +956,7 @@ def build_multiview_vlm_composite_jpeg(
 
 
 def _iec_severity_cue_label(delta_t_c: Any) -> tuple[str, tuple[int, int, int]]:
-    """Return beginner-readable IEC TS 62446-3 severity visual cue label and RGB badge color."""
+    """Return beginner-readable Delta-T visual cue label and RGB badge color."""
     try:
         if delta_t_c is None or delta_t_c == "":
             return ("Delta-T: Uncalibrated (Visual Pattern Check)", (148, 163, 184))
@@ -964,10 +964,10 @@ def _iec_severity_cue_label(delta_t_c: Any) -> tuple[str, tuple[int, int, int]]:
         if not math.isfinite(dt):
             return ("Delta-T: Uncalibrated (Visual Pattern Check)", (148, 163, 184))
         if dt >= 40.0:
-            return (f"Delta-T {dt:+.1f}C -> IEC Sev 3 (URGENT >40C)", (239, 68, 68))
+            return (f"Delta-T {dt:+.1f}C (High >40C)", (239, 68, 68))
         if dt >= 10.0:
-            return (f"Delta-T {dt:+.1f}C -> IEC Sev 2 (Action 10-40C)", (245, 158, 11))
-        return (f"Delta-T {dt:+.1f}C -> IEC Sev 1 (Monitor <10C)", (16, 185, 129))
+            return (f"Delta-T {dt:+.1f}C (Medium 10-40C)", (245, 158, 11))
+        return (f"Delta-T {dt:+.1f}C (Low <10C)", (16, 185, 129))
     except (TypeError, ValueError):
         return ("Delta-T: Uncalibrated", (148, 163, 184))
 
@@ -1238,7 +1238,7 @@ def _handle_vlm_triage_queue_stage(
                     "job_id": job_id,
                     "proposal_id": prop_id,
                     "changes": analysis["suggested_changes"],
-                    "rationale": "VLM + IEC TS 62446-3 RAG queue triage",
+                    "rationale": "VLM + Site RAG queue triage",
                 },
             ))
     review_decisions: list[dict[str, Any]] = []

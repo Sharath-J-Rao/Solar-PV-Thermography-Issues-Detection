@@ -1,4 +1,4 @@
-"""Hybrid Missed-Defect Pipeline, 3-2-1 Triangulation, Linear Row Anomaly Scanner, IEC/Site RAG & VLM Fine-Tuning Exporter.
+"""Hybrid Missed-Defect Pipeline, 3-2-1 Triangulation, Linear Row Anomaly Scanner, Site RAG & VLM Fine-Tuning Exporter.
 
 Architecture (SolarPV v2.9.59):
   1. Pass 1 (High-Confidence YOLO26-OBB + SAHI): Direct acceptance into the run's defect database.
@@ -13,7 +13,7 @@ Architecture (SolarPV v2.9.59):
          * Re-evaluation upgrades to 3+ frames -> Marked ('confirmed')
          * Re-evaluation upgrades to 2 frames -> Flagged ('needs_review')
          * Still 1 frame -> Retained safely under review ('needs_review') so valid defects are never missed.
-  4. Pass 3 Triage (IEC TS 62446-3 + Site Rules RAG + VLM / Human QA) & VLM SFT Dataset Export:
+  4. Pass 3 Triage (Site Rules RAG + VLM / Human QA) & VLM SFT Dataset Export:
      - Built-in + customizable RAG knowledge base retrieved automatically into VLM Review prompts.
      - 1-click VLM Fine-Tuning Package exporter producing padded crops, ShareGPT/Qwen2.5-VL/LLaVA JSONL,
        OpenAI Vision SFT JSONL, RAG corpus snapshot, and a ready-to-run LoRA fine-tuning script (`train_vlm_lora.py`).
@@ -83,7 +83,7 @@ DEFAULT_IEC_RAG_RULES: tuple[dict[str, Any], ...] = ()
 
 
 class HybridRAGStore:
-    """Persistent IEC TS 62446-3 + Site-Rule RAG knowledge store for VLM triage and SFT export."""
+    """Persistent Site-Rule RAG knowledge store for VLM triage and SFT export."""
 
     _CANONICAL_SIMPLE_PID_RE = re.compile(r"^[a-z0-9](?:[a-z0-9_-]{0,62}[a-z0-9])?$")
 
@@ -844,13 +844,13 @@ def export_vlm_sft_and_rag_package(
                     module_type=mod_type,
                     top_k=2,
                 )
-                rule_ref = matched_rules[0]["title"] if matched_rules else "IEC TS 62446-3 Thermal Inspection Standard"
+                rule_ref = matched_rules[0]["title"] if matched_rules else "Site Thermography QC Rules"
 
                 user_prompt = (
                     f"<image>\nInspect this 20%-padded solar PV thermal crop (module_type={mod_type}, "
                     f"triangulated_frames={mv_frames}"
                     + (f", T_max={float(tmax_c):.1f}C, Delta_T={float(dt_c):.1f}C" if tmax_c is not None and dt_c is not None else "")
-                    + "). Classify the anomaly against the 41-class SolarPV taxonomy and IEC TS 62446-3 rules, "
+                    + "). Classify the anomaly against the site taxonomy and RAG rules, "
                     "or reject if false positive / sun glare."
                 )
                 bbox_2d_sft = None if is_false_pos else asset_polygon_to_qwen_bbox_2d(poly, bounds)
@@ -875,7 +875,7 @@ def export_vlm_sft_and_rag_package(
 
                 openai_lines.append(json.dumps({
                     "messages": [
-                        {"role": "system", "content": "You are a solar PV thermography VLM auditor trained on IEC TS 62446-3 and site QC rules."},
+                        {"role": "system", "content": "You are a solar PV thermography VLM auditor trained on site QC rules."},
                         {"role": "user", "content": user_prompt.replace("<image>\n", ""), "image_path": img_rel},
                         {"role": "assistant", "content": target_json},
                     ]
@@ -1088,7 +1088,7 @@ def export_vlm_sft_and_rag_package(
         tq = chr(34) * 3
         sq = chr(39) * 3
         ollama_rules_summary = "\n".join(
-            f"- [{r.get('standard', 'IEC TS 62446-3')}] {r.get('title', '')}: {r.get('guidance', '')}"
+            f"- [{r.get('standard', 'Site SOP')}] {r.get('title', '')}: {r.get('guidance', '')}"
             for r in rag_rules[:16]
         ).replace(tq, sq)
         zf.writestr(
@@ -1100,21 +1100,21 @@ def export_vlm_sft_and_rag_package(
             "PARAMETER num_ctx 8192\n"
             f"SYSTEM {tq}You are the dedicated SolarPV Vision-Language Model (VLM) Detection Auditor. "
             "Inspect 20%-padded solar PV thermal crops (including [ORTHO | RAW VIEW #1 | RAW VIEW #2] multi-view strips) "
-            "alongside calibrated Celsius Delta-T telemetry and apply these IEC TS 62446-3 & Site SOP rules:\n"
+            "alongside calibrated Celsius Delta-T telemetry and apply these Site SOP rules:\n"
             f"{ollama_rules_summary}\n"
             f"Distinguish real module/string/tracker/diode/hotspot heating from single-angle sun glare.{tq}\n",
         )
         zf.writestr(
             "README_VLM_TRAINING.md",
-            "# SolarPV VLM LoRA Fine-Tuning & IEC RAG Package\n\n"
+            "# SolarPV VLM LoRA Fine-Tuning & Site RAG Package\n\n"
             f"- **Reviewed Crop Samples Exported:** `{sample_idx}`\n"
-            f"- **IEC TS 62446-3 & Site RAG Rules Exported:** `{len(rag_rules)}`\n\n"
+            f"- **Site RAG Rules Exported:** `{len(rag_rules)}`\n\n"
             "## 1. Fine-Tune Local VLM (Qwen2.5-VL-7B-Instruct)\n"
             "```bash\npip install llamafactory qwen-vl-utils\npython train_vlm_lora.py\n```\n\n"
             "## 2. Serve Locally & Connect to SolarPV Settings -> VLM\n"
             "Serve the merged LoRA checkpoint with Ollama or vLLM (`http://127.0.0.1:11434/v1`), "
             "open **Settings -> Vision-Language Model (VLM)**, select **Provider: `local`**, enter your model name and `BaseUrl`, "
-            "and run VLM + IEC RAG Triage in Detect & Review.\n",
+            "and run VLM + Site RAG Triage in Detect & Review.\n",
         )
     if hasattr(store, "register_export"):
         try:
