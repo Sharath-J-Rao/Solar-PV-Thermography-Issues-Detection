@@ -158,6 +158,16 @@ def start_candidate_evaluation(manager: Any, workspace_name: str, min_accuracy: 
                         manager._persist_state()
 
                 report = manager.evaluate_heldout_workspace({"workspace_name": workspace_name, "model_name": tag, "min_accuracy": min_accuracy}, _candidate_chat=chat, _on_progress=progress)
+                try:
+                    from .solarvqa_bench import load_heldout_records, run_solarvqa_benchmark
+                    sample_rows = load_heldout_records(ws / "heldout_site_eval.jsonl", limit=25)
+                    def _svqa_predict(row):
+                        msgs = row.get("messages") or [{"role": "user", "content": str(row.get("prompt") or 'Classify the thermal PV defect as JSON {"class_name": "..."}.')}]
+                        return str(chat(msgs).get("content") or "")
+                    if isinstance(report, dict) and sample_rows:
+                        report["solarvqa_grounding"] = run_solarvqa_benchmark(sample_rows, _svqa_predict, run_shuffled_control=True)
+                except Exception:
+                    LOG.warning("Optional SOLARVQA grounding check skipped for %s", job_id, exc_info=True)
                 terminal, message = "completed", "Held-out evaluation completed; consult report and acceptance gate."
         except Exception as exc:
             terminal = "cancelled" if manager._cancel_requested else "failed"
