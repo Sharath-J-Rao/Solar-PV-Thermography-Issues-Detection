@@ -5073,6 +5073,9 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         if fmt == "vlm_runtime_status":
             from .vlm_managed_runtime import runtime_status
             return runtime_status()
+        if fmt == "vlm_runtime_stop":
+            from .vlm_managed_runtime import stop_managed_runtime
+            return stop_managed_runtime()
         if fmt in {"ollama", "vlm_ollama", "quantized_ollama"}:
             ollama_base = str(doc.get("ollama_base_model") or doc.get("base_ollama_model") or "qwen3-vl:8b-instruct").strip()
             ollama_name = str(doc.get("ollama_model_name") or doc.get("output_model_name") or "solarpv-qwen3vl").strip()
