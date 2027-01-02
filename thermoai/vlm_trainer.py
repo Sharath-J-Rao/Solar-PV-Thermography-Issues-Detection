@@ -203,7 +203,13 @@ def _render_simple_yaml(mapping: dict[str, Any]) -> str:
             continue
         if isinstance(val, bool):
             lines.append(f"{key}: {'true' if val else 'false'}")
-        elif isinstance(val, (int, float)):
+        elif isinstance(val, float):
+            # YAML 1.1 (PyYAML) parses bare scientific floats like 5e-05 as strings.
+            rendered = f"{val:.12f}".rstrip("0")
+            if rendered.endswith("."):
+                rendered += "0"
+            lines.append(f"{key}: {rendered}")
+        elif isinstance(val, int):
             lines.append(f"{key}: {val}")
         else:
             lines.append(f"{key}: {json.dumps(str(val), ensure_ascii=False)}")
