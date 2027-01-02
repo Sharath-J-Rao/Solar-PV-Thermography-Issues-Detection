@@ -42,6 +42,42 @@ from .obb import OBBDetection, _polygon_iou_cached, _spatial_candidates, _spatia
 
 LINEAR_ARRAY_CLASS_INDICES: frozenset[int] = frozenset({5, 6, 10, 20, 33})
 
+# Shared tech-exclusive class subsets for VLM prompt filtering (never drop shared/unknown classes).
+_THIN_FILM_ONLY_CLASSES: frozenset[str] = frozenset({
+    "cell_failure", "full_edge_cell_hot", "partial_edge_cell_hot",
+    "full_interior_cell_hot", "partial_interior_cell_hot",
+    "centre_brace_hot", "end_brace_hot",
+})
+_CSI_ONLY_CLASSES: frozenset[str] = frozenset({
+    "hotspot", "single_cell_hotspot", "multicell_hotspot", "suspected_soiling",
+    "diode_failure", "substring_short_circuit", "module_reverse_polarity",
+    "junction_box_hot", "central_busbar_hot",
+})
+
+
+def module_type_bucket(module_type: str | None) -> str | None:
+    """Classify a site module_type string into 'thin_film', 'csi', or None."""
+    low = str(module_type or "").strip().casefold()
+    if not low or low in {"other", "unknown", "mixed", "all"}:
+        return None
+    if any(k in low for k in ("thin", "cdte", "cigs", "amorphous")):
+        return "thin_film"
+    if any(k in low for k in ("csi", "c-si", "crystalline", "mono", "poly", "perc", "topcon", "hjt", "half")):
+        return "csi"
+    return None
+
+
+def filter_classes_for_module_type(classes: Sequence[Any], module_type: str | None) -> list[Any]:
+    """Drop classes exclusive to the opposite PV technology; falls back if empty."""
+    bucket = module_type_bucket(module_type)
+    items = list(classes)
+    if bucket is None:
+        return items
+    excluded = _THIN_FILM_ONLY_CLASSES if bucket == "csi" else _CSI_ONLY_CLASSES
+    kept = [c for c in items if str(c.get("name") if isinstance(c, dict) else c).strip().casefold() not in excluded]
+    return kept or items
+
+
 # Cleared so only project-specific classification RAG rules (sot-v2-*) are injected into the VLM prompt.
 DEFAULT_IEC_RAG_RULES: tuple[dict[str, Any], ...] = ()
 
@@ -215,10 +251,20 @@ class HybridRAGStore:
         top_k: int = 5,
     ) -> list[dict[str, Any]]:
         """Execute retrieve context on ``HybridRAGStore``."""
+        del delta_t_values  # kept for caller compatibility; dead cat1/2/3 IEC delta-T rules removed
         rules = self.list_rules(project_id)
+        bucket = module_type_bucket(module_type)
+        if bucket is not None:
+            # Exclude rules explicitly scoped to the opposite PV technology; fall back if all filtered out.
+            opp_markers = ("thin-film", "thin_film", "cdte", "cigs") if bucket == "csi" else ("(all c-si)", "c-si classification", "mono perc")
+            filtered = [
+                r for r in rules
+                if not any(m in f"{r.get('standard', '')} {r.get('title', '')}".casefold() for m in opp_markers)
+            ]
+            if filtered:
+                rules = filtered
         q_tokens = set(re.findall(r"[a-z0-9_]+", str(query or "").casefold()))
         cls_set = {str(c).strip().casefold() for c in class_names if str(c).strip()}
-        max_dt = max((float(v) for v in delta_t_values if v is not None and math.isfinite(float(v))), default=0.0)
 
         scored: list[tuple[float, dict[str, Any]]] = []
         for r in rules:
@@ -230,12 +276,6 @@ class HybridRAGStore:
             hay = f"{r.get('title', '')} {r.get('guidance', '')} {' '.join(r_classes)}".casefold()
             hay_tokens = set(re.findall(r"[a-z0-9_]+", hay))
             score += 0.35 * len(q_tokens & hay_tokens)
-            if max_dt >= 20.0 and "cat3" in str(r.get("rule_id", "")):
-                score += 1.8
-            elif 10.0 <= max_dt < 20.0 and "cat2" in str(r.get("rule_id", "")):
-                score += 1.8
-            elif 1.5 <= max_dt < 10.0 and "cat1" in str(r.get("rule_id", "")):
-                score += 1.5
             if module_type and str(module_type).casefold() in hay:
                 score += 1.0
             scored.append((score, r))

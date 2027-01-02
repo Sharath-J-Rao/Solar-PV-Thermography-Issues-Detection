@@ -641,9 +641,9 @@ def analyze_detection_patterns(
 
     prompt = str(instruction or "").strip()
     if not 1 <= len(prompt) <= 2000:
-        raise VLMReviewError("Describe the visual pattern in 1–2000 characters.")
+        raise VLMReviewError("Describe the visual pattern in 1â€“2000 characters.")
     if not isinstance(detections, list) or not 1 <= len(detections) <= MAX_VLM_DETECTIONS:
-        raise VLMReviewError(f"VLM pattern analysis supports 1–{MAX_VLM_DETECTIONS} selected detections per request.")
+        raise VLMReviewError(f"VLM pattern analysis supports 1â€“{MAX_VLM_DETECTIONS} selected detections per request.")
     if not isinstance(class_taxonomy, list) or not class_taxonomy:
         raise VLMReviewError("The canonical issue taxonomy is unavailable.")
 
@@ -712,62 +712,64 @@ def analyze_detection_patterns(
         def _default_vlm_caller(msgs: Any, **kw: Any) -> Any:
             return default_chat(msgs, target="vlm", **kw)
         caller = _default_vlm_caller
+    from .hybrid_pipeline import HybridRAGStore, filter_classes_for_module_type
+
+    _rag_store = HybridRAGStore(
+        Path(app_home)
+        if app_home
+        else Path(os.environ.get("SOLARPV_HOME") or os.environ.get("SOLARPV_APP_HOME") or (Path.home() / ".solarpv"))
+    )
+    _filtered_taxonomy = filter_classes_for_module_type(class_taxonomy, module_type)
+    _static_rag_rules = _rag_store.retrieve_context(
+        project_id=str(project_id or "default"),
+        query=prompt,
+        class_names=[crop_metadata[did]["current_class_name"] for did, _ in prepared],
+        delta_t_values=[crop_metadata[did]["delta_t_c"] for did, _ in prepared if crop_metadata[did]["delta_t_c"] is not None],
+        module_type=module_type,
+        top_k=3,
+    )
+    _rag_block = (
+        "\nSite RAG Classification Rules:\n" + "\n".join(
+            f"- [{r.get('standard')}] {r.get('title')}: {r.get('guidance')}"
+            for r in _static_rag_rules
+        )
+    ) if _static_rag_rules else ""
     raw_findings: list[dict[str, Any]] = []
+    # Put static rules, taxonomy, and instructions in system prompt once per run for KV/prefix cache reuse across batches.
     system = {"role": "system", "content": (
         "You are a careful vision-language reviewer for solar PV thermal inspection. Analyse only the "
-        "provided padded detection crops. Be conservative and do not claim electrical root cause or safety."
+        "provided padded detection crops. Be conservative and do not claim electrical root cause or safety. "
+        "Distinguish evidence from inference. Do not invent IDs, measurements or classes. "
+        "A suggested class must exactly match a canonical class name or display name. "
+        "Mark uncertain when evidence is weak. "
+        + (
+            "Images may be either a single 20%-padded orthomosaic crop OR a 3-panel multi-view composite "
+            "[ORTHOMOSAIC CROP | RAW THERMAL VIEW #1 | RAW THERMAL VIEW #2] showing multi-angle glare verification. "
+            if any_multiview_composite
+            else "Each crop has 20% padding on every side of the original detection box, clipped at image edges. "
+        )
+        + "Return ONLY JSON shaped as "
+        "{\"items\":[{\"detection_id\":string,\"matches_pattern\":boolean,"
+        "\"pattern\":string,\"suggested_class\":string|null,\"confidence\":number,\"review_decision\":\"keep\"|\"reject\"|\"uncertain\","
+        "\"uncertain\":boolean,\"explanation\":string}]}. Return exactly one result per crop. "
+        "Use review_decision=keep or reject only for a clear visual decision under the operator rule; otherwise uncertain. "
+        "Do not suggest a class change just because detections share the same source class. "
+        + ("Compare candidate crops against the saved site pattern shown as REFERENCE examples. "
+           "Reference pattern name: " + str(reference_memory.get("name")) + ". Description: "
+           + str(reference_memory.get("description")) + ". If a target class is recorded, use that "
+           "canonical target class only when the crop visibly matches the reference pattern. "
+           if reference_memory else "")
+        + _rag_block
+        + (f"\nSite PV module technology: {module_type}" if module_type else "")
+        + f"\nCanonical issue taxonomy: {json.dumps(_filtered_taxonomy, ensure_ascii=False)}"
     )}
     for offset in range(0, len(prepared), MAX_VLM_CROP_BATCH):
         batch = prepared[offset:offset + MAX_VLM_CROP_BATCH]
         content: list[dict[str, Any]] = [{
             "type": "text",
             "text": (
-                "Compare these solar-PV thermal detection crops against the operator's visual pattern description. "
-                "Each crop has an exact detection ID. Distinguish evidence from inference. Do not invent IDs, "
-                "measurements or classes. A suggested class must exactly match a canonical class name or display name. "
-                "Mark uncertain when evidence is weak. "
-                + (
-                    "Images may be either a single 20%-padded orthomosaic crop OR a 3-panel multi-view composite "
-                    "[ORTHOMOSAIC CROP | RAW THERMAL VIEW #1 | RAW THERMAL VIEW #2] showing multi-angle glare verification. "
-                    if any_multiview_composite
-                    else "Each crop has 20% padding on every side of the original detection box, clipped at image edges. "
-                )
-                + "Return ONLY JSON shaped as "
-                "{\"items\":[{\"detection_id\":string,\"matches_pattern\":boolean,"
-                "\"pattern\":string,\"suggested_class\":string|null,\"confidence\":number,\"review_decision\":\"keep\"|\"reject\"|\"uncertain\","
-                "\"uncertain\":boolean,\"explanation\":string}]}. Return exactly one result per crop. "
-                "Use review_decision=keep or reject only for a clear visual decision under the operator rule; otherwise uncertain. "
-                "Do not suggest a class change just because detections share the same source class. "
-                + ("Compare candidate crops against the saved site pattern shown as REFERENCE examples. "
-                   "Reference pattern name: " + str(reference_memory.get("name")) + ". Description: "
-                   + str(reference_memory.get("description")) + ". If a target class is recorded, use that "
-                   "canonical target class only when the crop visibly matches the reference pattern. "
-                   if reference_memory else "")
-                + (lambda _cls_list, _dt_list: (
-                    "\nRetrieved IEC TS 62446-3 & Site RAG Triage Rules:\n" + "\n".join(
-                        f"- [{r.get('standard')}] {r.get('title')}: {r.get('guidance')}"
-                        for r in __import__("thermoai.hybrid_pipeline", fromlist=["HybridRAGStore"])
-                        .HybridRAGStore(
-                            Path(app_home)
-                            if app_home
-                            else Path(os.environ.get("SOLARPV_HOME") or os.environ.get("SOLARPV_APP_HOME") or (Path.home() / ".solarpv"))
-                        )
-                        .retrieve_context(
-                            project_id=str(project_id or "default"),
-                            query=prompt,
-                            class_names=_cls_list,
-                            delta_t_values=_dt_list,
-                            module_type=module_type,
-                            top_k=5,
-                        )
-                    )
-                ))(
-                    [crop_metadata[did]["current_class_name"] for did, _ in batch],
-                    [crop_metadata[did]["delta_t_c"] for did, _ in batch if crop_metadata[did]["delta_t_c"] is not None],
-                )
-                + f"\nOperator instruction: {prompt}\nInference job: {job_id}"
-                + (f"\nSite PV module technology: {module_type}" if module_type else "")
-                + f"\nCanonical issue taxonomy: {json.dumps(class_taxonomy, ensure_ascii=False)}"
+                f"Compare these solar-PV thermal detection crops against the operator's visual pattern description. "
+                f"Each crop has an exact detection ID.\nOperator instruction: {prompt}\nInference job: {job_id}"
             ),
         }]
         for ref_index, example in enumerate(reference_examples, start=1):
@@ -986,7 +988,7 @@ class VLMReviewLedger:
         if not clean_project or len(clean_project) > 128 or not clean_job or len(clean_job) > 128:
             raise VLMReviewError("A valid project and completed inference job are required.")
         if not 2 <= len(clean_name) <= 100 or len(clean_description) < 8 or len(clean_description) > 2000:
-            raise VLMReviewError("Pattern name must be 2–100 characters and description 8–2000 characters.")
+            raise VLMReviewError("Pattern name must be 2â€“100 characters and description 8â€“2000 characters.")
         if not isinstance(detections, list) or not 1 <= len(detections) <= 8:
             raise VLMReviewError("Save between 1 and 8 representative detection crops per pattern.")
         if target_class_index is not None and (

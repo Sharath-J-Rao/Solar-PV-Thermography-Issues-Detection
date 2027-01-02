@@ -1582,17 +1582,19 @@ def handle_standalone_vlm_chat(
             t_bits.append(f"site_module_technology={module_type}")
         crop_meta_line = "Focused detection telemetry: " + ", ".join(t_bits) + "."
 
+    from .hybrid_pipeline import filter_classes_for_module_type
+
     rag_rules = rag_store.retrieve_context(
         project_id=project_id,
         query=user_msg,
         class_names=[s for s in (cur_cls_name, (taught_class_entry or {}).get("name", "")) if s],
         delta_t_values=[focused_row["delta_t_c"]] if (focused_row and focused_row.get("delta_t_c") is not None) else (),
         module_type=module_type,
-        top_k=4,
+        top_k=3,
     )
     rag_text = (
-        "Relevant IEC TS 62446-3 & Site RAG rules:\n"
-        + "\n".join(f"- [{r.get('standard', 'IEC')}] {r.get('title', '')}: {r.get('guidance', '')}" for r in rag_rules)
+        "Relevant SolarPV & Site RAG rules:\n"
+        + "\n".join(f"- [{r.get('standard', 'Site SOP')}] {r.get('title', '')}: {r.get('guidance', '')}" for r in rag_rules)
     ) if rag_rules else ""
     saved_patterns = vlm_review_ledger.list_patterns(project_id, limit=8)
     mem_lines = [
@@ -1601,25 +1603,32 @@ def handle_standalone_vlm_chat(
     ]
     mem_block = ("Saved project visual pattern memories:\n" + "\n".join(mem_lines)) if mem_lines else "Saved project visual pattern memories: none yet."
 
-    allowed_class_names = [f"{int(c['model_index'])}:{c['name']} ({c['display_name']})" for c in sorted(canonical_class_entries(), key=lambda x: int(x["model_index"]))]
+    filtered_classes = filter_classes_for_module_type(
+        sorted(canonical_class_entries(), key=lambda x: int(x["model_index"])),
+        module_type,
+    )
+    allowed_class_names = [f"{int(c['model_index'])}:{c['name']} ({c['display_name']})" for c in filtered_classes]
     bbox_schema_hint = (
         '{"verdict": "accurate"|"reclassify"|"false_positive"|"uncertain", "suggested_class": "<canonical_class_name_or_empty>", "bbox_2d": [x1, y1, x2, y2]|null, "pattern_summary": "<1-sentence reusable visual description>", "confidence": 0.0-1.0} (where bbox_2d is tight [x1, y1, x2, y2] integer coordinates scaled 0-1000 around the defect in the crop, or null if false_positive).'
         if enable_bbox2d_pref
         else '{"verdict": "accurate"|"reclassify"|"false_positive"|"uncertain", "suggested_class": "<canonical_class_name_or_empty>", "pattern_summary": "<1-sentence reusable visual description>", "confidence": 0.0-1.0}.'
     )
+    # Keep static RAG rules, pattern memories, and taxonomy in system prompt so KV/prefix cache can reuse them.
     system_prompt = (
         "You are the dedicated SolarPV Stage-2 Vision-Language Model (VLM) Detection Auditor (separate from AI Co-Pilot). "
-        "You visually inspect 20%-padded solar PV thermal/RGB crops alongside calibrated °C Delta-T telemetry, saved site visual patterns, and IEC TS 62446-3 / Site SOP rules.\n"
+        "You visually inspect 20%-padded solar PV thermal/RGB crops alongside optional calibrated °C Delta-T telemetry, saved site visual patterns, and SolarPV Site SOP rules.\n"
         "Give a concise, grounded visual assessment of the anomaly pattern (uniform table/tracker heating, string heating, single-module heating, localized hotspot/cell crack, or sun-glare reflection). "
         f"At the end of your reply, include a short fenced ```json block with keys: {bbox_schema_hint}\n"
-        f"Canonical classes: {', '.join(allowed_class_names[:41])}."
+        f"Canonical classes: {', '.join(allowed_class_names[:41])}.\n\n"
+        f"{mem_block}"
+        + (f"\n{rag_text}" if rag_text else "")
     )
 
     prior_turns = get_vlm_conversation_messages(db_path, cid, limit=10)
     history_msgs = [{"role": m["role"], "content": m["content"]} for m in prior_turns[:-1][-8:]]
 
     user_context_text = (
-        f"{crop_meta_line}\n{mem_block}\n{rag_text}\n\n"
+        f"{crop_meta_line}\n\n"
         f"Operator message: {user_msg}"
     )
     all_vision_uris: list[str] = []
