@@ -404,7 +404,7 @@ def _release_trainer_memory(adapter: Any, *, timeout_seconds: float | None = Non
         logging.getLogger(__name__).debug("Non-fatal trainer cleanup error", exc_info=True)
     try:
         import gc
-        gc.collect(0)  # Bound post-run cleanup; older generations are reclaimed by normal GC.
+        gc.collect()  # Full GC so gen-2 PyTorch model/optimizer cycles release CUDA VRAM between stages.
     except Exception:
         logging.getLogger(__name__).debug("Non-fatal gc.collect error", exc_info=True)
     try:
@@ -1158,7 +1158,7 @@ def execute_training_job(
                     tech_filter = _norm_mod_type(raw_tech_filter, allow_mixed=True)
                 except ValueError:
                     tech_filter = "all"
-            replay_mix_frac = max(0.0, min(0.30, float(getattr(request, "replay_mix_fraction", 0.0) or 0.0)))
+            replay_mix_frac = max(0.0, min(0.50, float(getattr(request, "replay_mix_fraction", 0.0) or 0.0)))
             needs_replay_scan = bool(
                 (replay_mix_frac > 0.0 and str(getattr(request, "replay_source_dir", None) or "").strip())
             )
