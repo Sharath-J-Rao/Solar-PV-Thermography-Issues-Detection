@@ -42,61 +42,8 @@ from .obb import OBBDetection, _polygon_iou_cached, _spatial_candidates, _spatia
 
 LINEAR_ARRAY_CLASS_INDICES: frozenset[int] = frozenset({5, 6, 10, 20, 33})
 
-DEFAULT_IEC_RAG_RULES: tuple[dict[str, Any], ...] = (
-    {
-        "rule_id": "iec-62446-3-cat1",
-        "standard": "IEC TS 62446-3",
-        "title": "CoA Category 1 — Minor Thermal Anomaly (Delta-T 2°C to 10°C)",
-        "classes": ["hotspot", "single_cell_hotspot", "multicell_hotspot", "suspected_soiling", "dirt"],
-        "guidance": (
-            "Calibrated Delta-T between 2°C and 10°C at >=600 W/m² irradiance typically indicates minor cell mismatch, "
-            "light soiling, or early degradation. Flag under review rather than discarding when observed across >=2 views."
-        ),
-    },
-    {
-        "rule_id": "iec-62446-3-cat2",
-        "standard": "IEC TS 62446-3",
-        "title": "CoA Category 2 — Moderate/Major Substring & Bypass Diode Fault (Delta-T 10°C to 20°C)",
-        "classes": ["diode_failure", "substring_short_circuit", "module_failure"],
-        "guidance": (
-            "Linear 1/3 or 2/3 module heating or stepped longitudinal block heating with Delta-T >= 4°C–15°C indicates "
-            "activated bypass diode or substring short-circuit; full uniform single-panel heating indicates Module Hot."
-        ),
-    },
-    {
-        "rule_id": "iec-62446-3-cat3",
-        "standard": "IEC TS 62446-3",
-        "title": "CoA Category 3 — Severe Point/Junction Heating (Delta-T > 20°C)",
-        "classes": ["hotspot", "junction_box_hot", "module_reverse_polarity"],
-        "guidance": (
-            "Localized cell or junction-box Delta-T exceeding 20°C requires priority O&M confirmation. Verify across "
-            "multiple viewing angles to rule out specular sun glare (specular glare moves across module glass between frames)."
-        ),
-    },
-    {
-        "rule_id": "iec-linear-string-tracker-cb",
-        "standard": "IEC TS 62446-3 / Utility PV Array Rules",
-        "title": "Linear Multi-Module Anomalies — String Hot, String Short Circuit, Tracker Malfunction & Combiner Box Offline",
-        "classes": ["string_failure", "string_reverse_polarity", "tracker_malfunction", "combiner_box_offline", "table_disorientation"],
-        "guidance": (
-            "Open-circuit strings (String Hot) and offline combiner blocks (Combiner Box Offline) run 2°C–7°C uniformly "
-            "warmer than load-carrying peer strings because unconverted solar power dissipates as heat across 14–84+ modules. "
-            "Tracker Malfunction / Table Disorientation spans an entire tracker torque-tube row with uniform apparent "
-            "irradiance/reflection contrast relative to neighbouring rows and near-zero internal hotspot Delta-T."
-        ),
-    },
-    {
-        "rule_id": "site-sun-glare-triangulation",
-        "standard": "Multi-View Photogrammetric Triangulation Rule",
-        "title": "3-2-1 Multi-Frame Triangulation & Glare Rejection",
-        "classes": ["hotspot", "diode_failure", "module_failure", "string_failure", "tracker_malfunction", "combiner_box_offline"],
-        "guidance": (
-            "True thermal defects remain stationary on the exact physical module coordinates across >=3 overlapping drone "
-            "frames. Specular solar reflection shifts position as the drone moves along the flight line. Single-frame "
-            "detections trigger automatic neighbour-frame re-detection and remain flagged under review if unconfirmed."
-        ),
-    },
-)
+# Cleared so only project-specific classification RAG rules (sot-v2-*) are injected into the VLM prompt.
+DEFAULT_IEC_RAG_RULES: tuple[dict[str, Any], ...] = ()
 
 
 class HybridRAGStore:
