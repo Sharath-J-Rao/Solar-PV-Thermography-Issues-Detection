@@ -124,7 +124,7 @@ def start_candidate_evaluation(manager: Any, workspace_name: str, min_accuracy: 
             tag = f"heliorise-{job_id}"
             env = {**os.environ, "API_HOST": "127.0.0.1", "API_PORT": str(port), "API_MODEL_NAME": tag, "API_KEY": token, "API_VERBOSE": "0", "HF_HUB_OFFLINE": "1", "DISABLE_VERSION_CHECK": "1"}
             # BF16 avoids an undeclared bitsandbytes dependency; a large model fails cleanly if VRAM is insufficient.
-            cmd = [*cli["cmd_prefix"], "api", "--model_name_or_path", config["base_model_name_or_path"], "--adapter_name_or_path", str(ws / "adapter_output"), "--template", manifest["template"], "--finetuning_type", "lora", "--infer_backend", "huggingface", "--infer_dtype", "bfloat16", "--image_max_pixels", "1048576", "--trust_remote_code", "false"]
+            cmd = [*cli["cmd_prefix"], "api", "--model_name_or_path", config["base_model_name_or_path"], "--adapter_name_or_path", str(ws / "adapter_output"), "--template", manifest["template"], "--finetuning_type", "lora", "--infer_backend", "huggingface", "--infer_dtype", "bfloat16", "--image_max_pixels", "262144", "--trust_remote_code", "false"]
             flags = int(getattr(subprocess, "CREATE_NO_WINDOW", 0)) | int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)) if os.name == "nt" else 0
             if manager._cancel_requested:
                 raise VLMTrainerError("Cancelled before candidate launch.")
