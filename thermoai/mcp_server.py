@@ -932,15 +932,16 @@ class SolarPVMCPService:
         out["enabled_modules"] = enabled_modules
         return out
 
-    def list_training_runs(self, mode: str = "all") -> list[dict[str, Any]]:
+    def list_training_runs(self, mode: str = "all", limit: int = 25) -> list[dict[str, Any]]:
         """Execute list training runs on ``SolarPVMCPService``."""
         norm_mode = str(mode or "all").strip().casefold()
         if norm_mode not in {"all", "standard", "normal", "sequential"}:
             raise ValueError("mode must be 'all', 'standard', or 'sequential'.")
-        payload = self.client.request("GET", "/api/v1/train/runs", tool="list_training_runs")
+        lim = max(1, min(_MAX_LIST_ITEMS, int(limit)))
+        payload = self.client.request("GET", f"/api/v1/train/runs?limit={lim}", tool="list_training_runs")
         if not isinstance(payload, list):
             raise MCPServiceError("SolarPV API returned an invalid training run list.")
-        summaries = [_metrics_summary(item) for item in payload[:_MAX_LIST_ITEMS]]
+        summaries = [_metrics_summary(item) for item in payload[:lim]]
         if norm_mode == "sequential":
             return [r for r in summaries if bool(r.get("is_sequential"))]
         if norm_mode in {"standard", "normal"}:
@@ -1004,13 +1005,15 @@ class SolarPVMCPService:
         return [_select(item, ("id", "project_id", "name", "status", "module_type", "image_count", "label_count", "created_at", "updated_at"))
                 for item in payload[:_MAX_LIST_ITEMS]]
 
-    def list_jobs(self, project_id: str) -> list[dict[str, Any]]:
+    def list_jobs(self, project_id: str, limit: int = 50) -> list[dict[str, Any]]:
         """Execute list jobs on ``SolarPVMCPService``."""
         project_id = _safe_id(project_id, "project_id")
-        payload = self.client.request("GET", f"/api/v1/projects/{project_id}/jobs", tool="list_jobs", resource_id=project_id)
-        if not isinstance(payload, list):
+        lim = max(1, min(_MAX_LIST_ITEMS, int(limit)))
+        payload = self.client.request("GET", f"/api/v1/jobs?project_id={project_id}&limit={lim}", tool="list_jobs", resource_id=project_id)
+        rows = payload.get("jobs") if isinstance(payload, dict) else payload
+        if not isinstance(rows, list):
             raise MCPServiceError("SolarPV API returned an invalid job list.")
-        return [_job_summary(item) for item in payload[:_MAX_LIST_ITEMS]]
+        return [_job_summary(item) for item in rows[:lim]]
 
     def get_job_status(self, job_id: str) -> dict[str, Any]:
         """Execute get job status on ``SolarPVMCPService``."""
@@ -1782,7 +1785,7 @@ class SolarPVMCPService:
         return _sanitize_mcp_value(payload) if isinstance(payload, dict) else {}
 
     def read_data_metadata_file(
-        self, folder_key: str, relative_path: str, max_bytes: int = 32768,
+        self, folder_key: str, relative_path: str, max_bytes: int = 32768, from_end: bool = False,
     ) -> dict[str, Any]:
         """Read bounded text metadata/manifest files (data.yaml, dataset_manifest.json, VLM .jsonl, RAG rules) inside a configured Settings folder."""
         payload = self.client.request(
@@ -1792,6 +1795,7 @@ class SolarPVMCPService:
                 "folder_key": str(folder_key or "").strip(),
                 "relative_path": _bounded_text(relative_path, "relative_path", maximum=500),
                 "max_bytes": max(256, min(65536, int(max_bytes))),
+                "from_end": bool(from_end),
             },
             tool="read_data_metadata_file",
         )
@@ -2665,9 +2669,9 @@ def create_mcp_server(
         return await asyncio.to_thread(service.get_saved_workspace_status)
 
     @server.tool()
-    async def solarpv_list_training_runs(mode: str = "all") -> list[dict[str, Any]]:
+    async def solarpv_list_training_runs(mode: str = "all", limit: int = 25) -> list[dict[str, Any]]:
         """List standard and/or sequential training runs (`mode`: 'all', 'standard', or 'sequential') with stage counts and final metrics."""
-        return await asyncio.to_thread(service.list_training_runs, mode=mode)
+        return await asyncio.to_thread(service.list_training_runs, mode=mode, limit=limit)
 
     @server.tool()
     async def solarpv_get_live_training_metrics() -> dict[str, Any]:
@@ -2706,9 +2710,9 @@ def create_mcp_server(
         return await asyncio.to_thread(service.list_datasets, project_id)
 
     @server.tool()
-    async def solarpv_list_jobs(project_id: str) -> list[dict[str, Any]]:
-        """List up to 100 persisted jobs for a project without request/result payloads."""
-        return await asyncio.to_thread(service.list_jobs, project_id)
+    async def solarpv_list_jobs(project_id: str, limit: int = 50) -> list[dict[str, Any]]:
+        """List up to 100 newest persisted jobs for a project without request/result payloads."""
+        return await asyncio.to_thread(service.list_jobs, project_id, limit=limit)
 
     @server.tool()
     async def solarpv_get_job_status(job_id: str) -> dict[str, Any]:
@@ -3333,10 +3337,10 @@ def create_mcp_server(
 
     @server.tool()
     async def solarpv_read_data_metadata_file(
-        folder_key: str, relative_path: str, max_bytes: int = 32768,
+        folder_key: str, relative_path: str, max_bytes: int = 32768, from_end: bool = False,
     ) -> dict[str, Any]:
-        """Read a bounded text metadata file (data.yaml, dataset_manifest.json, VLM .jsonl, dataset_info.json, RAG rules, results.csv) inside a configured Settings folder."""
-        return await asyncio.to_thread(service.read_data_metadata_file, folder_key=folder_key, relative_path=relative_path, max_bytes=max_bytes)
+        """Read a bounded text metadata file (data.yaml, dataset_manifest.json, VLM .jsonl, dataset_info.json, RAG rules, results.csv) inside a configured Settings folder. Set from_end=True to tail large logs."""
+        return await asyncio.to_thread(service.read_data_metadata_file, folder_key=folder_key, relative_path=relative_path, max_bytes=max_bytes, from_end=from_end)
 
     @server.tool()
     async def solarpv_get_gpu_status() -> dict[str, Any]:

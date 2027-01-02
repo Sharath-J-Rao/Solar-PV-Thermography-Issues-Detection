@@ -416,6 +416,7 @@ def read_mcp_data_metadata_file(
     max_bytes: int = 32768,
     start_line: int | None = None,
     end_line: int | None = None,
+    from_end: bool = False,
     hosted_data_root: Path | None = None,
 ) -> dict[str, Any]:
     """Safely read a bounded metadata/text/source file inside a user-configured Settings folder."""
@@ -465,14 +466,20 @@ def read_mcp_data_metadata_file(
 
     cap = max(256, min(262144, int(max_bytes)))
     with open_regular_file_verified(resolved) as fh:
-        raw = fh.read(cap + 1)
-    truncated = len(raw) > cap
+        if from_end and size_bytes > cap:
+            fh.seek(max(0, size_bytes - cap))
+            raw = fh.read(cap)
+            truncated = True
+        else:
+            raw = fh.read(cap + 1)
+            truncated = len(raw) > cap
     text = raw[:cap].decode("utf-8", errors="replace")
     return {
         "folder_key": req_key,
         "relative_path": resolved.relative_to(root_dir).as_posix(),
         "size_bytes": size_bytes,
         "truncated": truncated,
+        "from_end": bool(from_end),
         "content": text,
     }
 

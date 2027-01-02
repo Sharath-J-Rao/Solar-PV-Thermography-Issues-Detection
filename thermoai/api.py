@@ -4432,6 +4432,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 max_bytes=int(doc.get("max_bytes") or 32768),
                 start_line=(int(doc["start_line"]) if doc.get("start_line") is not None else None),
                 end_line=(int(doc["end_line"]) if doc.get("end_line") is not None else None),
+                from_end=bool(doc.get("from_end", False)),
                 hosted_data_root=hosted_data_root,
             )
         except (PermissionError, PathBoundaryError) as exc:
