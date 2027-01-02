@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import atexit
 import json
+import logging
 import os
 import re
 import socket
@@ -39,7 +40,7 @@ def stop_managed_runtime(grace_seconds: float = 3.0) -> dict[str, object]:
         try:
             terminate_process_tree(proc.pid, grace_seconds=grace_seconds)
         except OSError:
-            pass
+            logging.getLogger(__name__).debug('Could not terminate managed VLM runtime', exc_info=True)
     with _PROC_LOCK:
         _STATE.clear()
         _STATE["status"] = "stopped"
@@ -129,7 +130,7 @@ def ensure_selected_runtime(manager, *, activate: bool = False) -> dict[str, obj
                     try:
                         terminate_process_tree(prev.pid, grace_seconds=3.0)
                     except OSError:
-                        pass
+                        logging.getLogger(__name__).debug('Could not terminate previous VLM runtime', exc_info=True)
                 with socket.socket() as sock:
                     if sock.connect_ex(("127.0.0.1", parsed.port)) == 0:
                         raise VLMTrainerError("The evaluated port is already occupied by a different or unready runtime.")
@@ -163,7 +164,7 @@ def ensure_selected_runtime(manager, *, activate: bool = False) -> dict[str, obj
                 try:
                     terminate_process_tree(proc.pid, grace_seconds=3.0)
                 except OSError:
-                    pass
+                    logging.getLogger(__name__).debug('Could not terminate failed VLM runtime', exc_info=True)
                 with _PROC_LOCK:
                     if _PROC is proc:
                         _PROC = None

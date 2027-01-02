@@ -3256,7 +3256,7 @@ class SQLiteStore:
                         if (datetime.now(timezone.utc) - hb_dt).total_seconds() < stale_dispatch_seconds:
                             return False
                     except ValueError:
-                        pass
+                        logging.getLogger(__name__).debug('Invalid dispatch heartbeat timestamp', exc_info=True)
                 return True
             worker_type = str(progress.get("worker_type", "")) if isinstance(progress, dict) else ""
             worker_pid = progress.get("worker_pid") if isinstance(progress, dict) else None
