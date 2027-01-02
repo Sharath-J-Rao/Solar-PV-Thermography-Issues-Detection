@@ -153,7 +153,7 @@ def ensure_selected_runtime(manager, *, activate: bool = False) -> dict[str, obj
                 else:
                     raise VLMTrainerError("Runtime did not become ready; inspect managed-runtime.log.")
             if activate:
-                manager.settings_store.update({"VLM": {"Provider": "local", "BackendMode": "local", "Model": tag, "BaseUrl": base, "CompareModel": "", "AutoReviewEnabled": True, "AutoGateMode": "smart"}})
+                manager.settings_store.update({"VLM": {"Provider": "local", "BackendMode": "local", "Model": tag, "BaseUrl": base, "CompareModel": "", "AutoReviewEnabled": True, "AutoGateMode": "all"}})
             with _PROC_LOCK:
                 _STATE.update(status="ready", model=tag, base_url=base)
         except Exception as exc:
