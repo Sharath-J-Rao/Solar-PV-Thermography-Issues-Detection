@@ -1090,6 +1090,11 @@ class VLMTrainingManager:
             "num_train_epochs": float(config.get("num_train_epochs") or 3.0),
             "lr_scheduler_type": str(config.get("lr_scheduler_type") or "cosine"),
             "warmup_ratio": float(config.get("warmup_ratio") if config.get("warmup_ratio") is not None else 0.10),
+            "weight_decay": float(config.get("weight_decay") if config.get("weight_decay") is not None else 0.01),
+            "max_grad_norm": float(config.get("max_grad_norm") if config.get("max_grad_norm") is not None else 1.0),
+            "flash_attn": str(config.get("flash_attn") or "auto").strip().lower(),
+            "optim": str(config.get("optim") or ("paged_adamw_8bit" if (ft_type == "lora" and qbit_raw in {"4", "8"}) else "adamw_torch_fused")).strip(),
+            "gradient_checkpointing": bool(config.get("gradient_checkpointing", True)),
             "bf16": prec_raw == "bf16",
             "fp16": prec_raw == "fp16",
         })
