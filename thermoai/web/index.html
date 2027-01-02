@@ -29413,7 +29413,7 @@ function VlmFinetuneView({ vlmStatus, activeJobId, scopeJobOnly, setScopeJobOnly
 	async function handleStart(resume = false, quick = false) {
 		setBusy(true);
 		try {
-			const quickConfig = { scope_job_id: null, include_needs_review: false, positive_only: true, merge_reviewed_corpus: true, base_model: "Qwen/Qwen2.5-VL-7B-Instruct", template: "qwen2_vl", lora_backend: "llamafactory", finetuning_type: "lora", quantization_bit: "4", precision: "bf16", lora_rank: 16, lora_alpha: 32, freeze_vision_tower: true, freeze_multi_modal_projector: true, learning_rate: 0.00005, num_train_epochs: 1, per_device_train_batch_size: 1, gradient_accumulation_steps: 4, cutoff_len: 2048, image_max_pixels: 262144, val_size: 0.1, auto_merge_lora: false, quick_train: true };
+			const quickConfig = { scope_job_id: null, include_needs_review: false, positive_only: true, merge_reviewed_corpus: true, base_model: effectiveBaseModel, template: template || "qwen3_vl", lora_backend: loraBackend || "auto", finetuning_type: "lora", quantization_bit: "4", precision: "bf16", lora_rank: 16, lora_alpha: 32, freeze_vision_tower: true, freeze_multi_modal_projector: true, learning_rate: 0.00005, num_train_epochs: 1, per_device_train_batch_size: 1, gradient_accumulation_steps: 4, cutoff_len: 2048, image_max_pixels: 262144, val_size: 0.1, auto_merge_lora: false, quick_train: true };
 			const res = resume ? await post("/api/v1/train/vlm/resume", {}) : await post("/api/v1/train/vlm/start", quick ? quickConfig : buildConfigPayload());
 			notify(res?.message || "VLM LoRA training started.", "ok");
 			void onRefresh();
@@ -29467,6 +29467,7 @@ function VlmFinetuneView({ vlmStatus, activeJobId, scopeJobOnly, setScopeJobOnly
 						children: [
 							h(Panel, {
 								title: "Base Model, Template & Precision",
+								description: "Beginners: click Quick Train VLM above — safe 4-bit defaults are already set. Hover any (i) icon below for plain-English guidance.",
 								children: jsxs("div", {
 									className: "space-y-4",
 									children: [
@@ -29474,7 +29475,7 @@ function VlmFinetuneView({ vlmStatus, activeJobId, scopeJobOnly, setScopeJobOnly
 											className: "grid grid-cols-1 gap-3 sm:grid-cols-2",
 											children: [
 												h(Field, {
-													label: "Base vision-language model",
+													label: jsxs("span", { className: "inline-flex items-center gap-1.5", children: ["Base vision-language model", h(InfoTip, { text: "Starting AI model to fine-tune. 4B fits 8GB GPUs, 8B fits 24GB GPUs (best default), 32B needs 48GB+ VRAM." })] }),
 													children: h(Select, {
 														value: baseModelPreset,
 														onChange: (e) => { const v = e.target.value; setBaseModelPreset(v); if (v.toLowerCase().includes("qwen3")) setTemplate("qwen3_vl"); else if (v.toLowerCase().includes("qwen2")) setTemplate("qwen2_vl"); },
@@ -29482,7 +29483,7 @@ function VlmFinetuneView({ vlmStatus, activeJobId, scopeJobOnly, setScopeJobOnly
 													})
 												}),
 												h(Field, {
-													label: "Template",
+													label: jsxs("span", { className: "inline-flex items-center gap-1.5", children: ["Template", h(InfoTip, { text: "Prompt format for the selected model family. Auto-switches when you pick Qwen3-VL or Qwen2.5-VL — leave it on auto." })] }),
 													children: jsxs(Select, {
 														value: template,
 														onChange: (e) => setTemplate(e.target.value),
@@ -29498,7 +29499,7 @@ function VlmFinetuneView({ vlmStatus, activeJobId, scopeJobOnly, setScopeJobOnly
 											]
 										}),
 										h(Field, {
-											label: "LoRA training engine (LLaMA-Factory vs. Unsloth FastVisionModel)",
+											label: jsxs("span", { className: "inline-flex items-center gap-1.5", children: ["LoRA training engine", h(InfoTip, { text: "Keep on Auto so HelioRise picks whichever installed engine works on your GPU (LLaMA-Factory or Unsloth)." })] }),
 											children: jsxs(Select, {
 												value: loraBackend,
 												onChange: (e) => setLoraBackend(e.target.value),
@@ -29517,7 +29518,7 @@ function VlmFinetuneView({ vlmStatus, activeJobId, scopeJobOnly, setScopeJobOnly
 											className: "grid grid-cols-3 gap-3",
 											children: [
 												h(Field, {
-													label: "Finetuning type",
+													label: jsxs("span", { className: "inline-flex items-center gap-1.5", children: ["Finetuning type", h(InfoTip, { text: "LoRA / QLoRA trains a tiny adapter (fast, low VRAM, recommended). Full SFT rewrites the entire model and needs huge GPUs." })] }),
 													children: jsxs(Select, {
 														value: finetuningType,
 														onChange: (e) => setFinetuningType(e.target.value),
@@ -29525,7 +29526,7 @@ function VlmFinetuneView({ vlmStatus, activeJobId, scopeJobOnly, setScopeJobOnly
 													})
 												}),
 												h(Field, {
-													label: "Quantization bit",
+													label: jsxs("span", { className: "inline-flex items-center gap-1.5", children: ["Quantization bit", h(InfoTip, { text: "4-bit uses the least GPU memory (recommended for most PCs). 8-bit uses more VRAM for slightly higher fidelity." })] }),
 													children: jsxs(Select, {
 														value: quantBit,
 														disabled: finetuningType === "full",
@@ -29534,7 +29535,7 @@ function VlmFinetuneView({ vlmStatus, activeJobId, scopeJobOnly, setScopeJobOnly
 													})
 												}),
 												h(Field, {
-													label: "Precision",
+													label: jsxs("span", { className: "inline-flex items-center gap-1.5", children: ["Precision", h(InfoTip, { text: "bf16 is best on modern NVIDIA GPUs (RTX 30xx/40xx/A100). Use fp16 only on older GPUs." })] }),
 													children: jsxs(Select, {
 														value: precision,
 														onChange: (e) => setPrecision(e.target.value),
@@ -29546,10 +29547,10 @@ function VlmFinetuneView({ vlmStatus, activeJobId, scopeJobOnly, setScopeJobOnly
 										finetuningType === "lora" && jsxs("div", {
 											className: "grid grid-cols-2 gap-3 sm:grid-cols-4",
 											children: [
-												h(Field, { label: "LoRA rank", children: h(Input, { type: "number", min: 4, max: 256, value: loraRank, onChange: (e) => setLoraRank(e.target.value), className: "font-mono" }) }),
-												h(Field, { label: "LoRA alpha", children: h(Input, { type: "number", min: 4, max: 512, value: loraAlpha, onChange: (e) => setLoraAlpha(e.target.value), className: "font-mono" }) }),
-												h(Field, { label: "LoRA dropout", children: h(Input, { type: "number", step: "0.01", min: 0, max: 0.5, value: loraDropout, onChange: (e) => setLoraDropout(e.target.value), className: "font-mono" }) }),
-												h(Field, { label: "LoRA target", children: h(Input, { value: loraTarget, onChange: (e) => setLoraTarget(e.target.value), className: "font-mono text-xs" }) })
+												h(Field, { label: jsxs("span", { className: "inline-flex items-center gap-1.5", children: ["LoRA rank", h(InfoTip, { text: "Adapter capacity. 16 = fast & safe (Quick Train), 32 = balanced default, 64+ = only for very large datasets." })] }), children: h(Input, { type: "number", min: 4, max: 256, value: loraRank, onChange: (e) => setLoraRank(e.target.value), className: "font-mono" }) }),
+												h(Field, { label: jsxs("span", { className: "inline-flex items-center gap-1.5", children: ["LoRA alpha", h(InfoTip, { text: "Scaling factor — usually set to 2x LoRA rank (e.g. rank 32 -> alpha 64)." })] }), children: h(Input, { type: "number", min: 4, max: 512, value: loraAlpha, onChange: (e) => setLoraAlpha(e.target.value), className: "font-mono" }) }),
+												h(Field, { label: jsxs("span", { className: "inline-flex items-center gap-1.5", children: ["LoRA dropout", h(InfoTip, { text: "Randomly drops 5% (0.05) of adapter weights during training to prevent overfitting." })] }), children: h(Input, { type: "number", step: "0.01", min: 0, max: 0.5, value: loraDropout, onChange: (e) => setLoraDropout(e.target.value), className: "font-mono" }) }),
+												h(Field, { label: jsxs("span", { className: "inline-flex items-center gap-1.5", children: ["LoRA target", h(InfoTip, { text: "Which layers receive the adapter. Keep at 'all' unless you know which module names you want." })] }), children: h(Input, { value: loraTarget, onChange: (e) => setLoraTarget(e.target.value), className: "font-mono text-xs" }) })
 											]
 										}),
 										jsxs("div", {
@@ -29557,7 +29558,7 @@ function VlmFinetuneView({ vlmStatus, activeJobId, scopeJobOnly, setScopeJobOnly
 											children: [
 												h(Field, { label: "Local multi-site YOLO dataset (optional)", children: jsxs("div", { className: "flex gap-2", children: [
                                     h(Input, { value: localYoloPath, onChange: e => setLocalYoloPath(e.target.value), placeholder: "Optional: merged with reviewed positives" }),
-                                    h(Button, { variant: "outline", size: "icon", onClick: () => void browseServerPath("dir", "Select multi-site YOLO dataset", localYoloPath).then(p => { if (p) setLocalYoloPath(p); }), children: h(FolderOpen,{className:"h-4 w-4"}) })
+                                    h(Button, { variant: "outline", size: "icon", onClick: () => void browseServerPath("dir", "Select multi-site YOLO dataset", localYoloPath).then(p => { if (p) setLocalYoloPath(p); }).catch((e) => notify(e?.message || "Could not browse folder.", "warn")), children: h(FolderOpen,{className:"h-4 w-4"}) })
                                 ] }) }),
                                 h(SwitchRow, { label: "Merge with reviewed positive detections", checked: mergeReviewedCorpus, onChange: setMergeReviewedCorpus }),
                                 h(SwitchRow, { label: "Freeze vision tower", checked: freezeVision, onChange: setFreezeVision }),
