@@ -33075,7 +33075,7 @@ function MetricsView({ isActiveTab = true, mode, onSwitchMode, onLiveModeChange,
 
 	const focusClassIdSet = import_react.useMemo(() => {
 		const ids = new Set();
-		const sf = activeStage?.stage_focus_class ?? activeStage?.focus_class_id;
+		const sf = activeStage?.stage_focus_class ?? activeStage?.focus_class_id ?? activeStage?.class_index;
 		if (sf !== null && sf !== void 0 && Number.isFinite(Number(sf))) ids.add(Number(sf));
 		const list = activeStage?.focus_classes || metricsDoc?.scheduled_focus_classes || metricsDoc?.selected_focus_classes || metricsDoc?.focus_classes || metricsDoc?.metadata?.focus_classes || metricsDoc?.metadata?.scheduled_focus_classes || [];
 		if (!ids.size && Array.isArray(list)) {
