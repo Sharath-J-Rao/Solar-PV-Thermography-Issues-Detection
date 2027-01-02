@@ -21457,7 +21457,7 @@ function DetectPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 							})
 						}), /* @__PURE__ */ import_jsx_runtime.jsx(Panel, {
 							title: "2. Model Weights & Launch",
-							description: "Automatic best validated model by default; choose a checkpoint to override.",
+							description: "YOLO detector (.pt/.onnx): Local uses disk paths; Hosted uses Upload Model. VLM reviewer is shown below.",
 							children: /* @__PURE__ */ import_jsx_runtime.jsxs("div", {
 								className: "space-y-4",
 								children: [
@@ -21530,6 +21530,39 @@ function DetectPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 											className: "w-full accent-cyan-500"
 										})]
 									}),
+									(() => {
+										const _v = detServerSettings?.VLM || {};
+										const _prov = String(_v.Provider || _v.BackendMode || "unconfigured").trim();
+										const _mod = String(_v.Model || "none selected").trim();
+										const _base = String(_v.BaseUrl || "").trim();
+										const _isLocal = !_base || /127\.0\.0\.1|localhost/i.test(_base) || _prov.toLowerCase() === "local";
+										return /* @__PURE__ */ import_jsx_runtime.jsxs("div", {
+											className: "rounded-md border border-[var(--border-hairline)] bg-[var(--surface-subtle)] p-2.5 text-xs space-y-1",
+											children: [
+												/* @__PURE__ */ import_jsx_runtime.jsxs("div", {
+													className: "flex items-center justify-between gap-2",
+													children: [
+														/* @__PURE__ */ import_jsx_runtime.jsxs("span", {
+															className: "inline-flex items-center gap-1.5 font-medium text-[var(--text-primary)]",
+															children: [
+																"VLM Review Model",
+																/* @__PURE__ */ import_jsx_runtime.jsx(InfoTip, { text: "Runs AFTER YOLO detection to double-check boxes and explain defects. Change provider, model, or local/hosted endpoint in Settings -> Detection, AI & VLM." })
+															]
+														}),
+														/* @__PURE__ */ import_jsx_runtime.jsx("span", {
+															className: cn("rounded border px-1.5 py-0.5 font-mono text-[10px]", _isLocal ? "border-cyan-500/40 bg-cyan-500/10 text-cyan-300" : "border-amber-500/40 bg-amber-500/10 text-amber-300"),
+															children: _isLocal ? "LOCAL" : "HOSTED / REMOTE"
+														})
+													]
+												}),
+												/* @__PURE__ */ import_jsx_runtime.jsxs("div", {
+													className: "truncate font-mono text-[11px] text-[var(--text-secondary)]",
+													title: `${_prov} · ${_mod}${_base ? ` @ ${_base}` : ""}`,
+													children: [`${_prov} · ${_mod}`, autoVlmReview ? " (Auto ON)" : " (Auto OFF)"]
+												})
+											]
+										});
+									})(),
 									/* @__PURE__ */ import_jsx_runtime.jsxs("div", {
 										className: "rounded-md border border-[var(--border-hairline)] bg-[var(--surface-subtle)] p-3 text-xs text-[var(--text-secondary)]",
 										children: [
