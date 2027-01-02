@@ -1572,7 +1572,7 @@ class VLMTrainingManager:
         tq = chr(34) * 3
         sq = chr(39) * 3
         rules_block = "\n".join(
-            f"- [{r.get('standard', 'IEC TS 62446-3')}] {r.get('title', '')}: {r.get('guidance', '')}"
+            f"- [{r.get('standard', 'Site SOP')}] {r.get('title', '')}: {r.get('guidance', '')}"
             for r in rag_rules[:20]
         ).replace(tq, sq)
         ex_block = ("\nReviewed Site Decision Exemplars:\n" + "\n".join(exemplar_bullets).replace(tq, sq)) if exemplar_bullets else ""
@@ -1584,7 +1584,7 @@ class VLMTrainingManager:
             f"SYSTEM {tq}You are the dedicated SolarPV Vision-Language Model (VLM) Detection Auditor. "
             "Inspect 20%-padded solar PV thermal crops (including 3-panel [ORTHO CROP | RAW VIEW #1 | RAW VIEW #2] strips) "
             "alongside calibrated Celsius T_max and Delta_T telemetry.\n"
-            "Apply these IEC TS 62446-3 & Site SOP RAG rules:\n"
+            "Apply these Site SOP RAG rules:\n"
             f"{rules_block}"
             f"{ex_block}\n"
             f"Reject single-view specular sun glare when other covering raw views show cool uniform glass, preserve detailed technology-appropriate 41-class defect taxonomy (crystalline_silicon vs thin_film vs mixed/unknown) without collapsing child classes into coarse YOLO buckets, and emit uncertain whenever visual or radiometric evidence is ambiguous.{tq}\n",

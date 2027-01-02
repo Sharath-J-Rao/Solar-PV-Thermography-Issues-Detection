@@ -29704,7 +29704,7 @@ function VlmRagView({ classes, backendOnline, notify, confirmAction, onCountChan
 									children: jsxs(Select, {
 										value: standard,
 										onChange: (e) => setStandard(e.target.value),
-										children: ["Site SOP", "IEC TS 62446-3", "False Positive Filter", "Severity Criteria"].map((s) => h("option", { value: s, children: s }, s))
+										children: ["Site SOP", "False Positive Filter", "Severity Criteria"].map((s) => h("option", { value: s, children: s }, s))
 									})
 								}),
 								h(Field, {
@@ -29731,7 +29731,7 @@ function VlmRagView({ classes, backendOnline, notify, confirmAction, onCountChan
 						h(Button, { variant: "outline", size: "xs", onClick: () => void loadRules(), disabled: loading, children: "Refresh" })
 					]
 				}),
-				children: filtered.length === 0 ? h(EmptyState, { title: "No RAG rules loaded", description: "Connect the local HelioRise server to view built-in IEC TS 62446-3 and Site SOP rules." }) : h("div", {
+				children: filtered.length === 0 ? h(EmptyState, { title: "No RAG rules loaded", description: "Connect the local HelioRise server to view Site SOP rules." }) : h("div", {
 					className: "divide-y divide-[var(--border-hairline)]",
 					children: filtered.map((r) => jsxs("div", {
 						key: r.id,
@@ -30127,7 +30127,7 @@ function VlmDeployView({ activeJobId, scopeJobOnly, vlmStatus, onRefresh, notify
 									h(Button, { variant: ollamaBase === "qwen2.5vl:7b" ? "primary" : "outline", size: "xs", onClick: () => { setOllamaBase("qwen2.5vl:7b"); setOllamaName("solarpv-qwen25vl-7b"); }, children: "Legacy: qwen2.5vl:7b" })
 								]
 							}),
-							h("p", { className: "mt-1 text-[13px] text-[var(--text-muted)]", children: "Compiles your 41-class taxonomy, IEC TS 62446-3 & Site SOP RAG rules, and reviewed examples into a ready-to-serve local Ollama vision model." })
+							h("p", { className: "mt-1 text-[13px] text-[var(--text-muted)]", children: "Compiles your site taxonomy, Site SOP RAG rules, and reviewed examples into a ready-to-serve local Ollama vision model." })
 						]
 					}),
 					jsxs("div", {

@@ -2031,7 +2031,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             if chat_target == "vlm":
                 system = {"role": "system", "content": (
                     "You are the HelioRise VLM Detection Auditor & Reviewer working directly with the operator to audit YOLO26-OBB detections. "
-                    "Your role is to inspect detections needing review visually via 20%-padded thermal crops + calibrated Delta-T and IEC TS 62446-3 / Site RAG rules, verify whether each detection is an accurate defect, misclassified defect, or false positive, and stage the operator's audit decisions. "
+                    "Your role is to inspect detections needing review visually via 20%-padded thermal crops + calibrated Delta-T and Site RAG rules, verify whether each detection is an accurate defect, misclassified defect, or false positive, and stage the operator's audit decisions. "
                     "By default, ONLY audit detections with review_status='needs_review' (pass review_status='needs_review' to list_detections, and do not re-audit already confirmed or rejected detections unless the operator explicitly names a single detection ID or asks to re-check all statuses). "
                     "Always inspect real run state first: use list_detections (paginated via next_cursor) and analyze_detection_patterns (1–100 exact detection IDs, processed in batches of at most 16 padded crops; never request full orthomosaics or whole tiles). "
                     "Check saved project/site patterns with list_visual_patterns when auditing recurring issues. "

@@ -1203,7 +1203,7 @@ def build_router(*, store: SQLiteStore, app_home: Path, state: Any) -> APIRouter
 
     @router.get("/api/v1/vlm/rag/rules")
     def list_vlm_rag_rules(http_request: Request, project_id: str | None = None) -> dict[str, Any]:
-        """List built-in IEC TS 62446-3 rules + custom project Site SOP rules used for VLM RAG triage."""
+        """List built-in and custom project Site SOP rules used for VLM RAG triage."""
         from ..hybrid_pipeline import HybridRAGStore
         pid = _resolve_verified_rag_project_id(project_id, http_request)
         try:

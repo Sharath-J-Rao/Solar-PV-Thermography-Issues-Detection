@@ -131,7 +131,7 @@ TOOLS = [
            "model_index": {"type": "integer", "minimum": 0, "maximum": 40},
            "review_status": {"type": "string", "enum": ["needs_review", "confirmed", "rejected", "unclassified", "all"]}}, ["job_id"]),
     _tool("analyze_detection_patterns",
-          "Compare a user-described visual issue pattern across selected detections using VLM-only, 20%-padded thermal crops + calibrated Delta-T & IEC TS 62446-3 RAG rules. Read-only; returns findings and safe class suggestions. Multi-detection batches automatically skip already confirmed/rejected items unless include_already_reviewed=true.",
+          "Compare a user-described visual issue pattern across selected detections using VLM-only, 20%-padded thermal crops + calibrated Delta-T & Site RAG rules. Read-only; returns findings and safe class suggestions. Multi-detection batches automatically skip already confirmed/rejected items unless include_already_reviewed=true.",
           {"job_id": {"type": "string", "minLength": 1, "maxLength": 128},
            "detection_ids": {"type": "array", "minItems": 1, "maxItems": 100, "items": {"type": "string", "minLength": 1, "maxLength": 128}},
            "instruction": {"type": "string", "minLength": 1, "maxLength": 2000},
