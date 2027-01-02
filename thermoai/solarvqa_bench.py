@@ -54,6 +54,14 @@ def _ground_truth_class(row: dict[str, Any]) -> str:
         val = row.get(key)
         if isinstance(val, str) and val.strip():
             return val.strip().lower()
+    for msg in row.get("conversations") or row.get("messages") or []:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("from") or msg.get("role") or "").strip().lower()
+        if role in {"gpt", "assistant"}:
+            cls, _ = extract_predicted_class(str(msg.get("value") or msg.get("content") or ""))
+            if cls:
+                return cls
     return ""
 
 

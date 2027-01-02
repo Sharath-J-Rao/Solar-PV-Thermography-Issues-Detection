@@ -43,3 +43,31 @@ def test_run_solarvqa_benchmark_computes_grounding_gap():
     assert res["grounding_gap"] == 1.0
     assert res["normal"]["per_technology"]["thin_film"]["accuracy"] == 1.0
     assert res["sample_failures"] == []
+
+
+def test_sharegpt_conversations_and_images_list_grounding():
+    records = [
+        {
+            "id": "s1",
+            "images": ["crops/h.jpg"],
+            "module_technology": "crystalline_silicon",
+            "conversations": [
+                {"from": "human", "value": "<image>\nClassify the defect."},
+                {"from": "gpt", "value": '{"class_name": "hotspot"}'},
+            ],
+        },
+        {
+            "id": "s2",
+            "images": ["crops/d.jpg"],
+            "module_technology": "thin_film",
+            "conversations": [
+                {"from": "human", "value": "<image>\nClassify the defect."},
+                {"from": "gpt", "value": '{"class_name": "diode_failure"}'},
+            ],
+        },
+    ]
+    img_to_cls = {"crops/h.jpg": "hotspot", "crops/d.jpg": "diode_failure"}
+    res = run_solarvqa_benchmark(records, lambda r: json.dumps({"class_name": img_to_cls[r["images"][0]]}), seed=3)
+    assert res["normal"]["accuracy"] == 1.0
+    assert res["shuffled_image_control"]["accuracy"] == 0.0
+    assert res["grounding_gap"] == 1.0

@@ -159,11 +159,46 @@ def start_candidate_evaluation(manager: Any, workspace_name: str, min_accuracy: 
 
                 report = manager.evaluate_heldout_workspace({"workspace_name": workspace_name, "model_name": tag, "min_accuracy": min_accuracy}, _candidate_chat=chat, _on_progress=progress)
                 try:
+                    import base64
                     from .solarvqa_bench import load_heldout_records, run_solarvqa_benchmark
                     sample_rows = load_heldout_records(ws / "heldout_site_eval.jsonl", limit=25)
+                    lineage_path = ws / "site_sample_lineage.json"
+                    lineage_by_id = {}
+                    if is_regular_nonsymlink_file(lineage_path):
+                        for item in json.loads(lineage_path.read_text(encoding="utf-8")):
+                            if isinstance(item, dict) and item.get("sample_id"):
+                                lineage_by_id[str(item["sample_id"])] = item
+                    for r in sample_rows:
+                        lin = lineage_by_id.get(str(r.get("id") or ""), {})
+                        if not r.get("images") and lin.get("image"):
+                            r["images"] = [str(lin["image"])]
+                        if not r.get("class_name") and lin.get("class_name"):
+                            r["class_name"] = str(lin["class_name"])
+                        if not r.get("module_technology") and (lin.get("module_technology") or lin.get("technology")):
+                            r["module_technology"] = str(lin.get("module_technology") or lin.get("technology"))
+
                     def _svqa_predict(row):
-                        msgs = row.get("messages") or [{"role": "user", "content": str(row.get("prompt") or 'Classify the thermal PV defect as JSON {"class_name": "..."}.')}]
+                        imgs = row.get("images") or []
+                        img_rel = str(imgs[0]) if imgs else str(row.get("image") or row.get("image_path") or "")
+                        if not img_rel:
+                            raise VLMTrainerError("SOLARVQA row is missing an image path.")
+                        img_p = ws / img_rel
+                        reject_linked_path_components(ws, img_p, label="SOLARVQA crop")
+                        resolve_within_root(ws, img_p, label="SOLARVQA crop", must_exist=True)
+                        mime = "image/png" if img_p.suffix.lower() == ".png" else "image/jpeg"
+                        b64_uri = f"data:{mime};base64," + base64.b64encode(img_p.read_bytes()).decode("ascii")
+                        prompt = ""
+                        for m in row.get("conversations") or row.get("messages") or []:
+                            if isinstance(m, dict) and str(m.get("from") or m.get("role") or "").casefold() in {"human", "user"}:
+                                prompt = str(m.get("value") or m.get("content") or "")
+                                break
+                        prompt = prompt.replace("<image>", "").strip() or str(row.get("prompt") or 'Classify this solar PV thermal crop against the 41-class SolarPV taxonomy in JSON.')
+                        msgs = [
+                            {"role": "system", "content": "Classify solar PV thermography anomalies using the canonical 41-class SolarPV taxonomy in JSON."},
+                            {"role": "user", "content": [{"type": "text", "text": prompt}, {"type": "image_url", "image_url": {"url": b64_uri}}]},
+                        ]
                         return str(chat(msgs).get("content") or "")
+
                     if isinstance(report, dict) and sample_rows:
                         report["solarvqa_grounding"] = run_solarvqa_benchmark(sample_rows, _svqa_predict, run_shuffled_control=True)
                 except Exception:
