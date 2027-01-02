@@ -510,7 +510,8 @@ def _pixel_to_local_metres_matrix(
         if not np.isfinite(mat).all() or abs(float(np.linalg.det(mat))) <= 1e-16:
             return None
         return mat
-    except Exception:
+    except Exception as exc:
+        logging.getLogger(__name__).debug("Could not build pixel-to-metres matrix: %s", exc)
         return None
 
 
@@ -584,7 +585,8 @@ def _estimate_raw_image_gsd_m_per_px(
             return None
         gsd = (rel_alt_m * 36.0) / (focal_35mm * float(img_w))
         return float(gsd) if (np.isfinite(gsd) and 0.002 <= gsd <= 1.0) else None
-    except Exception:
+    except Exception as exc:
+        logging.getLogger(__name__).debug("Could not estimate raw image GSD: %s", exc)
         return None
 
 

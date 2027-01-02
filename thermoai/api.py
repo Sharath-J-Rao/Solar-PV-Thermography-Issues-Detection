@@ -55,7 +55,7 @@ root = tk.Tk()
 root.withdraw()
 try:
     root.attributes("-topmost", True)
-except Exception:
+except tk.TclError:
     pass
 root.update()
 opts = {"title": title}

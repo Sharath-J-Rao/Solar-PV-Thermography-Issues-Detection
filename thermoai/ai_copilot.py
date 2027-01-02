@@ -727,7 +727,8 @@ def _parse_ui_module_dimensions(context: dict[str, str], *, allow_truncate_singl
             return None
         try:
             dim = ModuleDimensionSet(**item).normalized_dimensions()
-        except Exception:
+        except Exception as exc:
+            logging.getLogger(__name__).debug("Skipped invalid module dimension item: %s", exc)
             return None
         lowered = dim["name"].casefold()
         if not lowered or lowered in seen_names:
